@@ -48,3 +48,7 @@
 {"id":"T-149","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-149","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-150","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-150","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-151","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-151","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0202","type":"capi","area":"W2-vt-abi","title":"vt C API packaging","status":"queued","deps":["T-0201"],"outputs":["port/phantom-capi","include/ghostty"],"owner":null}
+{"id":"T-0203","type":"capi","area":"W2-internal-abi","title":"internal embedder ABI","status":"queued","deps":["T-0202"],"outputs":["port/phantom-capi"],"owner":null}
+{"id":"T-0200","type":"integration","area":"W2-examples","title":"example embedders + symbol diff","status":"queued","deps":["T-0202","T-0203"],"outputs":["notes/abi/"],"owner":null}
+{"id":"T-0204","type":"capi","area":"W2-abi-test","title":"port terminal c abi_test","status":"queued","deps":["T-0202"],"outputs":["port/phantom-capi/tests"],"owner":null}
