@@ -149,6 +149,51 @@ fn read_string(
     Ok(value)
 }
 
+/// Upstream `hyperlink.decodePage`: PAGE decoding consumes the entry but
+/// *ignores* one with an empty URI or explicit ID (returns ID 0 so the cells
+/// restore unlinked), rather than failing the whole snapshot. This is the
+/// only difference from `decode` and is covered by its own upstream block.
+pub fn decode_page(
+    reader: &mut Reader<'_>,
+    alloc: &mut dyn Allocator,
+) -> Result<Option<Hyperlink>, DecodeError> {
+    let kind = reader.take_byte()?;
+    match kind {
+        1 => {
+            let id = read_u32(reader)?;
+            let len = read_u32(reader)? as usize;
+            if len == 0 {
+                return Ok(None);
+            }
+            let mut uri = alloc.alloc(len)?;
+            uri.copy_from_slice(reader.read_exact(len)?);
+            Ok(Some(Hyperlink { id: Id::Implicit(id), uri }))
+        }
+        2 => {
+            let id_len = read_u32(reader)? as usize;
+            if id_len == 0 {
+                // The explicit-ID string is still laid out; consume it before
+                // deciding to ignore the entry (upstream decodes both strings
+                // first, then calls `addContext` with an empty-ID result).
+                let _ = reader.read_exact(id_len)?;
+                let uri_len = read_u32(reader)? as usize;
+                let _ = reader.read_exact(uri_len)?;
+                return Ok(None);
+            }
+            let mut id = alloc.alloc(id_len)?;
+            id.copy_from_slice(reader.read_exact(id_len)?);
+            let uri_len = read_u32(reader)? as usize;
+            if uri_len == 0 {
+                return Ok(None);
+            }
+            let mut uri = alloc.alloc(uri_len)?;
+            uri.copy_from_slice(reader.read_exact(uri_len)?);
+            Ok(Some(Hyperlink { id: Id::Explicit(id), uri }))
+        }
+        _ => Err(DecodeError::InvalidKind),
+    }
+}
+
 /// Decode one allocator-owned hyperlink entry.
 pub fn decode(
     reader: &mut Reader<'_>,
@@ -257,6 +302,23 @@ mod tests {
             let mut reader = Reader::new(fixture);
             let mut alloc = StdAllocator;
             assert_eq!(Err(expected), decode(&mut reader, &mut alloc));
+        }
+    }
+
+    // Upstream test: "decodePage ignores empty strings" (hyperlink.zig:415).
+    #[test]
+    fn decodePage_ignores_empty_strings() {
+        let fixtures: [&[u8]; 3] = [
+            &[0x01, 0x04, 0x03, 0x02, 0x01, 0, 0, 0, 0],
+            &[0x02, 0, 0, 0, 0, 3, 0, 0, 0, b'u', b'r', b'i'],
+            &[0x02, 2, 0, 0, 0, b'i', b'd', 0, 0, 0, 0],
+        ];
+        for fixture in fixtures {
+            let mut reader = Reader::new(fixture);
+            let mut alloc = StdAllocator;
+            assert_eq!(Ok(None), decode_page(&mut reader, &mut alloc));
+            // The whole entry was consumed, so no trailing byte remains.
+            assert!(reader.take_byte().is_err());
         }
     }
 

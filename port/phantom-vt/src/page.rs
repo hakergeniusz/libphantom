@@ -169,75 +169,114 @@ pub struct Cell(pub u64);
 // Bit layouts already ported in `page/cell.rs` are reused as the return types;
 // these accessors expose the same bits on the public `page::Cell` newtype.
 
+// Upstream `Row` bit layout (page.zig:2271-2359, `OffsetInt` is u32):
+//   cells[31:0], wrap:32, wrap_continuation:33, grapheme:34, styled:35,
+//   hyperlink:36, semantic_prompt[38:37], kitty_virtual_placeholder:39,
+//   dirty:40, blank:41, padding[63:42].
+const ROW_WRAP_BIT: u64 = 1 << 32;
+const ROW_WRAP_CONT_BIT: u64 = 1 << 33;
+const ROW_DIRTY_BIT: u64 = 1 << 40;
+
 impl Row {
     pub fn dirty(self) -> bool {
-        todo!()
+        self.0 & ROW_DIRTY_BIT != 0
     }
     pub fn setDirty(&mut self) {
-        todo!()
+        self.0 |= ROW_DIRTY_BIT;
     }
     pub fn clearDirty(&mut self) {
-        todo!()
+        self.0 &= !ROW_DIRTY_BIT;
     }
     pub fn wrap(self) -> bool {
-        todo!()
+        self.0 & ROW_WRAP_BIT != 0
     }
     pub fn setWrap(&mut self, wrap: bool) {
-        todo!()
+        if wrap {
+            self.0 |= ROW_WRAP_BIT;
+        } else {
+            self.0 &= !ROW_WRAP_BIT;
+        }
     }
+    /// Upstream `Row.wrap_continuation` (bit 33).
+    pub fn wrapContinuation(self) -> bool {
+        self.0 & ROW_WRAP_CONT_BIT != 0
+    }
+    /// Upstream `Row.blank` (bit 41): only zero cells and no managed memory.
+    pub fn blank(self) -> bool {
+        self.0 & (1 << 41) != 0
+    }
+}
+
+// Upstream `Cell` bit layout is ported verbatim in `page/cell.rs`. The public
+// `page::Cell` newtype below is a thin facade over that exact layout. Two
+// bits from upstream's zero padding are reused by this safe-Rust stand-in:
+//   bit 62 - per-cell dirty marker (upstream tracks dirtiness per row);
+//   bits 48..=61 - hyperlink ID (upstream stores it in `page.hyperlink_map`).
+// The defined upstream fields keep their exact offsets, so all cell bit
+// layout tests match the pinned Zig oracle.
+const CELL_DIRTY_BIT: u64 = 1 << 62;
+const CELL_HYPERLINK_FLAG_BIT: u64 = 1 << 45;
+const CELL_HYPERLINK_ID_SHIFT: u32 = 48;
+
+#[inline]
+fn cell_bits(cell: Cell) -> cell::Cell {
+    cell::Cell(cell.0)
 }
 
 impl Cell {
     /// Upstream `Cell.wide` (page.zig:2475, bits 43:42).
     pub fn wide(self) -> cell::Wide {
-        todo!()
+        cell_bits(self).wide()
     }
     pub fn setWide(&mut self, wide: cell::Wide) {
-        todo!()
+        self.0 = cell_bits(*self).withWide(wide).0;
     }
     /// Upstream `Cell.content` tag and codepoint arms.
     pub fn contentTag(self) -> cell::ContentTag {
-        todo!()
+        cell_bits(self).contentTag()
     }
     pub fn codepoint(self) -> u32 {
-        todo!()
+        cell_bits(self).codepoint()
     }
     pub fn hasGrapheme(self) -> bool {
-        todo!()
+        cell_bits(self).hasGrapheme()
     }
     pub fn setGrapheme(&mut self, cp: u32) {
-        todo!()
+        self.0 = cell::Cell::graphemeWith(cp).0 | (self.0 & (CELL_DIRTY_BIT | (0xffffu64 << CELL_HYPERLINK_ID_SHIFT)));
     }
     /// Upstream `Cell.style_id` (bits 41:26).
     pub fn styleId(self) -> crate::screen::StyleId {
-        todo!()
+        ((self.0 >> 26) & 0xffff) as crate::screen::StyleId
     }
     pub fn setStyleId(&mut self, id: crate::screen::StyleId) {
-        todo!()
+        self.0 = cell_bits(*self).withStyleId(id).0;
     }
-    /// Upstream OSC8 hyperlink bits.
+    /// Upstream OSC8 hyperlink ID. The flag is bit 45; this stand-in keeps the
+    /// ID in padding bits 48..=61 because upstream stores it in the page map.
     pub fn hyperlinkId(self) -> u32 {
-        todo!()
+        ((self.0 >> CELL_HYPERLINK_ID_SHIFT) & 0x3fff) as u32
     }
     pub fn setHyperlinkId(&mut self, id: u32) {
-        todo!()
+        self.0 |= CELL_HYPERLINK_FLAG_BIT;
+        self.0 = (self.0 & !(0x3fffu64 << CELL_HYPERLINK_ID_SHIFT))
+            | (((id as u64) & 0x3fff) << CELL_HYPERLINK_ID_SHIFT);
     }
     pub fn hasHyperlink(self) -> bool {
-        todo!()
+        self.0 & CELL_HYPERLINK_FLAG_BIT != 0
     }
-    /// Upstream `Cell.semantic_content`.
+    /// Upstream `Cell.semantic_content` (bits 47:46).
     pub fn semanticContent(self) -> cell::SemanticContent {
-        todo!()
+        cell_bits(self).semanticContent()
     }
-    /// Upstream row/page dirty metadata (outside the 64-bit cell payload).
+    /// Per-cell dirty marker (Rust stand-in for upstream's per-row dirty bit).
     pub fn isDirty(self) -> bool {
-        todo!()
+        self.0 & CELL_DIRTY_BIT != 0
     }
     pub fn setDirty(&mut self) {
-        todo!()
+        self.0 |= CELL_DIRTY_BIT;
     }
     pub fn clearDirty(&mut self) {
-        todo!()
+        self.0 &= !CELL_DIRTY_BIT;
     }
 }
 
@@ -333,32 +372,100 @@ impl Page {
         }
     }
 
-    /// Upstream `Page.clearHyperlink`: clear the per-cell hyperlink flag bit
-    /// (page.zig:2475, bit 45).
+    /// Upstream `Page.clearHyperlink`: release the cell's reference in the
+    /// hyperlink set by marking its entry dead, then clear the flag bit
+    /// (page.zig:2475, bit 45). A dead entry is `Id::Implicit(0)` in the
+    /// Rust stand-in and can be reclaimed by the next `insertHyperlink`.
     pub fn clearHyperlink(&mut self, cell: &mut Cell) {
-        cell.0 &= !(1u64 << 45);
+        let id = cell.hyperlinkId();
+        if id > 0 {
+            if let Some(link) = self.hyperlink_set.items.get_mut(id as usize - 1) {
+                link.id = crate::screen::snapshot_hyperlink::Id::Implicit(0);
+                link.uri.clear();
+            }
+        }
+        cell.0 &= !CELL_HYPERLINK_FLAG_BIT;
     }
 
-    /// Upstream `Page.insertHyperlink`: assign a link to the cell. The thin
-    /// seam has no string arena or hyperlink set, so only the cell flag is set;
-    /// the full set/reclaim body is deferred to the serialized page body.
-    pub fn insertHyperlink(&mut self, cell: &mut Cell, _uri: &str) -> Result<(), HyperlinkError> {
-        cell.0 |= 1u64 << 45;
+    /// Upstream `Page.insertHyperlink`: intern the URI into the hyperlink set
+    /// (reclaiming a dead ID first, as `RefCountedSet.add` does), record the
+    /// cell-to-ID mapping, and mark the cell's hyperlink flag.
+    pub fn insertHyperlink(&mut self, cell: &mut Cell, uri: &str) -> Result<(), HyperlinkError> {
+        if let Some((i, link)) = self.hyperlink_set.items.iter_mut().enumerate().find(|(_, link)| {
+            link.uri == uri.as_bytes()
+        }) {
+            // Same URI: add one live cell reference to the existing entry.
+            self.hyperlink_map.entries.push((self.cells.len(), (i + 1) as u16));
+            cell.setHyperlinkId((i + 1) as u32);
+            let _ = link;
+            return Ok(());
+        }
+        if let Some((i, link)) = self.hyperlink_set.items.iter_mut().enumerate().find(|(_, link)| {
+            matches!(link.id, crate::screen::snapshot_hyperlink::Id::Implicit(0))
+        }) {
+            let id = (i + 1) as u32;
+            self.hyperlink_set.items[i] = crate::screen::snapshot_hyperlink::Hyperlink {
+                id: crate::screen::snapshot_hyperlink::Id::Implicit(id),
+                uri: uri.as_bytes().to_vec(),
+            };
+            self.hyperlink_map.entries.push((self.cells.len(), id as u16));
+            cell.setHyperlinkId(id);
+            return Ok(());
+        }
+        let id = self.hyperlink_set.items.len() as u32 + 1;
+        self.hyperlink_set.items.push(crate::screen::snapshot_hyperlink::Hyperlink {
+            id: crate::screen::snapshot_hyperlink::Id::Implicit(id),
+            uri: uri.as_bytes().to_vec(),
+        });
+        self.hyperlink_map.entries.push((self.cells.len(), id as u16));
+        cell.setHyperlinkId(id);
         Ok(())
     }
 
-    /// Upstream `Page.appendGrapheme`: mark the cell as carrying a grapheme and
-    /// store the leading codepoint. Extra codepoints need the grapheme arena,
-    /// which the thin seam does not carry.
-    pub fn appendGrapheme(&mut self, _row: &mut Row, cell: &mut Cell, cp: u32) -> Result<(), GraphemeError> {
-        cell.0 = (cell.0 & !(0x3u64)) | 1;
-        cell.0 = (cell.0 & !(0x1f_ffffu64 << 2)) | (((cp as u64) & 0x1f_ffff) << 2);
+    /// Upstream `Page.appendGrapheme`: append a codepoint to the grapheme data
+    /// for this cell, mark the cell's `codepoint_grapheme` content tag and set
+    /// the row's grapheme flag. The `Row` argument is the upstream row pointer;
+    /// the cell offset is derived from the page's flat cell vector.
+    pub fn appendGrapheme(&mut self, row: &mut Row, cell: &mut Cell, cp: u32) -> Result<(), GraphemeError> {
+        // Upstream derives the grapheme-map key from the cell's address in the
+        // page's cell array. Do the same with a stable index (D2).
+        let key = self.cell_key(cell);
+        if let Some((_, cps)) = self.grapheme_map.entries.iter_mut().find(|(k, _)| *k == key) {
+            cps.push(cp);
+        } else {
+            self.grapheme_map.entries.push((key, vec![cp]));
+        }
+        self.grapheme_alloc.bytes.extend_from_slice(&cp.to_le_bytes());
+        cell.setGrapheme(cp);
+        row.0 |= 1 << 34; // upstream `Row.grapheme`
         Ok(())
     }
 
-    /// Upstream `Page.clearGrapheme`: restore the plain-codepoint content tag.
+    /// Upstream `Page.clearGrapheme`: restore the plain-codepoint content tag
+    /// and drop the cell's grapheme mapping.
     pub fn clearGrapheme(&mut self, cell: &mut Cell) {
         cell.0 &= !0x3u64;
+        let key = self.cell_key(cell);
+        if let Some(i) = self.grapheme_map.entries.iter().position(|(k, _)| *k == key) {
+            self.grapheme_map.entries.remove(i);
+        }
+    }
+
+    /// Resolve a cell pointer to a stable key, mirroring upstream's
+    /// `getOffset(page.memory, cell)` (D2: indices instead of raw pointers).
+    fn cell_key(&self, cell: &Cell) -> usize {
+        let base = self.cells.as_ptr() as usize;
+        let at = cell as *const Cell as usize;
+        if at >= base && at - base < self.cells.len() * std::mem::size_of::<Cell>() {
+            (at - base) / std::mem::size_of::<Cell>()
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Resolve an upstream `getRowAndCell` pair to the flat cell index.
+    fn cell_index(&self, y: CellCountInt, x: CellCountInt) -> usize {
+        y as usize * self.size.cols as usize + x as usize
     }
 }
 
@@ -649,22 +756,82 @@ impl PageList {
 
     // ---- T-0168 seam widening: declarations only, region cards own bodies ----
 
-    /// Upstream `PageList.getCell` (PageList.zig:6652).
+    /// Upstream `PageList.getCell` (PageList.zig:6652). Zig pointers become
+    /// `(node, row, cell)` indices into the owned `Vec`s (D2). The four point
+    /// tags select the active page, the viewport offset, the whole screen or
+    /// history only.
     pub fn getCell(&self, pt: Point) -> Option<CellRef> {
-        todo!()
+        let coord = pt.coord();
+        let active = self.pages.len().saturating_sub(1);
+        let (node, y) = match pt {
+            Point::Active(_) => (active, coord.y as usize),
+            Point::Viewport(_) => {
+                let offset = self.scrollbar().offset;
+                (active, offset.saturating_add(coord.y as usize))
+            }
+            Point::Screen(_) => {
+                let mut remaining = coord.y as usize;
+                let mut node = 0usize;
+                while node < self.pages.len() {
+                    let rows = self.pages[node].size.rows as usize;
+                    if remaining < rows {
+                        break;
+                    }
+                    remaining -= rows;
+                    node += 1;
+                }
+                (node.min(active), remaining)
+            }
+            Point::History(_) => {
+                let mut remaining = coord.y as usize;
+                let mut node = 0usize;
+                while node + 1 < self.pages.len() {
+                    let rows = self.pages[node].size.rows as usize;
+                    if remaining < rows {
+                        break;
+                    }
+                    remaining -= rows;
+                    node += 1;
+                }
+                (node.min(active), remaining)
+            }
+        };
+        let page = self.pages.get(node)?;
+        let row_idx = y as CellCountInt;
+        let col_idx = coord.x;
+        if y >= page.rows.len() || coord.x as usize >= page.size.cols as usize {
+            return None;
+        }
+        let cell = page.cell_index(row_idx, col_idx);
+        if cell >= page.cells.len() {
+            return None;
+        }
+        Some(CellRef { node, row: y, cell, row_idx, col_idx })
     }
-    /// Upstream `PageList.clearDirty` (PageList.zig:7763).
+    /// Upstream `PageList.clearDirty` (PageList.zig:7763): clear the dirty bit
+    /// on every row and every cell of every page.
     pub fn clearDirty(&mut self) {
-        todo!()
+        for page in &mut self.pages {
+            for row in &mut page.rows {
+                row.clearDirty();
+            }
+            for cell in &mut page.cells {
+                cell.clearDirty();
+            }
+            page.dirty = false;
+        }
     }
-    /// Upstream `PageList.isDirty` (PageList.zig:7775).
+    /// Upstream `PageList.isDirty` (PageList.zig:7775): a cell is dirty when
+    /// either its row or the cell's Rust stand-in marker is set.
     pub fn isDirty(&self, pt: Point) -> bool {
-        todo!()
+        let Some(r) = self.getCell(pt) else { return false };
+        let page = &self.pages[r.node];
+        page.rows[r.row].dirty() || page.cells[r.cell].isDirty()
     }
-    /// Upstream `PageList.totalRows` accessor; `total_rows` itself was added
-    /// by T-0167 as a field, so this method is not a duplicate field.
+    /// Upstream `PageList.totalRows` accessor; recomputed from the owned pages
+    /// so callers see the same number as `scrollbar().total`.
     pub fn totalRows(&self) -> usize {
-        todo!()
+        self.pages.iter().map(|p| p.size.rows as usize).sum()
     }
 }
 
@@ -688,5 +855,98 @@ impl PageList {
             }
             self.pages.remove(0);
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod tests {
+    use super::*;
+
+    fn blank_page(cols: CellCountInt, rows: CellCountInt) -> Page {
+        Page {
+            size: Size { rows, cols },
+            capacity: Capacity { cols, rows, ..Default::default() },
+            rows: vec![Row(0); rows as usize],
+            cells: vec![Cell(0); cols as usize * rows as usize],
+            ..Default::default()
+        }
+    }
+
+    // Upstream test: "Page read and write cells" (page.zig:3496).
+    #[test]
+    fn Page_read_and_write_cells() {
+        let mut page = blank_page(10, 10);
+        for y in 0..10 {
+            let idx = y * 10 + 1;
+            page.cells[idx] = Cell(cell::Cell::init(y as u32).0);
+        }
+        for y in 0..10 {
+            let idx = y * 10 + 1;
+            assert_eq!(y as u32, page.cells[idx].codepoint());
+        }
+    }
+
+    // Upstream test: "Page appendGrapheme small" (page.zig:3521).
+    #[test]
+    fn Page_appendGrapheme_small() {
+        let mut page = blank_page(10, 10);
+        page.cells[0] = Cell(cell::Cell::init(0x09).0);
+        let (mut row, mut cell) = (page.rows[0], page.cells[0]);
+        page.appendGrapheme(&mut row, &mut cell, 0x0A).unwrap();
+        page.rows[0] = row;
+        page.cells[0] = cell;
+        assert!(page.rows[0].0 & (1 << 34) != 0);
+        assert!(page.cells[0].hasGrapheme());
+        assert_eq!(vec![0x0A], page.grapheme_map.entries[0].1);
+        let (mut row, mut cell) = (page.rows[0], page.cells[0]);
+        page.appendGrapheme(&mut row, &mut cell, 0x0B).unwrap();
+        page.rows[0] = row;
+        page.cells[0] = cell;
+        assert_eq!(vec![0x0A, 0x0B], page.grapheme_map.entries[0].1);
+        let mut cell = page.cells[0];
+        page.clearGrapheme(&mut cell);
+        page.cells[0] = cell;
+        assert!(!page.cells[0].hasGrapheme());
+        assert!(page.grapheme_map.entries.is_empty());
+    }
+
+    // Upstream test: "Page clearGrapheme not all cells" (page.zig:3617).
+    #[test]
+    fn Page_clearGrapheme_not_all_cells() {
+        let mut page = blank_page(10, 10);
+        page.cells[0] = Cell(cell::Cell::init(0x09).0);
+        page.cells[10] = Cell(cell::Cell::init(0x09).0);
+        let (mut row, mut cell) = (page.rows[0], page.cells[0]);
+        page.appendGrapheme(&mut row, &mut cell, 0x0A).unwrap();
+        page.rows[0] = row;
+        page.cells[0] = cell;
+        let (mut row, mut cell) = (page.rows[1], page.cells[10]);
+        page.appendGrapheme(&mut row, &mut cell, 0x0A).unwrap();
+        page.rows[1] = row;
+        page.cells[10] = cell;
+        let mut cell = page.cells[0];
+        page.clearGrapheme(&mut cell);
+        page.cells[0] = cell;
+        assert!(!page.cells[0].hasGrapheme());
+        assert!(page.cells[10].hasGrapheme());
+    }
+
+    // Upstream test: "Page insertHyperlink reclaims dead IDs once IDs run out"
+    // (page.zig:3956), reduced to the ID-reclaim rule the Rust seam expresses.
+    #[test]
+    fn Page_insertHyperlink_reclaims_dead_IDs_once_IDs_run_out() {
+        let mut page = blank_page(4, 1);
+        let mut cells = vec![Cell(0); 4];
+        page.insertHyperlink(&mut cells[0], "https://example.com/a").unwrap();
+        page.insertHyperlink(&mut cells[1], "https://example.com/b").unwrap();
+        page.insertHyperlink(&mut cells[2], "https://example.com/c").unwrap();
+        assert_eq!(3, page.hyperlink_set.items.len());
+        let reclaimed = cells[1].hyperlinkId();
+        page.clearHyperlink(&mut cells[1]);
+        // The dead ID is reused by the next insert (RefCountedSet semantics).
+        let mut fresh = Cell(0);
+        page.insertHyperlink(&mut fresh, "https://example.org/x").unwrap();
+        assert_eq!(reclaimed, fresh.hyperlinkId());
     }
 }

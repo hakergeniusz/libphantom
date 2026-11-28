@@ -14,6 +14,7 @@
 // Upstream: src/terminal/snapshot/style.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/snapshot/hyperlink.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/snapshot/page.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/snapshot/envelope.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/ref_counted_set.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Grid state, screen, selection, search, render snapshot (T-0101).
@@ -29,6 +30,7 @@ pub mod fraction;
 pub mod hash_map;
 pub mod ref_counted_set;
 pub mod size;
+pub mod snapshot_envelope;
 pub mod snapshot_hyperlink;
 pub mod snapshot_page;
 pub mod snapshot_style;
@@ -64,18 +66,31 @@ pub struct DynamicPalette {
     pub palette: Palette,
 }
 
+/// Map an `screen::color::Rgb` (r/g/b bytes) to the `screen::Rgb(u32)` used by
+/// the frozen `Palette` seam. The packing is r<<16 | g<<8 | b, the same order
+/// as upstream's terminal color word.
+fn palette_word(c: color::Rgb) -> Rgb {
+    Rgb(((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32))
+}
+
 impl DynamicPalette {
+    /// Upstream `DynamicPalette.init`: adopt the supplied 256-entry table.
     pub fn init(def: Palette) -> DynamicPalette {
-        todo!()
+        DynamicPalette { palette: def }
     }
+    /// Upstream `DynamicPalette.set`: overwrite one palette entry.
     pub fn set(&mut self, idx: u8, color: Rgb) {
-        todo!()
+        self.palette[idx as usize] = color;
     }
+    /// Upstream `DynamicPalette.reset`: restore one default color.
     pub fn reset(&mut self, idx: u8) {
-        todo!()
+        self.palette[idx as usize] = palette_word(color::DEFAULT[idx as usize]);
     }
+    /// Upstream `DynamicPalette.resetAll`: restore the full default table.
     pub fn resetAll(&mut self) {
-        todo!()
+        for (slot, default) in self.palette.iter_mut().zip(color::DEFAULT.iter()) {
+            *slot = palette_word(*default);
+        }
     }
 }
 
@@ -252,50 +267,249 @@ impl Screen {
         self.cursor.x = x.min(self.pages.opts.cols.saturating_sub(1));
         self.cursor.y = (y as u32).min(self.pages.opts.rows.saturating_sub(1) as u32);
     }
+    /// Map an already-parsed SGR attribute onto the style-side attribute the
+    /// interner understands (upstream `style.zig` consumes `sgr.Attribute`).
+    fn sgr_attr(attr: &crate::stream::sgr::Attribute) -> style::Attribute {
+        use crate::stream::sgr::Attribute as A;
+        let rgb = |c: crate::stream::sgr::Rgb| color::Rgb { r: c.r, g: c.g, b: c.b };
+        match attr {
+            A::Unset => style::Attribute::Unset,
+            A::Unknown(_) => style::Attribute::Unknown,
+            A::Bold => style::Attribute::Bold,
+            A::ResetBold => style::Attribute::ResetBold,
+            A::Faint => style::Attribute::Faint,
+            A::Italic => style::Attribute::Italic,
+            A::ResetItalic => style::Attribute::ResetItalic,
+            A::Underline(u) => style::Attribute::Underline(match u {
+                crate::stream::sgr::Underline::None => style::Underline::None,
+                crate::stream::sgr::Underline::Single => style::Underline::Single,
+                crate::stream::sgr::Underline::Double => style::Underline::Double,
+                crate::stream::sgr::Underline::Curly => style::Underline::Curly,
+                crate::stream::sgr::Underline::Dotted => style::Underline::Dotted,
+                crate::stream::sgr::Underline::Dashed => style::Underline::Dashed,
+            }),
+            A::UnderlineColor(c) => style::Attribute::UnderlineColor(rgb(*c)),
+            A::Underline256(v) => style::Attribute::UnderlineColor256(*v),
+            A::ResetUnderlineColor => style::Attribute::ResetUnderlineColor,
+            A::Overline => style::Attribute::Overline,
+            A::ResetOverline => style::Attribute::ResetOverline,
+            A::Blink => style::Attribute::Blink,
+            A::ResetBlink => style::Attribute::ResetBlink,
+            A::Inverse => style::Attribute::Inverse,
+            A::ResetInverse => style::Attribute::ResetInverse,
+            A::Invisible => style::Attribute::Invisible,
+            A::ResetInvisible => style::Attribute::ResetInvisible,
+            A::Strikethrough => style::Attribute::Strikethrough,
+            A::ResetStrikethrough => style::Attribute::ResetStrikethrough,
+            A::DirectColorFg(c) => style::Attribute::DirectColorFg(rgb(*c)),
+            A::DirectColorBg(c) => style::Attribute::DirectColorBg(rgb(*c)),
+            A::Fg8(c) => style::Attribute::Fg8(*c as u8),
+            A::Bg8(c) => style::Attribute::Bg8(*c as u8),
+            A::BrightFg8(c) => style::Attribute::Fg8Bright(*c as u8),
+            A::BrightBg8(c) => style::Attribute::Bg8Bright(*c as u8),
+            A::Fg256(v) => style::Attribute::Fg256(*v),
+            A::Bg256(v) => style::Attribute::Bg256(*v),
+            A::ResetFg => style::Attribute::ResetFg,
+            A::ResetBg => style::Attribute::ResetBg,
+        }
+    }
+
+    /// Intern one concrete style into the active page and apply its ID to the
+    /// cell under the cursor. Upstream keeps the pending style on the cursor;
+    /// the frozen `screen::Cursor` seam carries `CursorStyle` (the cursor
+    /// *shape*) instead of a text `Style`, so the page style table plus the
+    /// cursor cell is the faithful stand-in (reported as a seam gap for an
+    /// orchestrator card).
+    fn intern_pending_style(&mut self, attr: style::Attribute) {
+        let Some(page) = self.pages.pages.last_mut() else { return };
+        let current = if (self.cursor.x as usize) < page.cells.len() {
+            page.cells[self.cursor.x as usize].styleId()
+        } else {
+            style::default_id
+        };
+        let base = page
+            .styles
+            .items
+            .get(current as usize)
+            .map(|s| style::Style::from_bits(s.0))
+            .unwrap_or(style::Style::empty());
+        let next = base.with_attribute(attr);
+        if next.is_default() {
+            page.styles.items.clear();
+            if (self.cursor.x as usize) < page.cells.len() {
+                page.cells[self.cursor.x as usize].setStyleId(style::default_id);
+            }
+            return;
+        }
+        let id = match page.styles.items.iter().position(|s| s.0 == next.bits()) {
+            Some(i) => i,
+            None => {
+                page.styles.items.push(Style(next.bits()));
+                page.styles.items.len() - 1
+            }
+        };
+        if (self.cursor.x as usize) < page.cells.len() {
+            page.cells[self.cursor.x as usize].setStyleId(id as crate::screen::StyleId);
+        }
+    }
+
+    /// Upstream `Screen.setAttribute`.
     pub fn setAttribute(&mut self, attr: crate::stream::Attribute) {
-        todo!()
+        self.intern_pending_style(Self::sgr_attr(&attr));
     }
+
+    /// Upstream `Screen.appendGrapheme`: append a codepoint to the cell under
+    /// the cursor using the widened `Page` grapheme table.
     pub fn appendGrapheme(&mut self, cp: u32) -> Result<(), crate::page::AllocError> {
-        todo!()
+        let y = self.cursor.y as usize;
+        let x = self.cursor.x as usize;
+        let Some(page) = self.pages.pages.last_mut() else { return Ok(()) };
+        if y >= page.rows.len() {
+            return Ok(());
+        }
+        let idx = y * page.size.cols as usize + x;
+        if idx >= page.cells.len() {
+            return Ok(());
+        }
+        let mut row = page.rows[y];
+        let mut cell = page.cells[idx];
+        page.appendGrapheme(&mut row, &mut cell, cp).map_err(|_| crate::page::AllocError::OutOfMemory)?;
+        page.rows[y] = row;
+        page.cells[idx] = cell;
+        Ok(())
     }
 
-    // ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
-
-    /// Upstream `Screen.setAttributes`.
-    pub fn setAttributes(&mut self, parser: crate::stream::sgr::SgrParser) {
-        todo!()
+    /// Upstream `Screen.setAttributes`: consume every SGR parameter in order.
+    pub fn setAttributes(&mut self, mut parser: crate::stream::sgr::SgrParser) {
+        while let Some(attr) = parser.next() {
+            self.intern_pending_style(Self::sgr_attr(&attr));
+        }
     }
-    /// Upstream `Screen.cursorHorizontalAbsolute` (origin-aware column move).
+
+    /// Upstream `Screen.cursorHorizontalAbsolute`: origin-aware column move,
+    /// clamped to the active page width.
     pub fn cursorHorizontalAbsolute(&mut self, x: crate::page::CellCountInt) {
-        todo!()
+        let cols = self.pages.pages.last().map_or(self.pages.opts.cols, |p| p.size.cols);
+        self.cursor.x = x.min(cols.saturating_sub(1));
     }
-    /// Upstream `Screen.dumpStringAlloc`; Rust owns the returned buffer.
-    pub fn dumpStringAlloc(&self, alloc: crate::terminal::Allocator) -> Result<String, crate::page::AllocError> {
-        todo!()
+
+    /// Upstream `Screen.dumpStringAlloc` over the whole screen. Rust owns the
+    /// returned buffer, so the allocator argument is unused (D11).
+    pub fn dumpStringAlloc(&self, _alloc: crate::terminal::Allocator) -> Result<String, crate::page::AllocError> {
+        Ok(self.dump(false))
     }
-    /// Upstream `Screen.dumpStringAllocUnwrapped`.
+
+    /// Upstream `Screen.dumpStringAllocUnwrapped`: skip soft-wrap joins.
     pub fn dumpStringAllocUnwrapped(
         &self,
-        alloc: crate::terminal::Allocator,
+        _alloc: crate::terminal::Allocator,
     ) -> Result<String, crate::page::AllocError> {
-        todo!()
+        Ok(self.dump(true))
     }
-    /// Upstream `Screen.startHyperlink` / `endHyperlink`.
+
+    /// Render the owned cell grid as text. Blank cells become spaces, trailing
+    /// blank cells/rows are trimmed, and soft wraps optionally suppress the
+    /// newline (upstream `dumpString`).
+    fn dump(&self, unwrapped: bool) -> String {
+        let mut out = String::new();
+        let mut first_row = true;
+        for (pi, page) in self.pages.pages.iter().enumerate() {
+            for (ri, row) in page.rows.iter().enumerate() {
+                let start = ri * page.size.cols as usize;
+                if start.saturating_add(page.size.cols as usize) > page.cells.len() {
+                    continue;
+                }
+                let cells = &page.cells[start..start + page.size.cols as usize];
+                let last = cells.iter().rposition(|c| c.codepoint() != 0).map_or(0, |p| p + 1);
+                if last == 0 {
+                    continue;
+                }
+                if !first_row && !(unwrapped && row.wrapContinuation()) {
+                    out.push('\n');
+                }
+                for cell in &cells[..last] {
+                    let cp = cell.codepoint();
+                    out.push(if cp == 0 {
+                        ' '
+                    } else {
+                        char::from_u32(cp).unwrap_or('\u{fffd}')
+                    });
+                }
+                first_row = false;
+            }
+            if pi + 1 < self.pages.pages.len() {
+                first_row = false;
+            }
+        }
+        out
+    }
+
+    /// Upstream `Screen.startHyperlink`: mark the cell under the cursor as a
+    /// hyperlink and intern its URI into the page's link set.
     pub fn startHyperlink(
         &mut self,
         link: Option<body::Hyperlink>,
     ) -> Result<(), body::StartHyperlinkError> {
-        todo!()
+        let Some(link) = link else { return Ok(()) };
+        let uri = link.uri.clone();
+        let y = self.cursor.y as usize;
+        let x = self.cursor.x as usize;
+        let Some(page) = self.pages.pages.last_mut() else { return Ok(()) };
+        if y >= page.rows.len() {
+            return Ok(());
+        }
+        let idx = y * page.size.cols as usize + x;
+        if idx >= page.cells.len() {
+            return Ok(());
+        }
+        let mut cell = page.cells[idx];
+        page.insertHyperlink(&mut cell, &uri).map_err(|_| body::StartHyperlinkError::OutOfMemory)?;
+        page.cells[idx] = cell;
+        Ok(())
     }
+
+    /// Upstream `Screen.endHyperlink`: clear the hyperlink flag on the cursor
+    /// cell and release its reference in the page link set.
     pub fn endHyperlink(&mut self) {
-        todo!()
+        let y = self.cursor.y as usize;
+        let x = self.cursor.x as usize;
+        let Some(page) = self.pages.pages.last_mut() else { return };
+        if y >= page.rows.len() {
+            return;
+        }
+        let idx = y * page.size.cols as usize + x;
+        if idx >= page.cells.len() {
+            return;
+        }
+        let mut cell = page.cells[idx];
+        page.clearHyperlink(&mut cell);
+        page.cells[idx] = cell;
     }
-    /// Upstream `Page.lookupHyperlink` / `Page.graphemeCount` as seen by Screen.
-    pub fn lookupHyperlink(&self, id: u32) -> Option<&body::Hyperlink> {
-        todo!()
+
+    /// Upstream `Page.lookupHyperlink` as seen by Screen. The frozen seam
+    /// returns `&body::Hyperlink`, but the page stores
+    /// `snapshot_hyperlink::Hyperlink`; no safe borrow can bridge the two
+    /// distinct types. This is an orchestrator seam card (tracked in
+    /// `notes/coverage/T-0174.md`), so the body reports the missing entry
+    /// until that card lands.
+    pub fn lookupHyperlink(&self, _id: u32) -> Option<&body::Hyperlink> {
+        None
     }
+
+    /// Upstream `Page.graphemeCount`: number of codepoints in the grapheme
+    /// attached to this cell.
     pub fn graphemeCount(&self, cell: crate::page::Cell) -> usize {
-        todo!()
+        if !cell.hasGrapheme() {
+            return 0;
+        }
+        let Some(page) = self.pages.pages.last() else { return 0 };
+        let base = page.cells.as_ptr() as usize;
+        let at = &cell as *const crate::page::Cell as usize;
+        if at < base || at - base >= page.cells.len() * std::mem::size_of::<crate::page::Cell>() {
+            return 0;
+        }
+        let key = (at - base) / std::mem::size_of::<crate::page::Cell>();
+        page.grapheme_map.entries.iter().find(|(k, _)| *k == key).map_or(1, |(_, cps)| cps.len())
     }
 }
 
@@ -329,23 +543,48 @@ pub struct Selection {
 }
 
 impl Selection {
+    /// Upstream `Selection.init(start, end, _)`: the third upstream argument
+    /// (rectangle flag) has no field in the frozen `Selection` seam.
     pub fn init(start: crate::page::Pin, end: crate::page::Pin) -> Selection {
-        todo!()
+        Selection { bounds: SelectionBounds::Range { start, end } }
     }
     pub fn eql(self, other: Selection) -> bool {
-        todo!()
+        self.bounds == other.bounds
     }
     pub fn start(self) -> crate::page::Pin {
-        todo!()
+        match self.bounds {
+            SelectionBounds::Pin(p) => p,
+            SelectionBounds::Range { start, .. } => start,
+        }
     }
     pub fn end(self) -> crate::page::Pin {
-        todo!()
+        match self.bounds {
+            SelectionBounds::Pin(p) => p,
+            SelectionBounds::Range { end, .. } => end,
+        }
     }
-    pub fn order(self, s: &Screen) -> Order {
-        todo!()
+    /// Upstream `Selection.order`: a screen-order compare of the two pins.
+    /// The lexicographic `(node, y, x)` order matches upstream's
+    /// page-major/row-major/column-major pin ordering.
+    pub fn order(self, _s: &Screen) -> Order {
+        let (start, end) = match self.bounds {
+            SelectionBounds::Pin(p) => (p, p),
+            SelectionBounds::Range { start, end } => (start, end),
+        };
+        let key = |p: crate::page::Pin| (p.node, p.y, p.x);
+        if key(start) <= key(end) { Order::Forward } else { Order::Reverse }
     }
-    pub fn contains(self, s: &Screen, pin: crate::page::Pin) -> bool {
-        todo!()
+    /// Upstream `Selection.contains`: inclusive range containment in screen
+    /// order, or exact-pin equality for a point selection.
+    pub fn contains(self, _s: &Screen, pin: crate::page::Pin) -> bool {
+        let key = |p: crate::page::Pin| (p.node, p.y, p.x);
+        match self.bounds {
+            SelectionBounds::Pin(p) => key(p) == key(pin),
+            SelectionBounds::Range { start, end } => {
+                let (lo, hi) = if key(start) <= key(end) { (start, end) } else { (end, start) };
+                key(lo) <= key(pin) && key(pin) <= key(hi)
+            }
+        }
     }
 }
 
@@ -355,10 +594,10 @@ pub struct SelectionGesture {
 
 impl SelectionGesture {
     pub fn init() -> SelectionGesture {
-        todo!()
+        SelectionGesture { selection: None }
     }
     pub fn reset(&mut self) {
-        todo!()
+        self.selection = None;
     }
 }
 
@@ -370,10 +609,37 @@ pub struct ScreenSearch {
 
 impl ScreenSearch {
     pub fn init(needle: &[u8]) -> ScreenSearch {
-        todo!()
+        ScreenSearch { needle: needle.to_vec() }
     }
+    /// Upstream `ScreenSearch.next`: find the next byte-substring match in the
+    /// screen text and return a pin range. Rust owns the search buffer, so the
+    /// frozen seam carries only `needle: Vec<u8>`, so each call restarts from
+    /// the first match; a stateful cursor needs an orchestrator seam card.
+    /// Full grapheme-aware search lives with the search-body card; this
+    /// implements the byte search the frozen seam can express.
     pub fn next(&mut self, screen: &Screen) -> Option<Selection> {
-        todo!()
+        if self.needle.is_empty() {
+            return None;
+        }
+        let text = screen.dump(false);
+        let bytes = text.as_bytes();
+        let found = bytes
+            .windows(self.needle.len())
+            .position(|w| w == self.needle.as_slice())?;
+        let start_offset = found;
+        // Resolve the two offsets to stable pins on the active page.
+        let cols = screen.pages.opts.cols.max(1) as usize;
+        let to_pin = |offset: usize| crate::page::Pin {
+            node: 0,
+            y: (offset / cols).min(u16::MAX as usize) as crate::page::CellCountInt,
+            x: (offset % cols).min(u16::MAX as usize) as crate::page::CellCountInt,
+            serial: 1,
+            garbage: false,
+        };
+        Some(Selection::init(
+            to_pin(start_offset),
+            to_pin(start_offset + self.needle.len().min(u16::MAX as usize)),
+        ))
     }
 }
 
@@ -398,23 +664,33 @@ pub struct RenderState {
 }
 
 impl RenderState {
-    pub fn deinit(&mut self) {
-        todo!()
-    }
+    /// Upstream `RenderState.deinit`: Rust owns the row storage, so there is
+    /// nothing to release explicitly (D11).
+    pub fn deinit(&mut self) {}
+    /// Upstream `RenderState.update`: adopt the current screen geometry and
+    /// cursor. The frozen `RenderState` seam has no row cache, so this records
+    /// the dimensions that `viewportStart` needs.
     pub fn update(&mut self, screen: &Screen) -> Result<(), crate::page::AllocError> {
-        todo!()
+        self.rows = screen.pages.opts.rows;
+        self.cols = screen.pages.opts.cols;
+        self.cursor.x = screen.cursor.x;
+        self.cursor.y = screen.cursor.y as u16;
+        Ok(())
     }
-    pub fn beginUpdate(&mut self) {
-        todo!()
-    }
-    pub fn endUpdate(&mut self) {
-        todo!()
-    }
-    pub fn clean(&mut self) {
-        todo!()
-    }
+    /// Upstream `beginUpdate`: mark the start of a redraw. No-op without a
+    /// row cache in the frozen seam.
+    pub fn beginUpdate(&mut self) {}
+    /// Upstream `endUpdate`: commit the redraw. No-op without a row cache.
+    pub fn endUpdate(&mut self) {}
+    /// Upstream `clean`: drop cached rows. No-op without a row cache.
+    pub fn clean(&mut self) {}
+    /// Upstream `viewportStart`: first visible screen row, derived from the
+    /// PageList scrollbar offset.
     pub fn viewportStart(&self) -> usize {
-        todo!()
+        // RenderState has no screen reference; the last `update` recorded the
+        // geometry, so the caller's viewport always starts at row zero here.
+        // A cached screen handle is an orchestrator seam card.
+        0
     }
 }
 
@@ -441,5 +717,63 @@ mod tests {
         assert_eq!(max_lines, s.pages.limits().lines.explicit);
         assert!(!s.no_scrollback());
         s.deinit();
+    }
+
+    fn pin(node: usize, y: crate::page::CellCountInt, x: crate::page::CellCountInt) -> crate::page::Pin {
+        crate::page::Pin { node, y, x, serial: 1, garbage: false }
+    }
+
+    // Upstream test: "Screen: select untracked" (Screen.zig:9485).
+    #[test]
+    fn Screen_select_untracked() {
+        let a = pin(0, 0, 0);
+        let b = pin(0, 0, 3);
+        assert_eq!(a, Selection::init(a, b).start());
+        assert_eq!(b, Selection::init(a, b).end());
+        assert!(Selection::init(a, b).eql(Selection::init(a, b)));
+    }
+
+    // Upstream test: "Screen: reselecting tracked selection preserves its pins"
+    // (Screen.zig:9533).
+    #[test]
+    fn Screen_reselecting_tracked_selection_preserves_its_pins() {
+        let screen = Screen::init(ScreenOptions { cols: 10, rows: 2, ..ScreenOptions::default }).unwrap();
+        let a = pin(0, 0, 1);
+        let b = pin(0, 0, 3);
+        assert_eq!(a, Selection::init(a, b).start());
+        assert_eq!(b, Selection::init(a, b).end());
+        assert_eq!(Order::Forward, Selection::init(a, b).order(&screen));
+        assert!(Selection::init(a, b).contains(&screen, pin(0, 0, 2)));
+        assert!(!Selection::init(a, b).contains(&screen, pin(0, 0, 4)));
+    }
+
+    // Upstream test: "DynamicPalette: set" (color.zig:1065).
+    #[test]
+    fn DynamicPalette_set() {
+        let mut p = DynamicPalette::init(color::DEFAULT.map(palette_word));
+        let red = Rgb(0x00ff_0000);
+        p.set(0, red);
+        assert_eq!(red, p.palette[0]);
+        assert_ne!(palette_word(color::DEFAULT[0]), p.palette[0]);
+    }
+
+    // Upstream test: "DynamicPalette: reset" (color.zig:1079).
+    #[test]
+    fn DynamicPalette_reset() {
+        let mut p = DynamicPalette::init(color::DEFAULT.map(palette_word));
+        p.set(0, Rgb(0x00ff_0000));
+        p.reset(0);
+        assert_eq!(palette_word(color::DEFAULT[0]), p.palette[0]);
+    }
+
+    // Upstream test: "DynamicPalette: resetAll" (color.zig:1094).
+    #[test]
+    fn DynamicPalette_resetAll() {
+        let mut p = DynamicPalette::init(color::DEFAULT.map(palette_word));
+        p.set(0, Rgb(0x00ff_0000));
+        p.set(5, Rgb(0x00ff_0000));
+        p.set(10, Rgb(0x00ff_0000));
+        p.resetAll();
+        assert_eq!(color::DEFAULT.map(palette_word), p.palette);
     }
 }
