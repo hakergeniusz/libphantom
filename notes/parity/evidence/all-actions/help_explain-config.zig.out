@@ -1,0 +1,15 @@
+The `explain-config` command prints the documentation for a single
+Ghostty configuration option or keybind action.
+
+Examples:
+
+  ghostty +explain-config font-size
+  ghostty +explain-config copy_to_clipboard
+  ghostty +explain-config --option=font-size
+  ghostty +explain-config --keybind=copy_to_clipboard
+
+Flags:
+
+  * `--option`: The name of the configuration option to explain.
+  * `--keybind`: The name of the keybind action to explain.
+  * `--no-pager`: Disable automatic paging of output.

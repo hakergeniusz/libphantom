@@ -1,0 +1,12 @@
+Ghostty 1.4.1-dev
+
+Version
+  - version: 1.4.1-dev
+  - channel: development
+Build Config
+  - Zig version   : 0.17.0
+  - build mode    : Debug
+  - app runtime   : gtk
+  - font engine   : fontconfig_freetype
+  - renderer      : opengl
+  - libxev        : auto

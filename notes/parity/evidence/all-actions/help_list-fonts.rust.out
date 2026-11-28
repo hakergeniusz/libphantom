@@ -1,0 +1,3 @@
+The `list-fonts` command is used to list all the available fonts for Ghostty. This uses the exact same font discovery mechanism Ghostty uses to find fonts to use.
+
+When executed with no arguments, this will list all available fonts, sorted by family name, then font name.
