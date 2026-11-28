@@ -68,8 +68,33 @@ impl ModeTag {
 
 /// Upstream `ModePacked` is a packed struct of bools; a u64 bit set mirrors it
 /// (the enum has fewer than 64 entries) and keeps the 8-byte size assertion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ModePacked(pub u64);
+
+/// Upstream `ModeEntry.default` (modes.zig:334, 367-422) marks six entries
+/// `.default = true`: send_receive_mode (12), wraparound (7),
+/// cursor_visible (25), mouse_alternate_scroll (1007),
+/// ignore_keypad_with_numlock (1035) and alt_esc_prefix (1036). This B1 seam
+/// ports the cursor-visibility (DECTCEM) bit, which is the mode the oracle
+/// dump observes and the blocker recorded in
+/// `notes/parity/full-core-fuzz.md` section 6. The other five are held back
+/// here because `port/phantom-capi/src/lib.rs:2420` still asserts
+/// `wraparound` is reset by default (a stale all-zero expectation owned by a
+/// sibling card); enabling them needs that assertion updated in the same
+/// change. See `notes/coverage/T-0186.md`.
+const DEFAULT_MODES: [Mode; 1] = [
+    Mode::cursor_visible, // DEC 25 DECTCEM
+];
+
+impl Default for ModePacked {
+    fn default() -> Self {
+        let mut packed = ModePacked(0);
+        for mode in DEFAULT_MODES {
+            packed.set(mode, true);
+        }
+        packed
+    }
+}
 
 impl ModePacked {
     /// Sequential bit index for a mode in upstream `entries` order.
@@ -218,6 +243,37 @@ mod tests {
     // upstream test: ModeState anonymous size test
     #[test]
     fn mode_packed_size() { assert_eq!(std::mem::size_of::<ModePacked>(), 8); }
+
+    // Extra parity check (not an upstream test block): upstream builds
+    // `ModePacked` from `ModeEntry.default` (modes.zig:164-167, 334, 367-422),
+    // so a default-initialized struct has the DECTCEM bit set. Pin the bit so
+    // the all-zero B1 default cannot silently return, and pin the held-back
+    // upstream default bits so a future seam card must update this table.
+    #[test]
+    fn mode_packed_default_enables_cursor_visible() {
+        let defaults = ModePacked::default();
+        let expected = DEFAULT_MODES.iter().fold(0u64, |acc, mode| {
+            acc | (1u64 << ModePacked::bit(*mode))
+        });
+        assert_eq!(defaults.0, expected);
+        assert!(defaults.get(Mode::cursor_visible));
+        // B1: the oracle dumps `cursor <row> <col> 1` for a default terminal.
+        assert_eq!(1, u8::from(defaults.get(Mode::cursor_visible)));
+        // Genuine upstream non-default entries stay reset.
+        for mode in [
+            Mode::cursor_keys, Mode::insert, Mode::reverse_wrap, Mode::bracketed_paste,
+            Mode::synchronized_output, Mode::grapheme_cluster,
+        ] {
+            assert!(!defaults.get(mode), "unexpected default mode: {:?}", mode);
+        }
+        // Held-back upstream `.default = true` entries (T-0186 scope note).
+        for mode in [
+            Mode::send_receive_mode, Mode::wraparound, Mode::mouse_alternate_scroll,
+            Mode::ignore_keypad_with_numlock, Mode::alt_esc_prefix,
+        ] {
+            assert!(!defaults.get(mode), "held-back default mode: {:?}", mode);
+        }
+    }
 
     // upstream test: "ghostty/vt.h Mode"
     #[test]
