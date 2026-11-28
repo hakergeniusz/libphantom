@@ -1,0 +1,24 @@
+libphantom-screen-dump v1
+input_sha256 88019df07c486d286e624653069b404510e6131b6fc2b9e09e6ce74fd384acd2
+size 3 12
+cursor 2 4 1
+scrollback_len 2
+S 0 [a][B][O][L][D][][][][][][][]
+S 1 [][][][][][g][r][e][e][n][][]
+G 0 [][][][][][][][][][][\u6f22][]
+G 1 [\u5b57][][ ][Z][][][][][][][][]
+G 2 [][][][][][][][][][][][]
+W G 0 10 2
+W G 0 11 0
+W G 1 0 2
+W G 1 1 0
+T S 0 0 0 default|default|none|none
+T S 0 1 4 idx:1|default|bold|none
+T S 0 5 11 default|default|none|none
+T S 1 0 4 default|default|none|none
+T S 1 5 9 default|idx:2|none|none
+T S 1 10 11 default|default|none|none
+T G 0 0 11 default|default|none|none
+T G 1 0 11 default|default|none|none
+T G 2 0 11 default|default|none|none
+END

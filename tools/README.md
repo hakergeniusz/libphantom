@@ -181,3 +181,94 @@ tools/diff-dump.py compare --a DUMP_A --b DUMP_B [--context 3]
 byte-identical, 1 on a diff, 2 on usage/harness error. Oracle invocation
 details belong in `notes/oracle.md` (T-0002); until that file exists, this
 section is the stable format contract, not a claim that dumps exist yet.
+
+## Diff dumper (T-0005b)
+
+`tools/diff-dump.py` implements the contract above (uv/Python 3.11+, stdlib
+only). It drives a core-specific dumper, verifies the v1 header/size/hash, and
+compares two dumps byte-for-byte. It never edits a core or rewrites the dump.
+
+### Oracle dump driver
+
+There was no ready-made upstream dump entry point. `tools/oracle-dump/` is a
+small new Zig driver that imports the **pinned** upstream `ghostty-vt` module
+via a lazy path dependency (`../../upstream`) and copies the
+`fuzz_stream.zig` pattern: `Terminal.init`, `vtStream()`, first-byte slice vs
+scalar selection, 24x80 and 100-byte scrollback defaults. New file, SPDX MIT
+with project copyright; the provenance comment names the upstream harness.
+
+Build it once (all Zig caches stay under `/var/cache/zstd5`; no cargo target
+dir is involved, and `/mnt/bad-computer` is never touched):
+
+```bash
+flock -x /home/hakergeniusz/Projects/libphantom/tasks/build.lock -c '
+  cd /home/hakergeniusz/Projects/libphantom/tools/oracle-dump &&
+  ZIG_GLOBAL_CACHE_DIR=/var/cache/zstd5/zig-global-cache \
+  nice -n 19 ionice -c 3 /var/cache/zstd5/zig-0.17/zig build \
+    --cache-dir /var/cache/zstd5/zig-cache \
+    --prefix /var/cache/zstd5/oracle-dump-out'
+```
+
+Driver interface:
+
+```bash
+oracle-dump <input> <output|-> <rows> <cols> [max_scrollback_bytes] [slice|scalar|auto]
+```
+
+`auto` (default) mirrors upstream exactly: byte 0 is a mode selector (even =
+slice, odd = scalar) and the remaining bytes are replayed and hashed. With an
+explicit `slice`/`scalar`, the whole input is replayed and hashed. `diff-dump.py`
+uses the same rule, so the `input_sha256` check always refers to replayed bytes.
+
+### CLI
+
+```bash
+tools/diff-dump.py --help
+tools/diff-dump.py emit --core zig --input seed.bin --out - --rows 24 --cols 80
+tools/diff-dump.py emit --core rust --input seed.bin --out rust.dump \
+    --core-cmd 'phantom-vt-dump {input} {dump} {rows} {cols} {scrollback}'
+tools/diff-dump.py --oracle-only --input seed.bin --out oracle.dump
+tools/diff-dump.py --compare --input seed.bin --out /tmp/dump-pair/
+tools/diff-dump.py compare --a oracle.dump --b rust.dump --context 3
+tools/diff-dump.py --corpus /var/cache/zstd5/libphantom-corpus \
+    --out /var/cache/zstd5/libphantom-dumps --limit 5
+```
+
+Global options: `--help`, `--oracle-only`, `--compare`, `--corpus DIR`,
+`--out/--output PATH`, `--input FILE`, `--hex HEX`, `--rows`, `--cols`,
+`--scrollback-bytes`, `--stream-mode {auto,slice,scalar}`, `--core-cmd`,
+`--timeout`, `--context`, `--limit`. They work before or after `emit`/
+`compare`. `--out -` means stdout for single emits; in `--compare` mode `--out`
+is a directory (trailing `/`) or a path prefix, producing `<prefix>.zig.dump`
+and `<prefix>.rust.dump`. Corpus mode skips `manifest.json`, emits one
+`<stem>.zig.dump` per file and never writes into the corpus.
+
+`--core-cmd` placeholders (`{input}`, `{dump}`/`{output}`, `{rows}`, `{cols}`,
+`{scrollback}`, `{mode}`) are shell-quoted automatically. A Rust core is not
+shipped yet; W3 should supply one via `--core-cmd`, wrapped in the global
+build lock with `nice -n 19 ionice -c 3` and
+`CARGO_TARGET_DIR=/var/cache/zstd5/libphantom-target`. Without a Rust command,
+`--compare` exits 2 with an explicit message rather than silently passing.
+
+### Sample evidence and limitations
+
+Two oracle dumps are committed under `tools/samples/` (generated, no SPDX
+header because the contract forbids non-record lines):
+
+```bash
+printf 'hello\r\n\033[1;31mred\033[0m\n\033[2Jdone\n' > /tmp/libphantom-simple.seed
+tools/diff-dump.py --oracle-only --input /tmp/libphantom-simple.seed \
+  --out tools/samples/simple.zig.dump --stream-mode slice --rows 6 --cols 20
+
+printf 'a\033[1;31mBOLD\033[0m\n\033[42mgreen\033[0m\n\346\274\242\345\255\227 Z\n' \
+  > /tmp/libphantom-rich.seed
+tools/diff-dump.py emit --core zig --input /tmp/libphantom-rich.seed \
+  --out tools/samples/rich.zig.dump --stream-mode slice --rows 3 --cols 12
+```
+
+`rich.zig.dump` exercises scrollback (`S` lines), wide cells (`W` records),
+styled runs (`T` records) and cursor state. Verified on 2026-11-28: oracle
+build exit 0; both emits exit 0; `compare` of identical files exit 0;
+`--compare` without a Rust core exits 2; two-seed corpus batch exit 0. Details
+and the W3 handoff are in `notes/T-0005b.md`. No Rust/phantom-vt dump exists
+yet, so no cross-core parity claim is made here.

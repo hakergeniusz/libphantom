@@ -2,7 +2,7 @@
 {"id":"T-0002","type":"oracle","area":"base","title":"Zig 0.17 oracle build + zig build test","status":"done","deps":["T-0001"],"outputs":["notes/oracle.md","/var/cache/zstd5/zig-0.17/"],"owner":"oracle"}
 {"id":"T-0003","type":"mapping","area":"base","title":"Area map + test-block inventory + libghostty-vt boundary","status":"done","deps":["T-0001"],"outputs":["notes/area-map.md"],"owner":"area-map"}
 {"id":"T-0004","type":"decisions","area":"base","title":"Decision spikes D1..D11 (+ D11 idiom guide)","status":"done","deps":["T-0001","T-0003"],"outputs":["notes/decisions.md","notes/zig-to-rust-idioms.md"],"owner":"spikes-1/2/3"}
-{"id":"T-0005","type":"tooling","area":"base","title":"Differential dumper + test runner + corpus generator + cache packer","status":"claimed","deps":["T-0002","T-0003"],"outputs":["tools/"],"owner":"tooling-a/b"}
+{"id":"T-0005","type":"tooling","area":"base","title":"Differential dumper + test runner + corpus generator + cache packer","status":"done","deps":["T-0002","T-0003"],"outputs":["tools/"],"owner":"tooling-a/b"}
 {"id":"T-0006","type":"seam","area":"base","title":"Compiling skeleton crates (W1 gate)","status":"done","deps":["T-0003","T-0004"],"outputs":["port/"],"owner":"seam"}
 {"id":"T-0100","type":"port","area":"A1a-terminal-parser","title":"Terminal parser + escape sequences","status":"claimed","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":"w1-batch"}
 {"id":"T-0101","type":"port","area":"A1b-terminal-screen","title":"Terminal screen + page storage","status":"claimed","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":"w1-batch"}
