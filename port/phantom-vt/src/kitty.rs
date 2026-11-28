@@ -3,10 +3,13 @@
 // Upstream: src/terminal/kitty.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics_command.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/kitty/graphics_image.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics_storage.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/clipboard.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/color.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/dnd.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/kitty/dnd_command.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/kitty/dnd_response.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/key.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Kitty protocol seam (T-0118).
@@ -140,6 +143,15 @@ pub mod dnd {
         pub active: bool,
     }
 }
+
+/// Mirrors upstream `src/terminal/kitty/graphics_command.zig`.
+pub mod graphics_command;
+/// Mirrors upstream `src/terminal/kitty/graphics_image.zig` (pure helpers).
+pub mod graphics_image;
+/// Mirrors upstream `src/terminal/kitty/dnd_command.zig`.
+pub mod dnd_command;
+/// Mirrors upstream `src/terminal/kitty/dnd_response.zig`.
+pub mod dnd_response;
 
 pub mod graphics {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]

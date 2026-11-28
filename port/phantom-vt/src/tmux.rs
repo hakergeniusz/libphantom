@@ -8,12 +8,12 @@
 // Port date: 2026-11-28
 //! tmux passthrough seam (T-0118).
 
-pub mod output {
-    #[derive(Debug, Clone)]
-    pub struct Packet {
-        pub bytes: Vec<u8>,
-    }
-}
+/// Mirrors upstream `src/terminal/tmux/output.zig`.
+pub mod output;
+/// Mirrors upstream `src/terminal/tmux/layout.zig`.
+pub mod layout;
+/// Mirrors upstream `src/terminal/tmux/control.zig`.
+pub mod control;
 
 pub struct ControlParser {
     pub buffer: Vec<u8>,

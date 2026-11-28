@@ -9,6 +9,12 @@
 // Upstream: src/terminal/search.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/snapshot/main.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/Tabstops.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/style.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/c/style.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/snapshot/style.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/snapshot/hyperlink.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/snapshot/page.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/ref_counted_set.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Grid state, screen, selection, search, render snapshot (T-0101).
 //!
@@ -18,9 +24,19 @@ pub mod bitmap_allocator;
 pub mod color;
 pub mod compress_lz4;
 pub mod fraction;
+pub mod hash_map;
+pub mod ref_counted_set;
 pub mod size;
+pub mod snapshot_hyperlink;
+pub mod snapshot_page;
+pub mod snapshot_style;
+pub mod style;
+pub mod style_c;
 pub mod tabstops;
 pub mod x11_color;
+
+// T-144 backfill: `style` ports the self-contained Style bit layout, hashing
+// and VT/HTML formatters; `style_c` ports the frozen C style ABI layout.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u32);
@@ -131,11 +147,38 @@ pub struct Screen {
 }
 
 impl Screen {
+    /// Upstream `Screen.init` (Screen.zig:315). Ported for the initialization
+    /// path: a single page covering the viewport, a cursor at (0, 0), and the
+    /// `no_scrollback` special case. Full pin tracking, Kitty image limits and
+    /// page capacity layout remain with the PageList/Screen body cards (D2).
     pub fn init(opts: ScreenOptions) -> Result<Screen, crate::page::AllocError> {
-        todo!()
+        let page = crate::page::Page {
+            size: crate::page::Size { rows: opts.rows, cols: opts.cols },
+            capacity: crate::page::Capacity { rows: opts.rows, cols: opts.cols },
+            rows: vec![crate::page::Row(0); opts.rows as usize],
+        };
+        let pages = crate::page::PageList {
+            pages: vec![page],
+            opts: crate::page::PageListOptions {
+                cols: opts.cols,
+                rows: opts.rows,
+                max_size: opts.max_scrollback_bytes,
+                max_lines: opts.max_scrollback_lines,
+            },
+            pins: Vec::new(),
+        };
+        Ok(Screen {
+            pages,
+            cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block },
+        })
     }
-    pub fn deinit(self) {
-        todo!()
+    /// Upstream `Screen.deinit`; Rust's owned `Vec`s drop their memory, and
+    /// the cursor holds no heap state in this incrementally ported body (D11).
+    pub fn deinit(self) {}
+    /// Upstream `Screen.no_scrollback`: only `max_scrollback_bytes == 0`
+    /// triggers it; `null` (unlimited) does not.
+    pub fn no_scrollback(&self) -> bool {
+        self.pages.opts.max_size == Some(0)
     }
     pub fn assertIntegrity(&self) {
         todo!()
@@ -288,5 +331,31 @@ impl RenderState {
     }
     pub fn viewportStart(&self) -> usize {
         todo!()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 1:1 port of upstream `test "Screen forwards optional scrollback limits"`
+    /// (Screen.zig:3947). Same inputs and same three assertions; field reads
+    /// become method calls for the Rust seam (`limits()`, `no_scrollback()`).
+    #[test]
+    fn Screen_forwards_optional_scrollback_limits() {
+        let max_lines: usize = 123;
+        let s = Screen::init(ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: None,
+            max_scrollback_lines: Some(max_lines),
+            kitty_image_storage_limit: 10 * 1000 * 1000,
+        })
+        .unwrap();
+
+        assert_eq!(usize::MAX, s.pages.limits().bytes.explicit);
+        assert_eq!(max_lines, s.pages.limits().lines.explicit);
+        assert!(!s.no_scrollback());
+        s.deinit();
     }
 }

@@ -8,11 +8,14 @@
 // Upstream: src/terminal/c/render.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/result.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/unicode.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/c/io.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/c/sys.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/size_report.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/modes.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/color_scheme.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/focus.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/build_info.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/c/grid_ref.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! vt C ABI seam. W2 owns the real ABI; W0 freezes the signatures. The small
 //! self-contained encoders below are ported 1:1 with their upstream tests.
@@ -150,6 +153,19 @@ fn write_fixed(bytes: &[u8], out: Option<&mut [u8]>, written: &mut usize) -> Res
         _ => Result::out_of_space,
     }
 }
+
+// ---------------------------------------------------------------------------
+// io.zig
+// ---------------------------------------------------------------------------
+
+/// Mirrors upstream `src/terminal/c/io.zig`.
+pub mod io;
+/// Mirrors upstream `src/terminal/c/sys.zig`.
+pub mod sys;
+/// Mirrors upstream `src/terminal/c/terminal.zig` (NULL-check prefix).
+pub mod terminal;
+/// Mirrors upstream `src/terminal/c/grid_ref.zig` (NULL-check prefix).
+pub mod grid_ref;
 
 // ---------------------------------------------------------------------------
 // unicode.zig

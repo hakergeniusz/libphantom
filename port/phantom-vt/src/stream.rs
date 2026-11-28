@@ -15,6 +15,13 @@
 // Upstream: src/terminal/xt_checksum.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/stream_terminal.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/stream_continuation.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// T-140: OSC/iTerm2/ConEmu/Kitty-notification/clipboard-command and glyph APC parsers.
+// Upstream: src/terminal/osc/parsers/iterm2.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/osc/parsers/osc9.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/osc/parsers/kitty_desktop_notification.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/kitty/clipboard_command.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/apc/glyph/request.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/apc/glyph/execute.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Byte-in/action-out parser seam (T-0100).
 
@@ -37,6 +44,33 @@ pub mod paste;
 pub mod clipboard;
 pub mod continuation;
 pub mod engine;
+// T-130 backfill: self-contained payload parsers (upstream files listed in the
+// provenance header of each module).
+pub mod osc_semantic_prompt;
+pub mod osc_hierarchical_context;
+pub mod osc_kitty_clipboard;
+pub mod kitty_clipboard_write;
+pub mod apc_handler;
+// T-140 backfill: focused sub-batch of T-131 (provenance on each module).
+pub mod osc_iterm2;
+pub mod osc9;
+pub mod osc_kitty_desktop_notification;
+pub mod kitty_clipboard_command;
+pub mod apc_glyph_request;
+pub mod apc_glyph_execute;
+// T-141 backfill: focused sub-batch of T-131 (provenance on each module).
+pub mod osc_test_support;
+pub mod osc_change_window_title;
+pub mod osc_hyperlink;
+pub mod osc_clipboard_operation;
+pub mod osc_kitty_text_sizing;
+pub mod osc_kitty_dnd;
+pub mod osc_kitty_color;
+pub mod osc_color;
+pub mod osc_program_status;
+pub mod apc_glyph_response;
+pub mod apc_glyph_glossary;
+pub mod osc_core;
 
 pub use engine::Stream;
 

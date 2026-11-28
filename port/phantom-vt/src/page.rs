@@ -7,6 +7,13 @@
 // Upstream: src/terminal/compress/Page.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Grid/storage seam (T-0101): page, PageList, point, size.
+//!
+//! T-132 backfill: `cell` ports the self-contained packed `Cell` bit layout
+//! and `Mask` machinery from `page.zig` (remaining blocks waived in the report).
+//! T-143 backfill: `limits` ports the explicit byte/line limit semantics used
+//! by `Screen.init` (remaining blocks waived in the report).
+pub mod cell;
+pub mod limits;
 
 pub const grapheme_max_len: usize = 64;
 pub const max_page_size: u32 = u32::MAX;
@@ -258,5 +265,10 @@ impl PageList {
     }
     pub fn setMaxLines(&mut self, max: Option<usize>) {
         todo!()
+    }
+    /// Upstream `PageList.limits` exposed as a method so the existing seam
+    /// (constructed directly in `terminal.rs`) needs no new fields.
+    pub fn limits(&self) -> limits::Limits {
+        limits::Limits::from_explicit(self.opts.max_size, self.opts.max_lines)
     }
 }

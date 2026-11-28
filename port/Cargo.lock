@@ -473,6 +473,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
+name = "phantom-app"
+version = "0.1.0"
+dependencies = [
+ "phantom-core",
+ "phantom-render",
+ "phantom-termio",
+ "phantom-util",
+ "phantom-vt",
+]
+
+[[package]]
+name = "phantom-capi"
+version = "0.1.0"
+dependencies = [
+ "phantom-app",
+ "phantom-core",
+ "phantom-render",
+ "phantom-termio",
+ "phantom-util",
+ "phantom-vt",
+]
+
+[[package]]
 name = "phantom-cli"
 version = "0.1.0"
 dependencies = [

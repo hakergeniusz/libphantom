@@ -332,4 +332,61 @@ mod tests {
         for &b in b"\x1b[5C" { s.next(b).unwrap(); }
         assert_eq!(s.handler.take(), vec!["cursor_right"]);
     }
+
+    // Collects printed codepoints, mirroring the handler in upstream's
+    // "ground state UTF-8-decoded C1 controls are ignored" test.
+    struct CpCollector(Vec<u32>);
+    impl Handler for CpCollector {
+        type Error = ();
+        fn vt(&mut self, action: Action) -> Result<(), ()> {
+            if let Action::Print(p) = action {
+                self.0.push(p.codepoint);
+            }
+            Ok(())
+        }
+    }
+
+    // upstream test: "stream: ground state UTF-8-decoded C1 controls are ignored"
+    #[test]
+    fn ground_state_utf8_decoded_c1_controls_are_ignored() {
+        for c in 0x80u8..0xA0 {
+            let enc: [u8; 2] = [0xC2, c];
+
+            // Scalar path.
+            let mut s = Stream::init(CpCollector(Vec::new()));
+            for &b in &[b'A', enc[0], enc[1], b'B'] {
+                s.next(b).unwrap();
+            }
+            assert_eq!(s.handler.0, vec![b'A' as u32, b'B' as u32]);
+
+            // Batched path.
+            let mut s = Stream::init(CpCollector(Vec::new()));
+            s.write_slice(&[b'A', b'B', enc[0], enc[1], b'C', b'D']).unwrap();
+            assert_eq!(s.handler.0, vec![b'A' as u32, b'B' as u32, b'C' as u32, b'D' as u32]);
+
+            // Long printable run on either side of the control.
+            let mut input = [b'A'; 66];
+            input[32] = enc[0];
+            input[33] = enc[1];
+            let mut s = Stream::init(CpCollector(Vec::new()));
+            s.write_slice(&input).unwrap();
+            assert_eq!(s.handler.0.len(), 64);
+            assert!(s.handler.0.iter().all(|&cp| cp == b'A' as u32));
+        }
+
+        // U+00A0 (NBSP) still prints.
+        let mut s = Stream::init(CpCollector(Vec::new()));
+        s.write_slice(&[0xC2, 0xA0]).unwrap();
+        assert_eq!(s.handler.0, vec![0xA0]);
+
+        // A continuation byte in the C1 range still prints: "Ü" is 0xC3 0x9C.
+        let mut s = Stream::init(CpCollector(Vec::new()));
+        s.write_slice("Ü".as_bytes()).unwrap();
+        assert_eq!(s.handler.0, vec![0xDC]);
+
+        // A raw C1 byte is ill-formed UTF-8: U+FFFD replacement.
+        let mut s = Stream::init(CpCollector(Vec::new()));
+        s.write_slice(&[0x9B]).unwrap();
+        assert_eq!(s.handler.0, vec![0xFFFD]);
+    }
 }
