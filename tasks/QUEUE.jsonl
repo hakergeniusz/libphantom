@@ -90,17 +90,17 @@
 {"id":"T-0183","type":"w3","area":"W3","title":"W3-5 B1: residual config/input/font/render waivers","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0184","type":"w3","area":"W3","title":"W3-5 B2: fault injection + semantic_failure + DECRQSS decisions","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0185","type":"w3","area":"W3","title":"close all-action CLI byte diffs","status":"queued","deps":["T-0306"],"outputs":["port/phantom-cli"],"owner":null}
-{"id":"T-0186","type":"w35","area":"W3.5","title":"T-0186","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0187","type":"w35","area":"W3.5","title":"T-0187","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0188","type":"w35","area":"W3.5","title":"T-0188","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0189","type":"w35","area":"W3.5","title":"T-0189","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0190","type":"w35","area":"W3.5","title":"T-0190","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0191","type":"w35","area":"W3.5","title":"T-0191","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0310","type":"w35","area":"W3.5","title":"T-0310","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0186","type":"w35","area":"W3.5","title":"T-0186","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0187","type":"w35","area":"W3.5","title":"T-0187","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0188","type":"w35","area":"W3.5","title":"T-0188","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0189","type":"w35","area":"W3.5","title":"T-0189","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0190","type":"w35","area":"W3.5","title":"T-0190","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0191","type":"w35","area":"W3.5","title":"T-0191","status":"done","deps":[],"outputs":[],"owner":"w35"}
+{"id":"T-0310","type":"w35","area":"W3.5","title":"T-0310","status":"claimed","deps":[],"outputs":[],"owner":"orchestrator"}
 {"id":"T-0311","type":"w35","area":"W3.5","title":"T-0311","status":"done","deps":[],"outputs":[],"owner":"orchestrator"}
 {"id":"T-0192","type":"w4","area":"W4-B1","title":"B1 vt dispatch residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0193","type":"w4","area":"W4-B1","title":"B1 Screen/Page/snapshot residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0194","type":"w4","area":"W4-B1","title":"B1 kitty/C residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0195","type":"w4","area":"W4-B1","title":"B1 config/input/font/render residual","status":"queued","deps":["T-0310"],"outputs":["port/"],"owner":null}
-{"id":"T-0196","type":"interface","area":"W35","title":"DECBI/DECFI escape dispatch","status":"done","deps":["T-0190"],"outputs":["port/phantom-vt"],"owner":"orchestrator"}
-{"id":"T-0197","type":"interface","area":"W35","title":"dump v2 comparator + KITTY bucket","status":"done","deps":["T-0191"],"outputs":["tools/"],"owner":"orchestrator"}
+{"id":"T-0196","type":"interface","area":"W35","title":"DECBI/DECFI escape dispatch","status":"done","deps":["T-0190"],"outputs":["port/phantom-vt"],"owner":"w35"}
+{"id":"T-0197","type":"interface","area":"W35","title":"dump v2 comparator + KITTY bucket","status":"done","deps":["T-0191"],"outputs":["tools/"],"owner":"w35"}
