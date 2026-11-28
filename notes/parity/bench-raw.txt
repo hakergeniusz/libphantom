@@ -1,0 +1,69 @@
+<!-- SPDX-License-Identifier: MIT -->
+<!-- Copyright (c) 2026 libphantom contributors (MIT). Upstream pin c4b980bff796ec248a395241593779c5bfa08a29. -->
+Raw criterion output, T-0303, 2026-11-28. Compiler warnings (~1.5k lines of
+skeleton-stage non_snake_case/unused warnings) were filtered out; every
+criterion line is reproduced verbatim. Full stdout+stderr as captured:
+/tmp/ai-agent/t0303-bench-run.log (ephemeral scratch).
+
+Command (cwd /home/hakergeniusz/Projects/libphantom/port):
+flock -x /home/hakergeniusz/Projects/libphantom/tasks/build.lock -c 'CARGO_TARGET_DIR=/var/cache/zstd5/libphantom-target nice -n 19 ionice -c 3 cargo bench -p phantom-corpus --bench synthetic -- --warm-up-time 0.3 --measurement-time 0.6 --sample-size 10'
+Exit code: 0
+
+Gnuplot not found, using plotters backend
+Benchmarking synthetic/bytes
+Benchmarking synthetic/bytes: Warming up for 300.00 ms
+Benchmarking synthetic/bytes: Collecting 10 samples in estimated 600.10 ms (149k iterations)
+Benchmarking synthetic/bytes: Analyzing
+synthetic/bytes         time:   [3.8424 µs 4.0084 µs 4.2228 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high severe
+
+Benchmarking synthetic/utf8
+Benchmarking synthetic/utf8: Warming up for 300.00 ms
+Benchmarking synthetic/utf8: Collecting 10 samples in estimated 600.31 ms (13k iterations)
+Benchmarking synthetic/utf8: Analyzing
+synthetic/utf8          time:   [36.752 µs 38.292 µs 40.759 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild
+
+Benchmarking synthetic/kitty
+Benchmarking synthetic/kitty: Warming up for 300.00 ms
+Benchmarking synthetic/kitty: Collecting 10 samples in estimated 600.29 ms (104k iterations)
+Benchmarking synthetic/kitty: Analyzing
+synthetic/kitty         time:   [5.6335 µs 5.6664 µs 5.7113 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild
+
+Benchmarking synthetic/osc
+Benchmarking synthetic/osc: Warming up for 300.00 ms
+Benchmarking synthetic/osc: Collecting 10 samples in estimated 600.01 ms (3.6M iterations)
+Benchmarking synthetic/osc: Analyzing
+synthetic/osc           time:   [150.39 ns 151.22 ns 152.64 ns]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild
+
+Benchmarking synthetic/styled
+Benchmarking synthetic/styled: Warming up for 300.00 ms
+Benchmarking synthetic/styled: Collecting 10 samples in estimated 600.98 ms (26k iterations)
+Benchmarking synthetic/styled: Analyzing
+synthetic/styled        time:   [20.642 µs 21.955 µs 23.320 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild
+
+Benchmarking benchmark/page-compression/compress
+Benchmarking benchmark/page-compression/compress: Warming up for 300.00 ms
+Benchmarking benchmark/page-compression/compress: Collecting 10 samples in estimated 601.65 ms (13k iterations)
+Benchmarking benchmark/page-compression/compress: Analyzing
+benchmark/page-compression/compress
+                        time:   [41.277 µs 42.232 µs 44.102 µs]
+Found 2 outliers among 10 measurements (20.00%)
+  2 (20.00%) high severe
+
+Benchmarking benchmark/page-compression/decompress
+Benchmarking benchmark/page-compression/decompress: Warming up for 300.00 ms
+Benchmarking benchmark/page-compression/decompress: Collecting 10 samples in estimated 600.59 ms (23k iterations)
+Benchmarking benchmark/page-compression/decompress: Analyzing
+benchmark/page-compression/decompress
+                        time:   [25.427 µs 27.187 µs 29.196 µs]
+Found 1 outliers among 10 measurements (10.00%)
+  1 (10.00%) high mild

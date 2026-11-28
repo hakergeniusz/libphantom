@@ -1,0 +1,62 @@
+libphantom-parser-dump v1
+size 35
+P 0 escape -
+P 1 osc_string -
+P 2 osc_string -
+P 3 osc_string -
+P 4 osc_string -
+P 5 osc_string -
+P 6 osc_string -
+P 7 ground -
+P 8 ground print/d:88
+P 9 escape -
+P 10 osc_string -
+P 11 osc_string -
+P 12 osc_string -
+P 13 osc_string -
+P 14 osc_string -
+P 15 osc_string -
+P 16 ground -
+P 17 escape -
+P 18 osc_string -
+P 19 osc_string -
+P 20 osc_string -
+P 21 osc_string -
+P 22 osc_string -
+P 23 osc_string -
+P 24 ground -
+P 25 escape -
+P 26 osc_string -
+P 27 osc_string -
+P 28 osc_string -
+P 29 osc_string -
+P 30 osc_string -
+P 31 osc_string -
+P 32 osc_string -
+P 33 osc_string -
+P 34 ground -
+W 0 0
+W 7 0
+W 27 0
+W 32 1
+W 127 0
+W 128 0
+W 769 0
+W 8203 0
+W 8205 0
+W 65039 0
+W 55296 0
+W 19968 2
+W 65313 2
+W 44032 2
+W 128512 2
+W 127462 2
+W 11835 2
+W 1114111 1
+F gained 1b5b49
+F lost 1b5b4f
+O 0 68656c6c6f
+O 1 610962
+O 2 err
+O 3 -
+END

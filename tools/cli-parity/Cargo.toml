@@ -1,0 +1,10 @@
+[package]
+name = "phantom-cli-parity-harness"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace]
+
+[dependencies]
+phantom-cli = { path = "../../port/phantom-cli" }

@@ -1,0 +1,58 @@
+libphantom-parser-dump v1
+size 31
+P 0 ground print/d:104
+P 1 ground print/d:101
+P 2 ground print/d:108
+P 3 ground print/d:108
+P 4 ground print/d:111
+P 5 ground execute/d:13
+P 6 ground execute/d:10
+P 7 escape -
+P 8 csi_entry -
+P 9 csi_param -
+P 10 csi_param -
+P 11 csi_param -
+P 12 csi_param -
+P 13 ground csi_dispatch/f:109;i:-;p:1,31;s:-
+P 14 ground print/d:114
+P 15 ground print/d:101
+P 16 ground print/d:100
+P 17 escape -
+P 18 csi_entry -
+P 19 csi_param -
+P 20 ground csi_dispatch/f:109;i:-;p:0;s:-
+P 21 ground execute/d:10
+P 22 escape -
+P 23 csi_entry -
+P 24 csi_param -
+P 25 ground csi_dispatch/f:74;i:-;p:2;s:-
+P 26 ground print/d:100
+P 27 ground print/d:111
+P 28 ground print/d:110
+P 29 ground print/d:101
+P 30 ground execute/d:10
+W 0 0
+W 7 0
+W 27 0
+W 32 1
+W 127 0
+W 128 0
+W 769 0
+W 8203 0
+W 8205 0
+W 65039 0
+W 55296 0
+W 19968 2
+W 65313 2
+W 44032 2
+W 128512 2
+W 127462 2
+W 11835 2
+W 1114111 1
+F gained 1b5b49
+F lost 1b5b4f
+O 0 68656c6c6f
+O 1 610962
+O 2 err
+O 3 -
+END

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors (MIT)
+# Small offscreen GL smoke harness for T-0304; not part of the port workspace.
+
+[package]
+name = "gl-smoke"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+phantom-render = { path = "../../port/phantom-render" }
+glow = "0.18.0"
+glutin = { version = "0.32.3", default-features = false, features = ["egl"] }
+
+[workspace]
