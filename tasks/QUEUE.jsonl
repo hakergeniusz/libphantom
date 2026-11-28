@@ -1,0 +1,25 @@
+{"id":"T-0001","type":"infra","area":"base","title":"Repo init + pin upstream","status":"claimed","deps":[],"outputs":["BASELINE.md","LICENSE","NOTICE.md","upstream/"],"owner":"orchestrator"}
+{"id":"T-0002","type":"oracle","area":"base","title":"Zig 0.17 oracle build + zig build test","status":"queued","deps":["T-0001"],"outputs":["notes/oracle.md","/var/cache/zstd5/zig-0.17/"],"owner":null}
+{"id":"T-0003","type":"mapping","area":"base","title":"Area map + test-block inventory + libghostty-vt boundary","status":"queued","deps":["T-0001"],"outputs":["notes/area-map.md"],"owner":null}
+{"id":"T-0004","type":"decisions","area":"base","title":"Decision spikes D1..D11 (+ D11 idiom guide)","status":"queued","deps":["T-0001","T-0003"],"outputs":["notes/decisions.md","notes/zig-to-rust-idioms.md"],"owner":null}
+{"id":"T-0005","type":"tooling","area":"base","title":"Differential dumper + test runner + corpus generator + cache packer","status":"queued","deps":["T-0002","T-0003"],"outputs":["tools/"],"owner":null}
+{"id":"T-0006","type":"seam","area":"base","title":"Compiling skeleton crates (W1 gate)","status":"queued","deps":["T-0003","T-0004"],"outputs":["port/"],"owner":null}
+{"id":"T-0100","type":"port","area":"A1a-terminal-parser","title":"Terminal parser + escape sequences","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0101","type":"port","area":"A1b-terminal-screen","title":"Terminal screen + page storage","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0102","type":"port","area":"A1c-terminal-extras","title":"Terminal selection/search/charsets/OSC/kitty","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0103","type":"port","area":"A2-simd","title":"SIMD parser (scalar-first)","status":"queued","deps":["T-0006","T-0100"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0104","type":"port","area":"A3-unicode","title":"Unicode tables + properties","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0105","type":"port","area":"A4-terminfo","title":"Terminfo parsing/encoding","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0106","type":"port","area":"A5-termio","title":"Termio IO threads + pty glue","status":"queued","deps":["T-0006"],"outputs":["port/phantom-termio"],"owner":null}
+{"id":"T-0107","type":"port","area":"A6-config","title":"Config format + diagnostics","status":"queued","deps":["T-0006"],"outputs":["port/phantom-core"],"owner":null}
+{"id":"T-0108","type":"port","area":"A7-input","title":"Input key encoding + bindings","status":"queued","deps":["T-0006"],"outputs":["port/phantom-core"],"owner":null}
+{"id":"T-0109","type":"port","area":"A8-app-surface","title":"App/Surface/mailbox/action core","status":"queued","deps":["T-0006"],"outputs":["port/phantom-core"],"owner":null}
+{"id":"T-0110","type":"port","area":"A9-font","title":"Font discovery/faces/shaping/sprites","status":"queued","deps":["T-0006"],"outputs":["port/phantom-font"],"owner":null}
+{"id":"T-0111","type":"port","area":"A10-renderer","title":"OpenGL renderer + GLSL shaders","status":"queued","deps":["T-0006"],"outputs":["port/phantom-render"],"owner":null}
+{"id":"T-0112","type":"port","area":"A11-os","title":"Linux OS glue","status":"queued","deps":["T-0006"],"outputs":["port/phantom-os"],"owner":null}
+{"id":"T-0113","type":"port","area":"A12-cli","title":"CLI + actions","status":"queued","deps":["T-0006"],"outputs":["port/phantom-cli"],"owner":null}
+{"id":"T-0114","type":"port","area":"A13-datastruct","title":"Shared containers + sync primitives","status":"queued","deps":["T-0006"],"outputs":["port/phantom-util"],"owner":null}
+{"id":"T-0115","type":"port","area":"A14-inspector","title":"Inspector (feature-gated)","status":"queued","deps":["T-0006"],"outputs":["port/phantom-inspector"],"owner":null}
+{"id":"T-0116","type":"port","area":"A15-shell-integration","title":"Shell integration scripts + data","status":"queued","deps":["T-0006"],"outputs":["port/phantom-termio"],"owner":null}
+{"id":"T-0117","type":"port","area":"A16-misc","title":"Crash/synthetic/benchmark/stb","status":"queued","deps":["T-0006"],"outputs":["various"],"owner":null}
+{"id":"T-0200","type":"integration","area":"W2-capi","title":"vt C API packaging + internal ABI + example embedders","status":"queued","deps":["T-0100","T-0101","T-0102","T-0109"],"outputs":["port/phantom-capi"],"owner":null}
