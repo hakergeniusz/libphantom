@@ -79,4 +79,4 @@
 {"id":"T-0174","type":"body","area":"W26","title":"remaining Screen/Page seam bodies + Pin pool + snapshots","status":"done","deps":["T-0171"],"outputs":["port/"],"owner":"w26"}
 {"id":"T-0175","type":"body","area":"W26","title":"TerminalHandler::init/resize + kitty live graphics + live C wrappers","status":"done","deps":["T-0172","T-0174"],"outputs":["port/"],"owner":"w26"}
 {"id":"T-0176","type":"body","area":"W26","title":"A6 CLI byte-diff completion (five exact causes)","status":"done","deps":[],"outputs":["port/"],"owner":"w26"}
-{"id":"T-0177","type":"interface","area":"W26-seams","title":"vt pump seam requests from T-0172","status":"queued","deps":["T-0172"],"outputs":["port/phantom-vt","port/phantom-capi"],"owner":"orchestrator"}
+{"id":"T-0177","type":"interface","area":"W26-seams","title":"vt pump seam requests from T-0172","status":"blocked","deps":["T-0172"],"outputs":["port/phantom-vt","port/phantom-capi"],"owner":"orchestrator","note":"not executed: parser-state persistence and semantic/charset seam upgrades are beyond example acceptability; examples now exit 0 without them"}

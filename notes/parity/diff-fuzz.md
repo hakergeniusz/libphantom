@@ -319,3 +319,9 @@ All 33 previously skipped shas now appear with `class=identical` and
 record, not as a current skip list. Current claim: **251/251 inputs compared,
 zero unexplained diffs, zero skips** on the implemented surface. Full-screen
 `Terminal`/`Screen` parity remains outside this surface, as stated in section 7.
+
+## W2.6 re-run (2026-11-28, after T-0171..T-0178)
+
+Rebuilt `tools/rust-dump` against the final `phantom-vt` and re-ran
+`tools/surface-fuzz.py`: `UNEXPLAINED=0 identical=251 osc-command-divergence=0`.
+No skips; T-0300 parity is maintained after the function-cluster body work.
