@@ -28,3 +28,11 @@
 {"id":"T-0121","type":"interface","area":"cross-crate","title":"vt C API input encoders","status":"blocked","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
 {"id":"T-0122","type":"interface","area":"cross-crate","title":"renderer ChangeConfig payload","status":"blocked","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
 {"id":"T-0123","type":"interface","area":"cross-crate","title":"src/lib seam placement (informational)","status":"done","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
+{"id":"T-130","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 1","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-131","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 2","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-132","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 3","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-133","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 4","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-134","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 5","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-135","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 6","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-136","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 7","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-137","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 8","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
