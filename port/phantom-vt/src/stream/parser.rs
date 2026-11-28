@@ -80,6 +80,10 @@ pub struct Parser {
     pub param_acc: u16,
     pub param_acc_idx: u8,
     pub osc_parser: osc_parser::Parser,
+    /// T-0180: a string (OSC/APC/DCS) ended with ESC; the following `\` is
+    /// the ST byte, not a DECALN escape. Upstream's parser consumes it in
+    /// the string grammar; the flat Rust table needs one byte of memory.
+    pub st_pending: bool,
 }
 
 impl Parser {
@@ -94,6 +98,7 @@ impl Parser {
             param_acc: 0,
             param_acc_idx: 0,
             osc_parser: osc_parser::Parser::init(),
+            st_pending: false,
         }
     }
 
@@ -103,6 +108,13 @@ impl Parser {
 
     /// Consumes one byte and returns up to three actions: exit, transition, entry.
     pub fn next(&mut self, c: u8) -> [Option<ParserAction>; 3] {
+        if self.st_pending {
+            self.st_pending = false;
+            if c == b'\\' {
+                self.state = ParserState::Ground;
+                return [None, None, None];
+            }
+        }
         let effect = TABLE[c as usize][self.state as usize];
         let next_state = effect.state;
         let action = effect.action;
@@ -116,6 +128,12 @@ impl Parser {
                 _ => None,
             }
         };
+        if c == 0x1B && matches!(
+            self.state,
+            ParserState::OscString | ParserState::DcsPassthrough | ParserState::SosPmApcString
+        ) {
+            self.st_pending = true;
+        }
 
         let transition = self.do_action(action, c);
 

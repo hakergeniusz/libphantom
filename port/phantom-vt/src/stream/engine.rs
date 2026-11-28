@@ -139,14 +139,38 @@ impl<H: Handler> Stream<H> {
             0x0A | 0x0B | 0x0C => self.handler.vt(Action::Linefeed),
             0x0D => self.handler.vt(Action::CarriageReturn),
             0x0E => self.handler.vt(Action::InvokeCharset(super::ConfigureCharset {
-                slot: super::CharsetActiveSlot::GL, set: super::CharsetSlot::G1 })),
+                slot: super::CharsetActiveSlot::GL, set: super::CharsetSlot::G1,
+                 charset: super::Charset::Utf8 })),
             0x0F => self.handler.vt(Action::InvokeCharset(super::ConfigureCharset {
-                slot: super::CharsetActiveSlot::GL, set: super::CharsetSlot::G0 })),
+                slot: super::CharsetActiveSlot::GL, set: super::CharsetSlot::G0,
+                 charset: super::Charset::Utf8 })),
             _ => Ok(()),
         }
     }
 
     fn esc_dispatch(&mut self, esc: &super::Esc) -> Result<(), H::Error> {
+        // T-0180: ESC ( A/B/0 selects a charset slot. Upstream
+        // stream.zig:3116-3144 / 3173-3183.
+        if esc.intermediates.len() == 1 {
+            let slot = match esc.intermediates[0] {
+                b'(' => super::CharsetSlot::G0,
+                b')' => super::CharsetSlot::G1,
+                b'*' => super::CharsetSlot::G2,
+                b'+' => super::CharsetSlot::G3,
+                _ => return Ok(()),
+            };
+            let charset = match esc.final_byte {
+                b'B' => super::Charset::Ascii,
+                b'A' => super::Charset::British,
+                b'0' => super::Charset::DecSpecial,
+                _ => return Ok(()),
+            };
+            return self.handler.vt(Action::ConfigureCharset(super::ConfigureCharset {
+                slot: super::CharsetActiveSlot::GL,
+                set: slot,
+                charset,
+            }));
+        }
         if !esc.intermediates.is_empty() { return Ok(()); }
         let a = match esc.final_byte {
             b'c' => Action::FullReset,
@@ -172,6 +196,17 @@ impl<H: Handler> Stream<H> {
             match p.len() { n if n > idx => p[idx] as usize, _ => default }
         };
         let movement = |idx: usize| CursorMovement { n: one(idx, 1) };
+        // T-0180: secondary/tertiary DA and XTVERSION use CSI intermediates.
+        if csi.final_byte == b'c' && !csi.intermediates.is_empty() {
+            return self.handler.vt(Action::DeviceAttributes(match csi.intermediates.first() {
+                Some(b'>') => crate::terminal::DeviceAttributeReq::Secondary,
+                Some(b'=') => crate::terminal::DeviceAttributeReq::Tertiary,
+                _ => crate::terminal::DeviceAttributeReq::Primary,
+            }));
+        }
+        if csi.final_byte == b'q' && csi.intermediates.first() == Some(&b'>') {
+            return self.handler.vt(Action::Xtversion);
+        }
         if !csi.intermediates.is_empty() {
             let private = csi.intermediates.iter().any(|&b| b == b'?');
             if private {
@@ -187,12 +222,14 @@ impl<H: Handler> Stream<H> {
                     }
                     b's' => { for &v in p { if let Some(m) = super::mode_from_int(v, false) { self.handler.vt(Action::SaveMode(m))?; } } return Ok(()); }
                     b'r' => { for &v in p { if let Some(m) = super::mode_from_int(v, false) { self.handler.vt(Action::RestoreMode(m))?; } } return Ok(()); }
+                    b'n' => { let kind = one(0, 0) as u16; return self.handler.vt(Action::DeviceStatus(super::DeviceStatus { kind, private: true })); }
                     _ => return Ok(()),
                 }
             }
             return Ok(());
         }
         let action = match csi.final_byte {
+            b'c' => Action::DeviceAttributes(crate::terminal::DeviceAttributeReq::Primary),
             b'A' | b'k' => Action::CursorUp(movement(0)),
             b'B' => Action::CursorDown(movement(0)),
             b'C' => Action::CursorRight(movement(0)),
@@ -244,9 +281,19 @@ impl<H: Handler> Stream<H> {
             b's' => Action::SaveCursor,
             b'u' => Action::RestoreCursor,
             b'g' => if one(0, 0) == 3 { Action::TabClearAll } else { Action::TabClearCurrent },
-            b'c' => Action::DeviceAttributes(crate::terminal::DeviceAttributeReq::Primary),
-            b'n' => Action::DeviceStatus(super::DeviceStatus { kind: 0 }),
-            b't' => Action::SizeReport(SizeReportStyle::Csi14T),
+            b'n' => Action::DeviceStatus(super::DeviceStatus { kind: one(0, 0) as u16, private: false }),
+            b't' => match one(0, 0) {
+                14 => Action::SizeReport(SizeReportStyle::Csi14T),
+                16 => Action::SizeReport(SizeReportStyle::Csi16T),
+                18 => Action::SizeReport(SizeReportStyle::Csi18T),
+                19 => Action::SizeReport(SizeReportStyle::Csi19T),
+                21 => Action::SizeReport(SizeReportStyle::Csi21T),
+                8 => Action::ResizeWindow(super::ResizeWindow {
+                    cols: one(2, 0) as u16,
+                    rows: one(1, 0) as u16,
+                }),
+                _ => return Ok(()),
+            },
             _ => return Ok(()),
         };
         self.handler.vt(action)
@@ -259,6 +306,12 @@ impl<H: Handler> Stream<H> {
             Command::ReportPwd { value } => Action::ReportPwd(super::ReportPwd { uri: value }),
             Command::HyperlinkEnd => Action::EndHyperlink,
             Command::MouseShape { value } => Action::MouseShape(crate::terminal::MouseShape::Custom(value)),
+            Command::ShowDesktopNotification { title, body } => {
+                Action::ShowDesktopNotification(super::ShowDesktopNotification { title, body })
+            }
+            Command::ConemuProgressReport(p) => Action::ProgressReport(p),
+            Command::ProgramStatus(p) => Action::ProgramStatus(p),
+            Command::SemanticPrompt(p) => Action::SemanticPrompt(p),
             _ => return Ok(()),
         };
         self.handler.vt(a)

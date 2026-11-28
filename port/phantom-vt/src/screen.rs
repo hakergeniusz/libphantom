@@ -327,17 +327,23 @@ impl Screen {
     /// orchestrator card).
     fn intern_pending_style(&mut self, attr: style::Attribute) {
         let Some(page) = self.pages.pages.last_mut() else { return };
-        let current = if (self.cursor.x as usize) < page.cells.len() {
-            page.cells[self.cursor.x as usize].styleId()
+        // With cell backing, the pending style is the one referenced by the
+        // cursor cell. Before the first print there are no cells, so the most
+        // recently interned style is the faithful stand-in for upstream's
+        // cursor pen (T-0184 DECRQSS decision).
+        let base = if (self.cursor.x as usize) < page.cells.len() {
+            let id = page.cells[self.cursor.x as usize].styleId();
+            page.styles
+                .items
+                .get(id as usize)
+                .map(|s| style::Style::from_bits(s.0))
         } else {
-            style::default_id
-        };
-        let base = page
-            .styles
-            .items
-            .get(current as usize)
-            .map(|s| style::Style::from_bits(s.0))
-            .unwrap_or(style::Style::empty());
+            page.styles
+                .items
+                .last()
+                .map(|s| style::Style::from_bits(s.0))
+        }
+        .unwrap_or(style::Style::empty());
         let next = base.with_attribute(attr);
         if next.is_default() {
             page.styles.items.clear();

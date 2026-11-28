@@ -228,6 +228,11 @@ impl Terminal {
         // `page::Page::grapheme_map`, so only the break/no-break decision is
         // reproduced here (VS15/VS16 width effects are freshly waived).
         if c > 255 && self.modes.get(Mode::grapheme_cluster) {
+            if crate::unicode::codepointWidth(c) == 0 {
+                // A combining mark consumes the pending single shift even
+                // when it clusters with the preceding cell (T-0180).
+                self.charset.single_shift = None;
+            }
             if self.fc_try_grapheme_attach(c, right_limit)? {
                 return Ok(());
             }
@@ -240,6 +245,9 @@ impl Terminal {
         };
 
         if width == 0 {
+            // T-0180: a single shift is consumed by the next printed
+            // codepoint, including a zero-width combining mark (Terminal.zig:8296).
+            self.charset.single_shift = None;
             // Upstream attaches zero-width codepoints to the preceding cell.
             if self.modes.get(Mode::grapheme_cluster) {
                 return Ok(());
