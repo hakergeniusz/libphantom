@@ -126,6 +126,7 @@ impl Surface {
             },
             modes: ModeState::default(),
             scrolling_region: ScrollingRegion { top: 0, bottom: rows as usize - 1, left: 0, right: cols as usize - 1 },
+            ..Default::default()
         };
 
         let derived = DerivedConfig {

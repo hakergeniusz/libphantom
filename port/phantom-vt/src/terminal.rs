@@ -14,6 +14,8 @@
 // Upstream: src/terminal/tmux.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/search.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/cursor.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/xt_checksum.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/color.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/selection_codepoints.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/lib_vt.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
@@ -878,19 +880,145 @@ pub enum SizeReportStyle {
     Xtwinops,
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Colors {
-    pub palette: crate::screen::Palette,
+/// Stable-Rust stand-in for upstream `std.mem.Allocator` (`Terminal.gpa`).
+/// Rust `Vec` owns its allocations, so this type exists only to keep the
+/// upstream seam visible to body cards; OOM fault injection is waived (D11).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Allocator;
+
+/// Upstream `xt_checksum.Flags`: `packed struct(u5)`. In safe Rust the five
+/// fields stay named and in declaration order; no `#[repr]` is added because
+/// the type never crosses the C ABI (D11).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct XtChecksumFlags {
+    pub positive: bool,
+    pub no_attributes: bool,
+    pub no_trim: bool,
+    pub undrawn: bool,
+    pub full: bool,
 }
 
+/// Upstream `color.DynamicRGB` (color.zig:439).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicRGB {
+    pub r#override: Option<crate::screen::Rgb>,
+    pub default: Option<crate::screen::Rgb>,
+}
+
+impl DynamicRGB {
+    /// Upstream `DynamicRGB.unset`.
+    pub const UNSET: DynamicRGB = DynamicRGB { r#override: None, default: None };
+
+    pub fn get(self) -> Option<crate::screen::Rgb> {
+        self.r#override.or(self.default)
+    }
+
+    pub fn set(&mut self, color: crate::screen::Rgb) {
+        self.r#override = Some(color);
+    }
+
+    pub fn reset(&mut self) {
+        self.r#override = None;
+    }
+}
+
+impl Default for DynamicRGB {
+    fn default() -> Self {
+        Self::UNSET
+    }
+}
+
+/// Upstream `glyph.Glossary` (apc/glyph.zig) is already ported under the
+/// stream module; expose it under the terminal seam name for body cards.
+pub type GlyphGlossary = crate::stream::apc_glyph_glossary::Glossary;
+
+/// Upstream `kitty.dnd.State`, allocated only while a client accepts drops.
+/// The protocol payload is in `crate::osc::KittyDndProtocol`; this is the
+/// terminal-owned registration state.
+#[derive(Debug, Clone, Default)]
+pub struct KittyDndState {
+    pub accepting: bool,
+}
+
+/// Upstream `ansi.semantic_prompt.Redraw` default (`.true`).
+pub type ShellRedraw = crate::stream::osc_semantic_prompt::Redraw;
+
+/// Upstream `Terminal.Flags`: `packed struct` kept field-for-field, in order.
+/// No `#[repr]` is added: the struct is internal terminal state, not an ABI
+/// type, and Rust has no bit-packed named `bool` fields (D11).
 #[derive(Debug, Clone, Copy)]
+pub struct Flags {
+    pub shell_redraws_prompt: ShellRedraw,
+    pub modify_other_keys_2: bool,
+    pub mouse_event: mouse::Event,
+    pub mouse_format: mouse::Format,
+    pub mouse_shift_capture: MouseShiftCapture,
+    pub xt_checksum: XtChecksumFlags,
+    pub focused: bool,
+    pub visible: bool,
+    pub resize_pull_scrollback: bool,
+    pub password_input: bool,
+    pub selection_scroll: bool,
+    pub search_viewport_dirty: bool,
+    pub dirty: Dirty,
+}
+
+impl Default for Flags {
+    fn default() -> Self {
+        Flags {
+            shell_redraws_prompt: ShellRedraw::True,
+            modify_other_keys_2: false,
+            mouse_event: mouse::Event::None,
+            mouse_format: mouse::Format::X10,
+            mouse_shift_capture: MouseShiftCapture::Null,
+            xt_checksum: XtChecksumFlags::default(),
+            focused: true,
+            visible: true,
+            resize_pull_scrollback: true,
+            password_input: false,
+            selection_scroll: false,
+            search_viewport_dirty: false,
+            dirty: Dirty::default(),
+        }
+    }
+}
+
+/// Upstream `enum(u2) { null, false, true }` for XTSHIFTESCAPE.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum MouseShiftCapture {
+    #[default]
+    Null,
+    False,
+    True,
+}
+
+#[derive(Debug, Clone)]
+pub struct Colors {
+    pub background: DynamicRGB,
+    pub foreground: DynamicRGB,
+    pub cursor: DynamicRGB,
+    pub palette: crate::screen::color::DynamicPalette,
+}
+
+impl Default for Colors {
+    fn default() -> Self {
+        Colors {
+            background: DynamicRGB::UNSET,
+            foreground: DynamicRGB::UNSET,
+            cursor: DynamicRGB::UNSET,
+            palette: crate::screen::color::DynamicPalette::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TerminalCursor {
     pub is_default: bool,
     pub default_style: crate::screen::CursorStyle,
     pub default_blink: Option<bool>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct Options {
     pub cols: crate::page::CellCountInt,
     pub rows: crate::page::CellCountInt,
@@ -909,8 +1037,16 @@ impl Default for Options {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct Dirty(pub u64);
+/// Upstream `Terminal.Dirty` (Terminal.zig:233): terminal-level renderer
+/// flags, distinct from `crate::screen::Dirty`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Dirty {
+    pub palette: bool,
+    pub reverse_colors: bool,
+    pub clear: bool,
+    pub preedit: bool,
+    pub glyph_glossary: bool,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ScrollingRegion {
@@ -920,10 +1056,19 @@ pub struct ScrollingRegion {
     pub right: usize,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Upstream `Resize` (Terminal.zig:4930). `cell_size_px` is `null` when the
+/// caller only changes the cell grid, so pixel geometry is preserved.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CellSizePx {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Resize {
     pub cols: crate::page::CellCountInt,
     pub rows: crate::page::CellCountInt,
+    pub cell_size_px: Option<CellSizePx>,
 }
 
 #[derive(Debug)]
@@ -966,13 +1111,59 @@ pub struct XtChecksumRequest {
     pub rows: u16,
 }
 
+/// Upstream `Terminal` (Terminal.zig:48-165). Fields are kept in upstream
+/// declaration order; safe-Rust stand-ins replace Zig pointers/allocators
+/// (D2/D11) without changing names or semantics.
 pub struct Terminal {
-    pub cols: crate::page::CellCountInt,
-    pub rows: crate::page::CellCountInt,
     pub screens: ScreenSet,
-    pub cursor: TerminalCursor,
-    pub modes: crate::stream::ModeState,
+    pub status_display: crate::stream::ansi::StatusDisplay,
+    pub tabstops: crate::screen::tabstops::Tabstops,
+    pub rows: crate::page::CellCountInt,
+    pub cols: crate::page::CellCountInt,
+    pub width_px: u32,
+    pub height_px: u32,
     pub scrolling_region: ScrollingRegion,
+    pub pwd: Vec<u8>,
+    pub title: Vec<u8>,
+    pub colors: Colors,
+    pub previous_char: Option<u32>,
+    pub modes: crate::stream::ModeState,
+    pub cursor: TerminalCursor,
+    pub default_xt_checksum: XtChecksumFlags,
+    pub mouse_shape: mouse::Shape,
+    pub glyph_glossary: GlyphGlossary,
+    pub kitty_dnd: Option<KittyDndState>,
+    pub flags: Flags,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        Terminal {
+            screens: ScreenSet::default(),
+            status_display: crate::stream::ansi::StatusDisplay::Main,
+            tabstops: crate::screen::tabstops::Tabstops::init(80, 8).unwrap(),
+            rows: 24,
+            cols: 80,
+            width_px: 0,
+            height_px: 0,
+            scrolling_region: ScrollingRegion { top: 0, bottom: 23, left: 0, right: 79 },
+            pwd: Vec::new(),
+            title: Vec::new(),
+            colors: Colors::default(),
+            previous_char: None,
+            modes: crate::stream::ModeState::default(),
+            cursor: TerminalCursor {
+                is_default: true,
+                default_style: crate::screen::CursorStyle::Block,
+                default_blink: None,
+            },
+            default_xt_checksum: XtChecksumFlags::default(),
+            mouse_shape: mouse::Shape::Text,
+            glyph_glossary: GlyphGlossary::empty(),
+            kitty_dnd: None,
+            flags: Flags::default(),
+        }
+    }
 }
 
 impl Terminal {
@@ -1039,6 +1230,227 @@ impl Terminal {
     pub fn setCursorStyle(&mut self, value: crate::screen::CursorStyle) {
         todo!()
     }
+
+    // ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
+
+    /// Upstream `Terminal.setDefaultXtChecksum`.
+    pub fn setDefaultXtChecksum(&mut self, flags: XtChecksumFlags) {
+        todo!()
+    }
+    /// Upstream `Terminal.rectXtChecksum`.
+    pub fn rectXtChecksum(&self, req: XtChecksumRequest) -> u16 {
+        todo!()
+    }
+    /// Upstream `Terminal.setDefaultCursorStyle`.
+    pub fn setDefaultCursorStyle(&mut self, configured_style: crate::screen::CursorStyle) {
+        todo!()
+    }
+    /// Upstream `Terminal.setDefaultCursorBlink`.
+    pub fn setDefaultCursorBlink(&mut self, blink: Option<bool>) {
+        todo!()
+    }
+    /// Upstream `Terminal.gpa`: the terminal's general allocator seam.
+    pub fn gpa(&self) -> Allocator {
+        todo!()
+    }
+    /// Upstream `Terminal.printSliceAscii`.
+    pub fn printSliceAscii(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        todo!()
+    }
+    /// Upstream `Terminal.configureCharset`.
+    pub fn configureCharset(
+        &mut self,
+        slot: crate::stream::charsets::CharsetSlot,
+        set: crate::stream::charsets::Charset,
+    ) {
+        todo!()
+    }
+    /// Upstream `Terminal.invokeCharset`.
+    pub fn invokeCharset(
+        &mut self,
+        active: crate::stream::charsets::CharsetActiveSlot,
+        slot: crate::stream::charsets::CharsetSlot,
+        single: bool,
+    ) {
+        todo!()
+    }
+    /// Upstream `Terminal.setProtectedMode`.
+    pub fn setProtectedMode(&mut self, mode: crate::stream::ansi::ProtectedMode) {
+        todo!()
+    }
+    /// Upstream `Terminal.semanticPrompt`.
+    pub fn semanticPrompt(&mut self, cmd: crate::stream::osc_semantic_prompt::Command) -> Result<(), Error> {
+        todo!()
+    }
+    /// Upstream `Terminal.cursorIsAtPrompt`.
+    pub fn cursorIsAtPrompt(&self) -> bool {
+        todo!()
+    }
+    /// Upstream `Terminal.horizontalTab` / `horizontalTabBack`.
+    pub fn horizontalTab(&mut self) {
+        todo!()
+    }
+    pub fn horizontalTabBack(&mut self) {
+        todo!()
+    }
+    /// Upstream `Terminal.tabClear` / `tabSet` / `tabReset`.
+    pub fn tabClear(&mut self, cmd: crate::stream::csi::TabClear) {
+        todo!()
+    }
+    pub fn tabSet(&mut self) {
+        todo!()
+    }
+    pub fn tabReset(&mut self) {
+        todo!()
+    }
+    /// Upstream `Terminal.index` / `reverseIndex`.
+    pub fn index(&mut self) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn reverseIndex(&mut self) {
+        todo!()
+    }
+    /// Upstream `Terminal.setCursorPos` and its row/column helpers.
+    pub fn setCursorPos(&mut self, row_req: usize, col_req: usize) {
+        todo!()
+    }
+    pub fn setCursorRow(&mut self, row: usize) {
+        todo!()
+    }
+    pub fn setCursorCol(&mut self, col: usize) {
+        todo!()
+    }
+    pub fn cursorRowRelative(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn cursorColRelative(&mut self, count: usize) {
+        todo!()
+    }
+    /// Upstream `Terminal.setTopAndBottomMargin` / `setLeftAndRightMargin`.
+    pub fn setTopAndBottomMargin(&mut self, top_req: usize, bottom_req: usize) {
+        todo!()
+    }
+    pub fn setLeftAndRightMargin(&mut self, left_req: usize, right_req: usize) {
+        todo!()
+    }
+    /// Upstream `Terminal.scrollDown` / `scrollUp` / `scrollViewport`.
+    pub fn scrollDown(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn scrollUp(&mut self, count: usize) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn scrollViewport(&mut self, behavior: ScrollViewport) {
+        todo!()
+    }
+    pub fn compressionActivity(&self) -> u64 {
+        todo!()
+    }
+    /// Upstream line/column editing methods.
+    pub fn insertLines(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn deleteLines(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn insertBlanks(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn deleteChars(&mut self, count_req: usize) {
+        todo!()
+    }
+    pub fn insertColumns(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn deleteColumns(&mut self, count: usize) {
+        todo!()
+    }
+    pub fn backIndex(&mut self) {
+        todo!()
+    }
+    pub fn forwardIndex(&mut self) {
+        todo!()
+    }
+    pub fn eraseChars(&mut self, count_req: usize) {
+        todo!()
+    }
+    pub fn eraseLine(&mut self, mode: crate::stream::csi::EraseLine, protected_req: bool) {
+        todo!()
+    }
+    pub fn eraseDisplay(&mut self, mode: crate::stream::csi::EraseDisplay, protected_req: bool) {
+        todo!()
+    }
+    pub fn decaln(&mut self) -> Result<(), Error> {
+        todo!()
+    }
+    /// Upstream SGR entry points.
+    pub fn setAttribute(&mut self, attr: crate::stream::sgr::Attribute) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn setAttributes(&mut self, parser: crate::stream::sgr::SgrParser) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn printAttributes(&mut self, buf: &mut [u8]) -> Result<&[u8], Error> {
+        todo!()
+    }
+    /// Upstream OSC 7 / OSC 0-2 stored strings (NUL-terminated in Zig; the
+    /// Rust seam keeps the raw bytes including the terminator).
+    pub fn setPwd(&mut self, pwd: &[u8]) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn getPwd(&self) -> Option<&[u8]> {
+        todo!()
+    }
+    pub fn setTitle(&mut self, title: &[u8]) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn getTitle(&self) -> Option<&[u8]> {
+        todo!()
+    }
+    /// Upstream screen selection and reset paths.
+    pub fn switchScreen(&mut self, key: ScreenKey) -> Result<Option<&mut crate::screen::Screen>, Error> {
+        todo!()
+    }
+    pub fn switchScreenMode(&mut self, mode: SwitchScreenMode, enabled: bool) -> Result<(), Error> {
+        todo!()
+    }
+    pub fn plainString(&self) -> Result<String, Error> {
+        todo!()
+    }
+    pub fn plainStringUnwrapped(&self) -> Result<String, Error> {
+        todo!()
+    }
+    pub fn fullReset(&mut self) {
+        todo!()
+    }
+    pub fn softReset(&mut self) {
+        todo!()
+    }
+    /// Testing-only dirty helpers (upstream `isDirty`/`clearDirty`).
+    pub fn isDirty(&self, pt: crate::page::Point) -> bool {
+        todo!()
+    }
+    pub fn clearDirty(&mut self) {
+        todo!()
+    }
+}
+
+/// Upstream `Terminal.ScrollViewport` (Terminal.zig:3479) as a Rust enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollViewport {
+    Top,
+    Bottom,
+    Delta(isize),
+    Row(usize),
+    DeltaPrompt(isize),
+}
+
+/// Upstream `Terminal.SwitchScreenMode` (Terminal.zig:5892).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchScreenMode {
+    Mode47,
+    Mode1047,
+    Mode1049,
 }
 
 pub type Paste = PasteRequest;
@@ -1065,11 +1477,36 @@ impl ScreenKey {
 
 pub struct ScreenSet {
     pub screens: Vec<Option<crate::screen::Screen>>,
+    /// Upstream `ScreenSet.active_key`. The existing `active` field below is
+    /// kept as the facade key so callers comparing `set.active` still compile;
+    /// both always carry the same value.
+    pub active_key: ScreenKey,
     pub active: ScreenKey,
     generations: [usize; 2],
 }
 
+/// Upstream `ScreenSet.Key` (`primary` / `alternate`). Rust stable has no
+/// inherent associated types, so the alias lives at module level.
+pub type ScreenSetKey = ScreenKey;
+
+impl Default for ScreenSet {
+    fn default() -> Self {
+        ScreenSet::init(crate::screen::ScreenOptions::default).unwrap()
+    }
+}
+
 impl ScreenSet {
+    /// Upstream `ScreenSet.active` was a `*Screen`; the safe-Rust equivalent
+    /// is a borrowed reference into `screens`, never a self-referential pointer.
+    pub fn activeScreen(&self) -> Option<&crate::screen::Screen> {
+        self.get(self.active_key)
+    }
+
+    /// Mutable counterpart of `activeScreen` for body cards.
+    pub fn activeScreenMut(&mut self) -> Option<&mut crate::screen::Screen> {
+        let idx = self.active_key.index();
+        self.screens[idx].as_mut()
+    }
     /// Mirrors `ScreenSet.init`: the primary screen is always present;
     /// the alternate screen is lazily initialized by `getInit`.
     ///
@@ -1083,6 +1520,7 @@ impl ScreenSet {
         screens.push(None);
         Ok(ScreenSet {
             screens,
+            active_key: ScreenKey::Primary,
             active: ScreenKey::Primary,
             generations: [0, 0],
         })
@@ -1120,6 +1558,7 @@ impl ScreenSet {
 
     pub fn switchTo(&mut self, key: ScreenKey) {
         assert!(self.get(key).is_some(), "screen must be initialized");
+        self.active_key = key;
         self.active = key;
     }
 }
@@ -1141,6 +1580,7 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             x: 0,
             y: 0,
             style: crate::screen::CursorStyle::Block,
+            pending_wrap: false,
         },
     }
 }

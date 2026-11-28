@@ -24,6 +24,7 @@ pub mod bitmap_allocator;
 pub mod body;
 pub mod color;
 pub mod compress_lz4;
+pub mod formatter;
 pub mod fraction;
 pub mod hash_map;
 pub mod ref_counted_set;
@@ -99,6 +100,8 @@ pub struct Cursor {
     pub x: crate::page::CellCountInt,
     pub y: u32,
     pub style: CursorStyle,
+    /// Upstream `Screen.Cursor.pending_wrap` (the last-column flag, LCF).
+    pub pending_wrap: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -172,7 +175,7 @@ impl Screen {
         };
         Ok(Screen {
             pages,
-            cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block },
+            cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false },
         })
     }
     /// Upstream `Screen.deinit`; Rust's owned `Vec`s drop their memory, and
@@ -253,6 +256,45 @@ impl Screen {
         todo!()
     }
     pub fn appendGrapheme(&mut self, cp: u32) -> Result<(), crate::page::AllocError> {
+        todo!()
+    }
+
+    // ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
+
+    /// Upstream `Screen.setAttributes`.
+    pub fn setAttributes(&mut self, parser: crate::stream::sgr::SgrParser) {
+        todo!()
+    }
+    /// Upstream `Screen.cursorHorizontalAbsolute` (origin-aware column move).
+    pub fn cursorHorizontalAbsolute(&mut self, x: crate::page::CellCountInt) {
+        todo!()
+    }
+    /// Upstream `Screen.dumpStringAlloc`; Rust owns the returned buffer.
+    pub fn dumpStringAlloc(&self, alloc: crate::terminal::Allocator) -> Result<String, crate::page::AllocError> {
+        todo!()
+    }
+    /// Upstream `Screen.dumpStringAllocUnwrapped`.
+    pub fn dumpStringAllocUnwrapped(
+        &self,
+        alloc: crate::terminal::Allocator,
+    ) -> Result<String, crate::page::AllocError> {
+        todo!()
+    }
+    /// Upstream `Screen.startHyperlink` / `endHyperlink`.
+    pub fn startHyperlink(
+        &mut self,
+        link: Option<body::Hyperlink>,
+    ) -> Result<(), body::StartHyperlinkError> {
+        todo!()
+    }
+    pub fn endHyperlink(&mut self) {
+        todo!()
+    }
+    /// Upstream `Page.lookupHyperlink` / `Page.graphemeCount` as seen by Screen.
+    pub fn lookupHyperlink(&self, id: u32) -> Option<&body::Hyperlink> {
+        todo!()
+    }
+    pub fn graphemeCount(&self, cell: crate::page::Cell) -> usize {
         todo!()
     }
 }

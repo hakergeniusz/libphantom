@@ -165,6 +165,82 @@ pub struct Row(pub u64);
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Cell(pub u64);
 
+// ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
+// Bit layouts already ported in `page/cell.rs` are reused as the return types;
+// these accessors expose the same bits on the public `page::Cell` newtype.
+
+impl Row {
+    pub fn dirty(self) -> bool {
+        todo!()
+    }
+    pub fn setDirty(&mut self) {
+        todo!()
+    }
+    pub fn clearDirty(&mut self) {
+        todo!()
+    }
+    pub fn wrap(self) -> bool {
+        todo!()
+    }
+    pub fn setWrap(&mut self, wrap: bool) {
+        todo!()
+    }
+}
+
+impl Cell {
+    /// Upstream `Cell.wide` (page.zig:2475, bits 43:42).
+    pub fn wide(self) -> cell::Wide {
+        todo!()
+    }
+    pub fn setWide(&mut self, wide: cell::Wide) {
+        todo!()
+    }
+    /// Upstream `Cell.content` tag and codepoint arms.
+    pub fn contentTag(self) -> cell::ContentTag {
+        todo!()
+    }
+    pub fn codepoint(self) -> u32 {
+        todo!()
+    }
+    pub fn hasGrapheme(self) -> bool {
+        todo!()
+    }
+    pub fn setGrapheme(&mut self, cp: u32) {
+        todo!()
+    }
+    /// Upstream `Cell.style_id` (bits 41:26).
+    pub fn styleId(self) -> crate::screen::StyleId {
+        todo!()
+    }
+    pub fn setStyleId(&mut self, id: crate::screen::StyleId) {
+        todo!()
+    }
+    /// Upstream OSC8 hyperlink bits.
+    pub fn hyperlinkId(self) -> u32 {
+        todo!()
+    }
+    pub fn setHyperlinkId(&mut self, id: u32) {
+        todo!()
+    }
+    pub fn hasHyperlink(self) -> bool {
+        todo!()
+    }
+    /// Upstream `Cell.semantic_content`.
+    pub fn semanticContent(self) -> cell::SemanticContent {
+        todo!()
+    }
+    /// Upstream row/page dirty metadata (outside the 64-bit cell payload).
+    pub fn isDirty(self) -> bool {
+        todo!()
+    }
+    pub fn setDirty(&mut self) {
+        todo!()
+    }
+    pub fn clearDirty(&mut self) {
+        todo!()
+    }
+}
+
 #[derive(Debug)]
 pub enum AllocError {
     OutOfMemory,
@@ -298,6 +374,17 @@ pub enum Storage {
 /// public seam carries `node`/`y`/`x`/`garbage` plus the captured serial used
 /// by `nodeIsValid`. The upstream node pointer is a stable index in safe Rust.
 pub use pool::Pin;
+
+/// Upstream `PageList.Cell`: the resolved row/cell pointer bundle returned by
+/// `getCell`. Zig pointers become indices into `pages`/`rows`/`cells` (D2).
+#[derive(Debug, Clone, Copy)]
+pub struct CellRef {
+    pub node: usize,
+    pub row: usize,
+    pub cell: usize,
+    pub row_idx: CellCountInt,
+    pub col_idx: CellCountInt,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Scrollbar {
@@ -556,6 +643,26 @@ impl PageList {
     pub fn setMaxLines(&mut self, max: Option<usize>) {
         self.opts.max_lines = max;
         self.prune_to_limits();
+    }
+
+    // ---- T-0168 seam widening: declarations only, region cards own bodies ----
+
+    /// Upstream `PageList.getCell` (PageList.zig:6652).
+    pub fn getCell(&self, pt: Point) -> Option<CellRef> {
+        todo!()
+    }
+    /// Upstream `PageList.clearDirty` (PageList.zig:7763).
+    pub fn clearDirty(&mut self) {
+        todo!()
+    }
+    /// Upstream `PageList.isDirty` (PageList.zig:7775).
+    pub fn isDirty(&self, pt: Point) -> bool {
+        todo!()
+    }
+    /// Upstream `PageList.totalRows` accessor; `total_rows` itself was added
+    /// by T-0167 as a field, so this method is not a duplicate field.
+    pub fn totalRows(&self) -> usize {
+        todo!()
     }
 }
 
