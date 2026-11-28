@@ -15,6 +15,10 @@
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
 
+// T-0203: internal embedder C ABI (include/ghostty.h, 92 declarations), kept
+// in its own module family so the T-0202 vt exports stay untouched.
+pub mod internal;
+
 pub use phantom_util::input;
 
 /// `GhosttyResult` mirrors the upstream C enum (`GHOSTTY_ENUM_TYPED`: c_int).

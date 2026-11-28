@@ -15,3 +15,7 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 [dependencies]
 phantom-vt = { path = "../phantom-vt" }
 phantom-util = { path = "../phantom-util" }
+phantom-core = { path = "../phantom-core" }
+phantom-app = { path = "../phantom-app" }
+phantom-render = { path = "../phantom-render" }
+phantom-termio = { path = "../phantom-termio" }
