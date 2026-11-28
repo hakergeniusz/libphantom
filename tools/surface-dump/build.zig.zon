@@ -1,0 +1,14 @@
+.{
+    .name = .surface_dump,
+    .version = "0.0.0",
+    .fingerprint = 0x58fc58c6fcb0953b,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ghostty = .{ .path = "../../upstream" },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+    },
+}

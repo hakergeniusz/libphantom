@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors
+[package]
+name = "phantom-surface-dump"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Standalone harness: it path-depends on the port workspace crates but must not
+# become a workspace member (W3 tooling owns this directory, not port/).
+[workspace]
+
+[dependencies]
+phantom-vt = { path = "../../port/phantom-vt" }

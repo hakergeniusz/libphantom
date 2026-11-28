@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors
+# Upstream: test/fuzz-libghostty/src/fuzz_stream.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+# Upstream: test/fuzz-libghostty/src/fuzz_osc.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+# Upstream: test/fuzz-libghostty/src/fuzz_parser.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+# New harness (T-0301), not ported upstream source. Port date: 2026-11-28.
+[package]
+name = "phantom-corpus-replay"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[workspace]
+
+[dependencies]
+phantom-vt = { path = "../../port/phantom-vt" }
