@@ -1,0 +1,4 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors (MIT)
+# Zig's package manager unpacks third-party dependencies here on every build.
+zig-pkg/

@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors (MIT)
+# T-0308 Rust pixel harness (not part of the port workspace).
+
+[package]
+name = "gl-pixel-rust"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[dependencies]
+# Pinned to the committed HEAD snapshot: the working tree of port/ is being
+# edited concurrently by other W3 cards, so it is not a stable build input.
+phantom-render = { path = "/var/cache/zstd5/libphantom-gl-pixel/head/port/phantom-render" }
+glow = "0.18.0"
+glutin = { version = "0.32.3", default-features = false, features = ["egl"] }
+
+[workspace]

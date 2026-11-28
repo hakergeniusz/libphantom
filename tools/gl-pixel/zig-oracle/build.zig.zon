@@ -1,0 +1,11 @@
+.{
+    .name = .zig_gl_pixel,
+    .version = "0.0.0",
+    .fingerprint = 0xd29170c7d743471e,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .ghostty = .{ .path = "../../../upstream" },
+        .opengl = .{ .path = "../../../upstream/pkg/opengl" },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src" },
+}
