@@ -520,6 +520,7 @@ impl PageList {
             page_size,
             viewport_pin: Pin { node: 0, y: 0, x: 0, serial: 1, garbage: false },
             limits: limits::Limits::from_explicit(opts.max_size, opts.max_lines),
+            total_rows: opts.rows as usize,
             ..Default::default()
         })
     }
@@ -546,6 +547,7 @@ impl PageList {
             rows: vec![Row(0); self.opts.rows as usize],
             ..Default::default()
         });
+        self.total_rows = self.opts.rows as usize;
     }
 
     /// Upstream `PageList.resize`: adopt the new viewport geometry. Existing

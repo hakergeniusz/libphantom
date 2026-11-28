@@ -27,6 +27,9 @@
 // 14000-15999 test region (declaration seams stay untouched).
 pub mod region_body;
 
+/// Upstream `Terminal.zig:46` tabstop interval.
+const TABSTOP_INTERVAL: usize = 8;
+
 // ---------------------------------------------------------------------------
 // build_options.zig
 // ---------------------------------------------------------------------------
@@ -1036,8 +1039,20 @@ pub struct Options {
 }
 
 impl Default for Options {
+    /// Upstream `Terminal.Options` field defaults (Terminal.zig:281-328). The
+    /// lib artifact uses the conservative 10 MB Kitty storage limit.
     fn default() -> Self {
-        todo!()
+        Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: Some(10_000),
+            max_scrollback_lines: None,
+            colors: Colors::default(),
+            default_modes: crate::stream::ModePacked::default(),
+            default_cursor_style: crate::screen::CursorStyle::Block,
+            default_cursor_blink: Some(false),
+            kitty_image_storage_limit: 10 * 1000 * 1000,
+        }
     }
 }
 
@@ -1171,12 +1186,87 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    /// Upstream `Terminal.init` (Terminal.zig:344-393). The zero-dimension
+    /// check runs before any allocation. Rust `Vec`/`Box` own their memory, so
+    /// `Allocator` is only carried forward for callers (D11); fallible setup
+    /// maps `AllocError::OutOfMemory` to `Error::OutOfMemory`.
     pub fn init(opts: Options) -> Result<Terminal, Error> {
-        todo!()
+        let cols = opts.cols;
+        let rows = opts.rows;
+        if cols == 0 || rows == 0 {
+            return Err(Error::InvalidValue);
+        }
+
+        let screens = ScreenSet::init(crate::screen::ScreenOptions {
+            cols,
+            rows,
+            max_scrollback_bytes: opts.max_scrollback_bytes,
+            max_scrollback_lines: opts.max_scrollback_lines,
+            kitty_image_storage_limit: opts.kitty_image_storage_limit,
+        })?;
+        let tabstops = crate::screen::tabstops::Tabstops::init(cols as usize, TABSTOP_INTERVAL)
+            .map_err(|_| Error::OutOfMemory)?;
+
+        let mut result = Terminal {
+            cols,
+            rows,
+            screens,
+            tabstops,
+            status_display: crate::stream::ansi::StatusDisplay::Main,
+            scrolling_region: ScrollingRegion {
+                top: 0,
+                bottom: rows as usize - 1,
+                left: 0,
+                right: cols as usize - 1,
+            },
+            pwd: Vec::new(),
+            title: Vec::new(),
+            colors: opts.colors,
+            modes: crate::stream::ModeState {
+                values: opts.default_modes,
+                default: opts.default_modes,
+                ..Default::default()
+            },
+            cursor: TerminalCursor {
+                is_default: true,
+                default_style: opts.default_cursor_style,
+                default_blink: opts.default_cursor_blink,
+            },
+            // Upstream `Options.default_xt_checksum` is absent from the T-0168
+            // Rust seam (terminal.rs:1026-1036); the default flags apply (D11).
+            ..Default::default()
+        };
+        result.flags.xt_checksum = result.default_xt_checksum;
+        result.apply_default_cursor_style();
+        Ok(result)
     }
+
+    /// Upstream `Terminal.deinit` (Terminal.zig:395-404). Rust drops owned
+    /// buffers automatically; the explicit clears mirror the upstream release
+    /// order. `self.* = undefined` has no safe-Rust equivalent for `&mut self`
+    /// (D11), so fields are reset to their empty/default state instead.
     pub fn deinit(&mut self) {
-        todo!()
+        self.glyph_glossary.clear_and_free();
+        self.kitty_dnd = None; // owned registration: drop releases it (D11)
+        self.pwd.clear();
+        self.title.clear();
+        // Rust `Vec`s (screens, pages, tabstops, palette) release on drop;
+        // upstream's `self.* = undefined` has no safe borrow analogue (D11).
     }
+
+    /// Upstream `setCursorStyle(.default)` has no direct Rust equivalent:
+    /// `screen::CursorStyle` has no `Default` variant (the `ansi::CursorStyle`
+    /// seam does). Apply the configured defaults directly instead.
+    fn apply_default_cursor_style(&mut self) {
+        self.cursor.is_default = true;
+        let blink = self.cursor.default_blink.unwrap_or(true);
+        self.modes.set(crate::stream::Mode::cursor_blinking, blink);
+        if let Some(screen) = self.screens.activeScreenMut() {
+            screen.cursor.style = self.cursor.default_style;
+        }
+    }
+
+
     pub fn vtStream(&mut self) -> TerminalStream<'_> {
         todo!()
     }
@@ -1231,8 +1321,25 @@ impl Terminal {
     pub fn setScrollbackMaxLines(&mut self, max: Option<usize>) {
         todo!()
     }
+    /// Upstream `Terminal.setCursorStyle` (Terminal.zig:459-478) for the six
+    /// concrete `screen::CursorStyle` values. The upstream `.default` request
+    /// is applied by `apply_default_cursor_style` because the Rust seam's
+    /// `screen::CursorStyle` has no `Default` variant.
     pub fn setCursorStyle(&mut self, value: crate::screen::CursorStyle) {
-        todo!()
+        use crate::screen::CursorStyle as Style;
+        let (blink, style) = match value {
+            Style::Block => (false, Style::Block),
+            Style::BlinkBlock => (true, Style::Block),
+            Style::Underline => (false, Style::Underline),
+            Style::BlinkUnderline => (true, Style::Underline),
+            Style::Bar => (false, Style::Bar),
+            Style::BlinkBar => (true, Style::Bar),
+        };
+        self.cursor.is_default = false;
+        self.modes.set(crate::stream::Mode::cursor_blinking, blink);
+        if let Some(screen) = self.screens.activeScreenMut() {
+            screen.cursor.style = style;
+        }
     }
 
     // ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
@@ -1254,8 +1361,10 @@ impl Terminal {
         todo!()
     }
     /// Upstream `Terminal.gpa`: the terminal's general allocator seam.
+    /// Upstream `Terminal.gpa`. Rust owns every buffer, so the allocator is a
+    /// zero-sized stand-in (D11); kept so body ports can mirror call sites.
     pub fn gpa(&self) -> Allocator {
-        todo!()
+        Allocator
     }
     /// Upstream `Terminal.printSliceAscii`.
     pub fn printSliceAscii(&mut self, bytes: &[u8]) -> Result<(), Error> {
@@ -1424,8 +1533,44 @@ impl Terminal {
     pub fn plainStringUnwrapped(&self) -> Result<String, Error> {
         todo!()
     }
+    /// Upstream `Terminal.fullReset` (Terminal.zig:5928-5971), RIS.
+    /// Waivers: `KittyDndState` has only `accepting`, so the OSC 72 chunking
+    /// reset has no Rust field; `screen::Screen` has no `kitty_images` member,
+    /// Kitty image storage is owned by the deferred graphics card.
     pub fn fullReset(&mut self) {
-        todo!()
+        self.screens.switchTo(ScreenKey::Primary);
+        self.screens.remove(ScreenKey::Alternate);
+
+        if let Some(screen) = self.screens.activeScreenMut() {
+            screen.reset();
+        }
+
+        let visible = self.flags.visible;
+        let resize_pull_scrollback = self.flags.resize_pull_scrollback;
+        self.flags = Flags {
+            visible,
+            resize_pull_scrollback,
+            xt_checksum: self.default_xt_checksum,
+            ..Flags::default()
+        };
+        self.modes.reset();
+        self.tabstops.reset(TABSTOP_INTERVAL);
+        self.previous_char = None;
+        self.pwd.clear();
+        self.title.clear();
+        self.glyph_glossary.clear_and_free();
+        // Upstream clears `kitty_dnd.chunking` here (registration survives);
+        // `KittyDndState` in terminal.rs:943 has no `chunking` field (D2).
+        self.status_display = crate::stream::ansi::StatusDisplay::Main;
+        self.scrolling_region = ScrollingRegion {
+            top: 0,
+            bottom: self.rows as usize - 1,
+            left: 0,
+            right: self.cols as usize - 1,
+        };
+        self.apply_default_cursor_style();
+        self.colors.palette.reset_all();
+        self.flags.dirty.clear = true;
     }
     pub fn softReset(&mut self) {
         todo!()
@@ -1514,10 +1659,8 @@ impl ScreenSet {
     /// Mirrors `ScreenSet.init`: the primary screen is always present;
     /// the alternate screen is lazily initialized by `getInit`.
     ///
-    /// NOTE: Upstream calls `Screen.init(io, alloc, opts)`. The T-0101 seam's
-    /// `Screen::init` body is still `todo!()`, so we construct the equivalent
-    /// empty screen from public fields here. Replace with `Screen::init` when
-    /// T-0101 lands (no cross-crate/interface change needed).
+    /// Upstream `ScreenSet.init` calls `Screen.init(io, alloc, opts)` for the
+    /// primary screen; the alternate stays lazy until `getInit`.
     pub fn init(opts: crate::screen::ScreenOptions) -> Result<ScreenSet, Error> {
         let mut screens: Vec<Option<crate::screen::Screen>> = Vec::with_capacity(2);
         screens.push(Some(new_screen(opts)));
@@ -1567,8 +1710,11 @@ impl ScreenSet {
     }
 }
 
+/// Upstream `Screen.init` constructor (Screen.zig:315-359) behind the
+/// `ScreenSet` seam. The fallback mirrors the previous seam literal for the
+/// allocation-failure path, where upstream would propagate `OutOfMemory`.
 fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
-    crate::screen::Screen {
+    crate::screen::Screen::init(opts).unwrap_or_else(|_| crate::screen::Screen {
         pages: crate::page::PageList {
             pages: Vec::new(),
             opts: crate::page::PageListOptions {
@@ -1586,7 +1732,7 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             style: crate::screen::CursorStyle::Block,
             pending_wrap: false,
         },
-    }
+    })
 }
 
 // ---- terminal/sys.zig: runtime-swappable embedder hooks ----
@@ -1787,5 +1933,127 @@ mod root_tests {
             set.generation(ScreenKey::Alternate)
         );
         assert_eq!(0, set.generation(ScreenKey::Primary));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T-0171 lifecycle blocks (upstream Terminal.zig / Screen.zig / PageList.zig)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    // upstream test: "Terminal: init rejects zero dimensions" (Terminal.zig:5362)
+    #[test]
+    fn terminal_init_rejects_zero_dimensions() {
+        assert!(matches!(
+            Terminal::init(Options { cols: 0, rows: 5, ..Options::default() }),
+            Err(Error::InvalidValue)
+        ));
+        assert!(matches!(
+            Terminal::init(Options { cols: 10, rows: 0, ..Options::default() }),
+            Err(Error::InvalidValue)
+        ));
+    }
+
+    // upstream test: "Terminal forwards optional scrollback limits" (Terminal.zig:5136)
+    #[test]
+    fn terminal_forwards_optional_scrollback_limits() {
+        let t = Terminal::init(Options {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: None,
+            max_scrollback_lines: Some(123),
+            ..Options::default()
+        })
+        .unwrap();
+        let screen = t.screens.activeScreen().unwrap();
+        assert_eq!(usize::MAX, screen.pages.limits().bytes.explicit);
+        assert_eq!(123, screen.pages.limits().lines.explicit);
+    }
+
+    // upstream test: "Terminal: fullReset default modes" (Terminal.zig:18612)
+    #[test]
+    fn terminal_full_reset_default_modes() {
+        let mut configured = crate::stream::ModeState::default();
+        configured.setDefault(crate::stream::Mode::grapheme_cluster, true);
+        let mut t = Terminal::init(Options {
+            cols: 10,
+            rows: 10,
+            default_modes: configured.default,
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(t.modes.get(crate::stream::Mode::grapheme_cluster));
+        t.fullReset();
+        assert!(t.modes.get(crate::stream::Mode::grapheme_cluster));
+    }
+
+    // extra parity check (not an upstream block): RIS preserves pty/view config.
+    #[test]
+    fn terminal_full_reset_preserves_view_config() {
+        let mut t = Terminal::init(Options {
+            cols: 10,
+            rows: 10,
+            ..Options::default()
+        })
+        .unwrap();
+        t.default_xt_checksum = XtChecksumFlags { positive: true, ..Default::default() };
+        t.flags.visible = false;
+        t.flags.resize_pull_scrollback = false;
+        t.flags.xt_checksum = XtChecksumFlags { full: true, ..Default::default() };
+        t.pwd.extend_from_slice(b"/tmp\0");
+        t.title.extend_from_slice(b"title\0");
+        t.fullReset();
+        assert!(!t.flags.visible);
+        assert!(!t.flags.resize_pull_scrollback);
+        assert_eq!(XtChecksumFlags { positive: true, ..Default::default() }, t.flags.xt_checksum);
+        assert!(t.pwd.is_empty());
+        assert!(t.title.is_empty());
+        assert!(t.flags.dirty.clear);
+        assert_eq!(0, t.scrolling_region.top);
+        assert_eq!(9, t.scrolling_region.bottom);
+        assert_eq!(0, t.scrolling_region.left);
+        assert_eq!(9, t.scrolling_region.right);
+        assert_eq!(ScreenKey::Primary, t.screens.active_key);
+        assert!(t.screens.get(ScreenKey::Alternate).is_none());
+    }
+
+    // upstream test: "Screen forwards optional scrollback limits" (Screen.zig:3947)
+    #[test]
+    fn screen_forwards_optional_scrollback_limits() {
+        let s = crate::screen::Screen::init(crate::screen::ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: None,
+            max_scrollback_lines: Some(123),
+            kitty_image_storage_limit: 10_000_000,
+        })
+        .unwrap();
+        assert_eq!(usize::MAX, s.pages.limits().bytes.explicit);
+        assert_eq!(123, s.pages.limits().lines.explicit);
+        assert!(!s.no_scrollback());
+    }
+
+    // upstream test: "PageList reset" (PageList.zig:20478). The Rust seam
+    // exposes `viewport_pin`/`total_rows` as fields and has no `getTopLeft`;
+    // the same three assertions are made against those fields.
+    #[test]
+    fn pagelist_reset() {
+        let mut s = crate::page::PageList::init(crate::page::PageListOptions {
+            cols: 80,
+            rows: 24,
+            max_size: None,
+            max_lines: None,
+        })
+        .unwrap();
+        s.reset();
+        assert_eq!(crate::page::Viewport::Active, s.viewport);
+        assert!(!s.pages.is_empty());
+        assert_eq!(s.opts.rows as usize, s.total_rows);
+        assert_eq!(0, s.viewport_pin.node);
+        assert_eq!(0, s.viewport_pin.y);
+        assert_eq!(0, s.viewport_pin.x);
     }
 }

@@ -251,6 +251,47 @@ unsafe fn capi_alloc(allocator: *const GhosttyAllocator, len: usize) -> *mut u8 
     std::alloc::alloc(layout)
 }
 
+/// Allocation with the caller's alignment exponent. Upstream's
+/// `lib.alloc.default(...).create(T)` passes `alignOf(T)` to the vtable; the
+/// `capi_alloc` helper above is the byte-buffer path (alignment exponent 0).
+unsafe fn capi_alloc_layout(allocator: *const GhosttyAllocator, len: usize, align_exp: u8) -> *mut u8 {
+    if len == 0 { return ptr::null_mut(); }
+    if !allocator.is_null() && !(*allocator).vtable.is_null() {
+        let vt = &*(*allocator).vtable;
+        if let Some(alloc) = vt.alloc {
+            return alloc((*allocator).ctx, len, align_exp, 0) as *mut u8;
+        }
+    }
+    let layout = std::alloc::Layout::from_size_align(len, 1usize << align_exp).unwrap();
+    std::alloc::alloc(layout)
+}
+
+/// Free a block allocated by `capi_alloc_layout`. Uses the matching alignment
+/// exponent so custom C allocators see the same values on alloc and free.
+unsafe fn capi_free_layout(allocator: *const GhosttyAllocator, ptr_: *mut u8, len: usize, align_exp: u8) {
+    if ptr_.is_null() { return; }
+    if !allocator.is_null() && !(*allocator).vtable.is_null() {
+        let vt = &*(*allocator).vtable;
+        if let Some(free) = vt.free {
+            free((*allocator).ctx, ptr_ as *mut c_void, len, align_exp, 0);
+            return;
+        }
+    }
+    if len == 0 { return; }
+    std::alloc::dealloc(ptr_, std::alloc::Layout::from_size_align(len, 1usize << align_exp).unwrap());
+}
+
+/// Opaque `GhosttyTerminal` (include/ghostty/vt/terminal.h): a live Rust
+/// `Terminal` plus the allocation metadata needed to free it through the
+/// embedder's allocator. C only ever sees the pointer (D11/D2).
+#[repr(C)]
+pub struct GhosttyTerminalImpl {
+    pub terminal: phantom_vt::terminal::Terminal,
+    pub allocator: *const GhosttyAllocator,
+    pub alloc_len: usize,
+    pub align_exp: u8,
+}
+
 /// Free memory allocated by `capi_alloc`. Upstream always frees `alloc(u8)`
 /// blocks with alignment exponent 0.
 unsafe fn capi_free(allocator: *const GhosttyAllocator, ptr_: *mut u8, len: usize) {
@@ -1865,7 +1906,44 @@ pub extern "C" fn ghostty_terminal_grid_ref_track(a0: *mut std::ffi::c_void, a1:
 // upstream/include/ghostty/vt/terminal.h :: GHOSTTY_API GhosttyResult ghostty_terminal_new(const GhosttyAllocator* allocator, GhosttyTerminal* terminal, uint16_t cols, uint16_t rows);
 #[no_mangle]
 pub extern "C" fn ghostty_terminal_new(a0: *const GhosttyAllocator, a1: *mut *mut std::ffi::c_void, a2: u16, a3: u16) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    // Upstream `src/terminal/c/terminal.zig:1010-1064`: validate the out slot,
+    // reject zero dimensions inside Terminal.init, allocate the wrapper through
+    // the embedder allocator, then apply the libghostty-vt shell-redraw default.
+    unsafe {
+        if a1.is_null() {
+            return result::INVALID_VALUE;
+        }
+        *a1 = ptr::null_mut();
+
+        let opts = phantom_vt::terminal::Options {
+            cols: a2,
+            rows: a3,
+            ..Default::default()
+        };
+        let mut terminal = match phantom_vt::terminal::Terminal::init(opts) {
+            Ok(t) => t,
+            Err(phantom_vt::terminal::Error::InvalidValue) => return result::INVALID_VALUE,
+            Err(_) => return result::OUT_OF_MEMORY,
+        };
+        terminal.flags.shell_redraws_prompt =
+            phantom_vt::stream::osc_semantic_prompt::Redraw::False;
+
+        let layout = std::alloc::Layout::new::<GhosttyTerminalImpl>();
+        let align_exp = layout.align().trailing_zeros() as u8;
+        let raw = capi_alloc_layout(a0, layout.size(), align_exp);
+        if raw.is_null() {
+            return result::OUT_OF_MEMORY;
+        }
+        let handle = raw as *mut GhosttyTerminalImpl;
+        ptr::write(handle, GhosttyTerminalImpl {
+            terminal,
+            allocator: a0,
+            alloc_len: layout.size(),
+            align_exp,
+        });
+        *a1 = handle as *mut c_void;
+        result::SUCCESS
+    }
 }
 
 // upstream/include/ghostty/vt/paste.h :: GHOSTTY_API GhosttyResult ghostty_terminal_paste( GhosttyTerminal terminal, const GhosttyPaste* paste, bool* out_pasted);
@@ -2038,5 +2116,57 @@ pub extern "C" fn ghostty_version() -> *const std::os::raw::c_char {
         v
     });
     bytes.as_ptr() as *const c_char
+}
+
+// ---------------------------------------------------------------------------
+// T-0171: live-handle wiring checks (not upstream Zig test blocks)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod terminal_new_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_new_rejects_null_out_slot() {
+        let rc = ghostty_terminal_new(ptr::null(), ptr::null_mut(), 80, 24);
+        assert_eq!(result::INVALID_VALUE, rc);
+    }
+
+    #[test]
+    fn terminal_new_rejects_zero_dimensions() {
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = ghostty_terminal_new(ptr::null(), &mut handle, 0, 24);
+        assert_eq!(result::INVALID_VALUE, rc);
+        assert!(handle.is_null());
+        let rc = ghostty_terminal_new(ptr::null(), &mut handle, 80, 0);
+        assert_eq!(result::INVALID_VALUE, rc);
+        assert!(handle.is_null());
+    }
+
+    #[test]
+    fn terminal_new_wires_live_terminal() {
+        let mut handle: *mut c_void = ptr::null_mut();
+        let rc = ghostty_terminal_new(ptr::null(), &mut handle, 80, 24);
+        assert_eq!(result::SUCCESS, rc);
+        assert!(!handle.is_null());
+        unsafe {
+            let wrapper = &*(handle as *const GhosttyTerminalImpl);
+            assert_eq!(80, wrapper.terminal.cols);
+            assert_eq!(24, wrapper.terminal.rows);
+            assert_eq!(
+                phantom_vt::stream::osc_semantic_prompt::Redraw::False,
+                wrapper.terminal.flags.shell_redraws_prompt
+            );
+            assert!(wrapper.terminal.screens.activeScreen().is_some());
+            assert_eq!(phantom_vt::terminal::ScreenKey::Primary, wrapper.terminal.screens.active_key);
+
+            // `ghostty_terminal_free` is a live-handle card; release here so
+            // the test does not leak the custom-allocation block.
+            let raw = handle as *mut u8;
+            let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
+            ptr::drop_in_place(handle as *mut GhosttyTerminalImpl);
+            capi_free_layout(wrapper.allocator, raw, len, align_exp);
+        }
+    }
 }
 
