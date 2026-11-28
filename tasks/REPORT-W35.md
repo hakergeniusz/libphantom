@@ -63,7 +63,7 @@ Evidence: `notes/parity/full-core-fuzz-v2.md` and
 | T-0302 all-action CLI byte diff | **35/35 PASS** |
 | Three unmodified examples | c-vt-hello 0, c-vt-cmake 0, c-vt-allocator 0 |
 | `cargo test --workspace` | exit 0, **2,428 passed / 49 ignored / 0 failed** (floor 2,393 cleared) |
-| Provenance audit | 0 of 420 Rust files lack SPDX |
+| Provenance audit | 0 of 417 Rust files lack SPDX |
 
 All guards were run with snapshot, `flock`, `nice -n 19 ionice -c 3` and the
 fallback `CARGO_TARGET_DIR`; the zcache-fs mount stayed MISSING and was never
