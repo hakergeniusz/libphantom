@@ -68,9 +68,8 @@ fn run_inner(opts: &Options) -> Result<u8, RunError> {
         let canonical = std::fs::canonicalize(path).map_err(|_| RunError::Other)?;
         let abs_path = canonical.to_string_lossy().into_owned();
         core_config::loadFile(&mut cfg, alloc, &abs_path).map_err(|_| RunError::Other)?;
-        // Upstream also calls `cfg.loadRecursiveFiles(alloc)` here. The A6
-        // Rust seam has no equivalent, so `config-file = ...` directives in
-        // the validated file are not followed (documented blocker).
+        // Upstream `validate_config.zig:68`: follow `config-file` directives.
+        core_config::loadRecursiveFiles(&mut cfg).map_err(|_| RunError::Other)?;
     } else {
         cfg = load_action_config()?;
     }

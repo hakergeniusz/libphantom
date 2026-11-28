@@ -23,6 +23,8 @@ pub fn parse_bool(v: &str) -> Result<bool> {
 /// compatible with the config parser (mirrors `cli.args.LineIterator`).
 pub struct LineIterator {
     entries: Vec<(String, usize)>,
+    /// File path used for diagnostics (upstream `LineIterator.filepath`).
+    filepath: String,
     index: usize,
 }
 
@@ -46,18 +48,29 @@ impl LineIterator {
             };
             entries.push((entry, i + 1));
         }
-        let _ = filepath; // used by upstream for diagnostics locations only
-        Self { entries, index: 0 }
+        Self { entries, filepath: filepath.to_string(), index: 0 }
     }
 
     pub fn next(&mut self) -> Option<String> {
-        let result = self.entries.get(self.index).map(|(e, _)| e.clone());
+        self.next_with_line().map(|(entry, _)| entry)
+    }
+
+    /// Return the next entry with its 1-indexed line number, mirroring the
+    /// line counter that upstream `LineIterator` exposes via `location`.
+    pub fn next_with_line(&mut self) -> Option<(String, usize)> {
+        let result = self
+            .entries
+            .get(self.index)
+            .map(|(entry, line)| (entry.clone(), *line));
         self.index += 1;
         result
     }
 
+    /// Location of the last entry returned by `next`/`next_with_line`.
     pub fn location(&self) -> Option<(String, usize)> {
-        self.entries.get(self.index.saturating_sub(1)).map(|(_, l)| (String::new(), *l))
+        self.entries
+            .get(self.index.saturating_sub(1))
+            .map(|(_, line)| (self.filepath.clone(), *line))
     }
 }
 
@@ -145,4 +158,58 @@ pub fn format_invalid_value(value: Option<&str>, valid_values: &[&str]) -> Strin
         out.push_str(&valid_values.join(", "));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries(contents: &str) -> Vec<String> {
+        let mut iter = LineIterator::new(contents, "");
+        std::iter::from_fn(|| iter.next()).collect()
+    }
+
+    // upstream test: "LineIterator" (cli/args.zig:1536)
+    #[test]
+    fn line_iterator() {
+        let text = "A\nB=42\nC\n\n# A comment\nD\n\n  # An indented comment\n  E\n\n# A quoted string with whitespace\nF=  \"value \"";
+        assert_eq!(
+            entries(text),
+            ["--A", "--B=42", "--C", "--D", "--E", "--F=value "]
+        );
+    }
+
+    // upstream test: "LineIterator end in newline"
+    #[test]
+    fn line_iterator_end_in_newline() {
+        assert_eq!(entries("A\n\n"), ["--A"]);
+    }
+
+    // upstream test: "LineIterator spaces around '='"
+    #[test]
+    fn line_iterator_spaces_around_equals() {
+        assert_eq!(entries("A = B\n\n"), ["--A=B"]);
+    }
+
+    // upstream test: "LineIterator no value"
+    #[test]
+    fn line_iterator_no_value() {
+        assert_eq!(entries("A = \n\n"), ["--A="]);
+    }
+
+    // upstream test: "LineIterator with CRLF line endings"
+    #[test]
+    fn line_iterator_with_crlf_line_endings() {
+        assert_eq!(entries("A\r\nB = C\r\n"), ["--A", "--B=C"]);
+    }
+
+    // Local parity check: the iterator carries the filepath for diagnostics.
+    #[test]
+    fn line_iterator_location_has_filepath() {
+        let mut iter = LineIterator::new("A\nB\n", "test");
+        assert_eq!(iter.next().as_deref(), Some("--A"));
+        assert_eq!(iter.location(), Some(("test".to_string(), 1)));
+        assert_eq!(iter.next().as_deref(), Some("--B"));
+        assert_eq!(iter.location(), Some(("test".to_string(), 2)));
+    }
 }

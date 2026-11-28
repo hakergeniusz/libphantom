@@ -104,8 +104,14 @@ impl From<ParseError> for Error {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Key {
     FontFamily,
+    FontFamilyBold,
+    FontFamilyItalic,
+    FontFamilyBoldItalic,
     FontSize,
     FontStyle,
+    FontVariation,
+    FontCodepointMap,
+    ClipboardCodepointMap,
     Foreground,
     Background,
     CursorStyle,
@@ -119,6 +125,22 @@ pub enum Key {
     CopyOnSelect,
     GtkSingleInstance,
     BoldColor,
+    ClickRepeatInterval,
+    AutoUpdateChannel,
+    WindowDecoration,
+    SplitPreserveZoom,
+    BackgroundBlur,
+    MouseScrollMultiplier,
+    SelectionWordChars,
+    Palette,
+    Io,
+    AbnormalCommandExitRuntime,
+    ConfigFile,
+    Env,
+    Duration,
+    QuickTerminalPosition,
+    QuickTerminalSize,
+    CommandPaletteEntry,
     CursorColor,
     CursorText,
     SelectionForeground,
@@ -221,6 +243,9 @@ pub enum ReplayStep {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub font_family: RepeatableString,
+    pub font_family_bold: RepeatableString,
+    pub font_family_italic: RepeatableString,
+    pub font_family_bold_italic: RepeatableString,
     pub font_size: f32,
     pub foreground: Color,
     pub background: Color,
@@ -256,6 +281,8 @@ pub struct Config {
     pub abnormal_command_exit_runtime: u64,
     pub initial_command: Option<Command>,
     pub command: Option<Command>,
+    pub click_repeat_interval: u32,
+    pub auto_update_channel: Option<String>,
     pub command_palette_entry: Vec<repeatable_command::CommandEntry>,
     pub config_file: path::RepeatablePath,
     pub font_style: FontStyle,
@@ -294,6 +321,9 @@ impl Config {
         };
         Self {
             font_family: RepeatableString::default(),
+            font_family_bold: RepeatableString::default(),
+            font_family_italic: RepeatableString::default(),
+            font_family_bold_italic: RepeatableString::default(),
             font_size: 12.0,
             foreground: Color { r: 0xc0, g: 0xc0, b: 0xc0 },
             background: Color { r: 0x1d, g: 0x1f, b: 0x21 },
@@ -319,7 +349,9 @@ impl Config {
             selection_background: TerminalColor::CellBackground,
             bold_color: ValueBoldColor::Color(Color { r: 255, g: 255, b: 255 }),
             copy_on_select,
-            gtk_single_instance: GtkSingleInstance::False,
+            // Upstream `Config.@"gtk-single-instance" = .default`, and
+            // `GtkSingleInstance.default` is an alias for `.detect`.
+            gtk_single_instance: GtkSingleInstance::Detect,
             macos_dock_drop_behavior: MacOSDockDropBehavior::NewTab,
             scrollback_limit_bytes: Limit::new(50_000_000),
             scrollback_limit_lines: Limit::new(usize::MAX),
@@ -327,6 +359,8 @@ impl Config {
             abnormal_command_exit_runtime: 5000,
             initial_command: None,
             command: None,
+            click_repeat_interval: 0,
+            auto_update_channel: None,
             command_palette_entry: Vec::new(),
             config_file: path::RepeatablePath::default(),
             font_style: FontStyle::Default,
@@ -543,8 +577,20 @@ impl Config {
             "command" => {
                 self.command = Some(Command::parse_cli(value)?);
             }
-            "font-family" | "font-family-bold" | "font-family-italic" | "font-family-bold-italic" => {
-                self.font_family.parse_cli(value)?;
+            "font-family" => self.font_family.parse_cli(value)?,
+            "font-family-bold" => self.font_family_bold.parse_cli(value)?,
+            "font-family-italic" => self.font_family_italic.parse_cli(value)?,
+            "font-family-bold-italic" => self.font_family_bold_italic.parse_cli(value)?,
+            "click-repeat-interval" => {
+                let interval = if val.is_empty() { 0 } else { val.parse::<u32>().map_err(|_| ParseError::InvalidValue)? };
+                self.click_repeat_interval = interval;
+            }
+            "auto-update-channel" => {
+                self.auto_update_channel = if val.is_empty() {
+                    None
+                } else {
+                    Some(val.to_string())
+                };
             }
             "font-style" => {
                 self.font_style.parse_cli(value)?;
@@ -597,7 +643,22 @@ impl Config {
     where
         I: IntoIterator<Item = String>,
     {
-        for arg in iter {
+        // Upstream `ArgsIterator.location` is 1-indexed and counts argv0.
+        let located = iter
+            .into_iter()
+            .enumerate()
+            .map(|(i, arg)| (arg, Some(Location::Cli(i + 1))));
+        self.load_iter_located(located);
+    }
+
+    /// Parse entries together with the diagnostic location reported by the
+    /// upstream iterator. `Config.load_reader` supplies `Location::File`;
+    /// `load_iter` supplies `Location::Cli`.
+    fn load_iter_located<I>(&mut self, iter: I)
+    where
+        I: IntoIterator<Item = (String, Option<Location>)>,
+    {
+        for (arg, location) in iter {
             if arg == "-e" {
                 let _ = self.parse_manually_hook("-e", std::iter::empty::<String>());
                 continue;
@@ -611,7 +672,7 @@ impl Config {
                     other => format!("unknown error {:?}", other),
                 };
                 self.diagnostics.append(Diagnostic {
-                    location: Location::None,
+                    location: location.unwrap_or(Location::None),
                     key: key.to_string(),
                     message,
                 });
@@ -643,12 +704,21 @@ impl Config {
         Ok(true)
     }
 
-    /// Load from a reader-like string, skipping a UTF-8 BOM.
+    /// Load from a reader-like string, skipping a UTF-8 BOM. Mirrors upstream
+    /// `Config.loadReader` (`Config.zig:4142-4156`): each line is parsed with
+    /// `Location::File { path, line }` so diagnostics carry the file prefix.
     pub fn load_reader(&mut self, contents: &str, path: &str) -> Result<()> {
         let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
         let mut iter = args::LineIterator::new(contents, path);
-        let entries: Vec<String> = std::iter::from_fn(|| iter.next()).collect();
-        self.load_iter(entries);
+        let entries: Vec<(String, Option<Location>)> = std::iter::from_fn(|| iter.next_with_line())
+            .map(|(entry, line)| {
+                (
+                    entry,
+                    Some(Location::File { path: path.to_string(), line }),
+                )
+            })
+            .collect();
+        self.load_iter_located(entries);
         let base = std::path::Path::new(path)
             .parent()
             .and_then(|p| p.to_str())
@@ -657,17 +727,142 @@ impl Config {
         Ok(())
     }
 
-    /// Finalize derived values after parsing.
-    pub fn finalize(&mut self) -> Result<()> {
-        if let Some(wd) = &mut self.working_directory {
-            wd.finalize();
+    /// Load and parse every file listed in `config-file`, recursively
+    /// (upstream `Config.loadRecursiveFiles`, `Config.zig:4432-4535`).
+    pub fn load_recursive_files(&mut self) -> Result<()> {
+        if self.config_file.value.is_empty() {
+            return Ok(());
         }
+
+        // Cycle guard: load each unique path at most once.
+        let mut loaded: HashSet<String> = HashSet::new();
+        // The list can grow while we iterate (nested config-file entries).
+        let mut i = 0;
+        while i < self.config_file.value.len() {
+            let (path, optional) = match &self.config_file.value[i] {
+                path::Path::Optional(path) => (path.clone(), true),
+                path::Path::Required(path) => (path.clone(), false),
+            };
+            i += 1;
+            if path.is_empty() {
+                continue;
+            }
+
+            if !loaded.insert(path.clone()) {
+                self.add_diagnostic_fmt(format!("config-file {path}: cycle detected"));
+                continue;
+            }
+
+            let contents = match std::fs::read_to_string(&path) {
+                Ok(contents) => contents,
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::NotFound || !optional {
+                        self.add_diagnostic_fmt(format!(
+                            "error opening config-file {path}: {}",
+                            zig_io_error_name(&err)
+                        ));
+                    }
+                    continue;
+                }
+            };
+
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.is_file() => {}
+                Ok(meta) => {
+                    let kind = if meta.is_dir() {
+                        "directory"
+                    } else {
+                        "sym_link"
+                    };
+                    self.add_diagnostic_fmt(format!(
+                        "config-file {path}: not reading because file type is {kind}"
+                    ));
+                    continue;
+                }
+                Err(err) => {
+                    if !optional {
+                        self.add_diagnostic_fmt(format!(
+                            "error opening config-file {path}: {}",
+                            zig_io_error_name(&err)
+                        ));
+                    }
+                    continue;
+                }
+            }
+
+            // `load_reader` also expands paths relative to the file's dirname.
+            self.load_reader(&contents, &path)?;
+        }
+        Ok(())
+    }
+
+    /// Finalize derived values after parsing. 1:1 translation of upstream
+    /// `Config.finalize` (`Config.zig:4755-4961`), including the five
+    /// environment-derived defaults that `+show-config --changes-only` emits:
+    /// command ($SHELL), working-directory (inherit), click-repeat-interval
+    /// (500), gtk-single-instance (false) and auto-update-channel (tip).
+    pub fn finalize(&mut self) -> Result<()> {
+        // Theme is finalized first because it may set other fields.
         if let Some(theme) = &mut self.theme {
             theme.finalize();
         }
-        if self.window_theme == WindowTheme::Auto && self.conditional_set.contains(&conditional::Key::Theme) {
+        if self.window_theme == WindowTheme::Auto
+            && self.conditional_set.contains(&conditional::Key::Theme)
+        {
             self.window_theme = WindowTheme::System;
         }
+
+        let probable_cli = probable_cli_environment();
+
+        // font-family aliases (upstream finalize:4784-4799).
+        if self.font_family.count() > 0 {
+            if self.font_family_bold.count() == 0 {
+                self.font_family_bold = self.font_family.clone();
+            }
+            if self.font_family_italic.count() == 0 {
+                self.font_family_italic = self.font_family.clone();
+            }
+            if self.font_family_bold_italic.count() == 0 {
+                self.font_family_bold_italic = self.font_family.clone();
+            }
+        }
+
+        // working-directory default (upstream finalize:4807-4811, 4894-4895).
+        let mut wd = self
+            .working_directory
+            .take()
+            .unwrap_or(if probable_cli { WorkingDirectory::Inherit } else { WorkingDirectory::Home });
+        wd.finalize();
+        self.working_directory = Some(wd);
+
+        // command default from $SHELL (upstream finalize:4819-4847).
+        if self.command.is_none() && probable_cli {
+            if let Ok(shell) = std::env::var("SHELL") {
+                if !shell.is_empty() {
+                    self.command = Some(Command::Shell(shell));
+                }
+            }
+        }
+
+        // gtk-single-instance detection (upstream finalize:4897-4912).
+        if self.gtk_single_instance == GtkSingleInstance::Detect {
+            self.gtk_single_instance = if probable_cli {
+                GtkSingleInstance::False
+            } else {
+                GtkSingleInstance::True
+            };
+        }
+
+        // click-repeat-interval (upstream finalize:4914-4919).
+        if self.click_repeat_interval == 0 {
+            self.click_repeat_interval = 500;
+        }
+
+        // auto-update-channel (upstream finalize:4951-4955).
+        if self.auto_update_channel.is_none() {
+            self.auto_update_channel = Some("tip".to_string());
+        }
+
         Ok(())
     }
 
@@ -716,6 +911,9 @@ impl Config {
     fn clone_inner(&self) -> Config {
         let mut result = Config::new();
         result.font_family = self.font_family.clone();
+        result.font_family_bold = self.font_family_bold.clone();
+        result.font_family_italic = self.font_family_italic.clone();
+        result.font_family_bold_italic = self.font_family_bold_italic.clone();
         result.font_size = self.font_size;
         result.foreground = self.foreground;
         result.background = self.background;
@@ -748,6 +946,8 @@ impl Config {
         result.abnormal_command_exit_runtime = self.abnormal_command_exit_runtime;
         result.initial_command = self.initial_command.clone();
         result.command = self.command.clone();
+        result.click_repeat_interval = self.click_repeat_interval;
+        result.auto_update_channel = self.auto_update_channel.clone();
         result.command_palette_entry = self.command_palette_entry.clone();
         result.config_file = self.config_file.clone();
         result.font_style = self.font_style.clone();
@@ -770,36 +970,71 @@ impl Config {
         result
     }
 
+    /// Field-by-field change test. Mirrors upstream `Config.changed`, which
+    /// dispatches on the `Key` matching the field name.
     pub fn changed(&self, new: &Config, key: Key) -> bool {
         match key {
             Key::FontFamily => self.font_family != new.font_family,
+            Key::FontFamilyBold => self.font_family_bold != new.font_family_bold,
+            Key::FontFamilyItalic => self.font_family_italic != new.font_family_italic,
+            Key::FontFamilyBoldItalic => self.font_family_bold_italic != new.font_family_bold_italic,
             Key::FontSize => self.font_size != new.font_size,
+            Key::FontStyle => self.font_style != new.font_style,
+            Key::FontVariation => self.font_variation != new.font_variation,
+            Key::FontCodepointMap => self.codepoint_map != new.codepoint_map,
+            Key::ClipboardCodepointMap => self.clipboard_codepoint_map != new.clipboard_codepoint_map,
+            Key::FontThicken => self.font_thicken != new.font_thicken,
             Key::Foreground => self.foreground != new.foreground,
             Key::Background => self.background != new.background,
-            Key::FontThicken => self.font_thicken != new.font_thicken,
-            Key::WindowTheme => self.window_theme != new.window_theme,
-            Key::Theme => self.theme != new.theme,
-            Key::CopyOnSelect => self.copy_on_select != new.copy_on_select,
-            Key::GtkSingleInstance => self.gtk_single_instance != new.gtk_single_instance,
-            Key::BoldColor => self.bold_color != new.bold_color,
-            Key::CursorColor => self.cursor_color != new.cursor_color,
-            Key::CursorText => self.cursor_text != new.cursor_text,
             Key::SelectionForeground => self.selection_foreground != new.selection_foreground,
             Key::SelectionBackground => self.selection_background != new.selection_background,
-            Key::MacOSDockDropBehavior => self.macos_dock_drop_behavior != new.macos_dock_drop_behavior,
-            Key::WorkingDirectory => self.working_directory != new.working_directory,
+            Key::SelectionWordChars => self.selection_word_chars != new.selection_word_chars,
+            Key::Palette => self.palette != new.palette,
+            Key::CursorColor => self.cursor_color != new.cursor_color,
+            Key::CursorText => self.cursor_text != new.cursor_text,
+            Key::MouseScrollMultiplier => self.mouse_scroll_multiplier != new.mouse_scroll_multiplier,
+            Key::BackgroundOpacity => self.background_opacity != new.background_opacity,
+            Key::BackgroundBlur => self.background_blur != new.background_blur,
+            Key::UnfocusedSplitFill => self.unfocused_split_fill != new.unfocused_split_fill,
+            Key::SplitPreserveZoom => {
+                self.split_preserve_zoom_navigation != new.split_preserve_zoom_navigation
+            }
+            Key::Command => self.command != new.command,
+            Key::InitialCommand => self.initial_command != new.initial_command,
+            Key::Io => self.io != new.io,
+            Key::AbnormalCommandExitRuntime => {
+                self.abnormal_command_exit_runtime != new.abnormal_command_exit_runtime
+            }
             Key::ScrollbackLimitBytes => self.scrollback_limit_bytes != new.scrollback_limit_bytes,
             Key::ScrollbackLimitLines => self.scrollback_limit_lines != new.scrollback_limit_lines,
-            Key::ClipboardWriteLimitBytes => self.clipboard_write_limit_bytes != new.clipboard_write_limit_bytes,
             Key::Maximize => self.maximize != new.maximize,
-            Key::BackgroundOpacity => self.background_opacity != new.background_opacity,
-            Key::InitialCommand => self.initial_command != new.initial_command,
-            Key::Command => self.command != new.command,
             Key::Title => self.title != new.title,
-            Key::UnfocusedSplitFill => self.unfocused_split_fill != new.unfocused_split_fill,
+            Key::WorkingDirectory => self.working_directory != new.working_directory,
             Key::WindowPadding => self.window_padding != new.window_padding,
+            Key::WindowDecoration => self.window_decoration != new.window_decoration,
+            Key::WindowTheme => self.window_theme != new.window_theme,
+            Key::ClipboardWriteLimitBytes => {
+                self.clipboard_write_limit_bytes != new.clipboard_write_limit_bytes
+            }
+            Key::CopyOnSelect => self.copy_on_select != new.copy_on_select,
+            Key::ClickRepeatInterval => self.click_repeat_interval != new.click_repeat_interval,
+            Key::ConfigFile => self.config_file != new.config_file,
+            Key::Env => self.repeatable_string != new.repeatable_string,
+            Key::Duration => self.duration != new.duration,
+            Key::QuickTerminalPosition => {
+                self.quick_terminal_position != new.quick_terminal_position
+            }
+            Key::QuickTerminalSize => self.quick_terminal_size != new.quick_terminal_size,
+            Key::CommandPaletteEntry => self.command_palette_entry != new.command_palette_entry,
+            Key::MacOSDockDropBehavior => {
+                self.macos_dock_drop_behavior != new.macos_dock_drop_behavior
+            }
+            Key::GtkSingleInstance => self.gtk_single_instance != new.gtk_single_instance,
+            Key::BoldColor => self.bold_color != new.bold_color,
+            Key::AutoUpdateChannel => self.auto_update_channel != new.auto_update_channel,
+            Key::Theme => self.theme != new.theme,
             Key::ScrollbackLimit | Key::ShellIntegration | Key::MouseHideWhenTyping
-            | Key::CursorStyle | Key::FontStyle | Key::Unknown(_) => false,
+            | Key::CursorStyle | Key::Unknown(_) => false,
         }
     }
 
@@ -818,6 +1053,36 @@ impl Config {
     pub fn load_cli_args(&mut self, alloc: phantom_util::Allocator) -> std::result::Result<(), Error> {
         loadCliArgs(self, alloc)
     }
+}
+
+/// Upstream `ArgsIterator.next`: arguments starting with `+` are actions and
+/// are parsed out before the config is loaded.
+fn is_action_arg(arg: &str) -> bool {
+    arg.starts_with('+')
+}
+
+/// Zig-style error tag names for config-file diagnostics, mirroring the
+/// `{}` formatting of `std.fs.File.OpenError` in upstream `loadRecursiveFiles`.
+fn zig_io_error_name(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "FileNotFound",
+        std::io::ErrorKind::PermissionDenied => "AccessDenied",
+        std::io::ErrorKind::AlreadyExists => "PathAlreadyExists",
+        std::io::ErrorKind::InvalidInput => "BadPathName",
+        _ => "Unexpected",
+    }
+}
+
+/// Upstream `Config.probableCliEnvironment` (`Config.zig:5358-5388`), Linux
+/// path: `TERM_PROGRAM` non-empty or more than argv0 means a CLI environment.
+fn probable_cli_environment() -> bool {
+    if std::env::var("TERM_PROGRAM")
+        .map(|value| !value.is_empty())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    std::env::args().len() > 1
 }
 
 fn self_matches(state: &conditional::State, cond: &conditional::Conditional) -> bool {
@@ -885,6 +1150,9 @@ pub fn load(_alloc: phantom_util::Allocator) -> std::result::Result<Config, Erro
     let mut config = default(_alloc)?;
     config.load_default_files(_alloc)?;
     config.load_cli_args(_alloc)?;
+    // Upstream `Config.load`: recursively defined configuration files
+    // (`Config.zig:4064-4072`).
+    config.load_recursive_files()?;
     config.finalize()?;
     Ok(config)
 }
@@ -985,8 +1253,20 @@ pub fn loadCliArgs(
     config: &mut Config,
     _alloc: phantom_util::Allocator,
 ) -> std::result::Result<(), Error> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Upstream `cli.args.ArgsIterator.next` ignores any argument starting with
+    // `+` (actions were parsed out before the config is loaded).
+    let args: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|arg| !is_action_arg(arg))
+        .collect();
     config.load_iter(args);
+    Ok(())
+}
+
+/// Free-function seam mirroring upstream `Config.loadRecursiveFiles`
+/// (`Config.zig:4432`); used by `+validate-config --config-file`.
+pub fn loadRecursiveFiles(config: &mut Config) -> std::result::Result<(), Error> {
+    config.load_recursive_files()?;
     Ok(())
 }
 
@@ -1057,6 +1337,72 @@ mod tests {
         cfg.finalize().unwrap();
         assert!(cfg.diagnostics.empty());
         assert_eq!(cfg.abnormal_command_exit_runtime, 2500);
+    }
+
+    // upstream test: "parse: diagnostic location" (cli/args.zig:785)
+    #[test]
+    fn parse_diagnostic_location() {
+        // Upstream uses a synthetic struct with fields `a` and `b`; the Rust
+        // Config seam uses real fields (`font-size`, `background`) so that
+        // only the middle line produces a diagnostic.
+        let mut cfg = Config::new();
+        cfg.load_reader("font-size = 42\nwhat\nbackground = ffffff\n", "test")
+            .unwrap();
+        assert_eq!(cfg.font_size, 42.0);
+        assert_eq!(cfg.diagnostics.items().len(), 1);
+        let diag = &cfg.diagnostics.items()[0];
+        assert_eq!(diag.key, "what");
+        assert_eq!(diag.message, "unknown field");
+        assert_eq!(
+            diag.location,
+            Location::File { path: "test".to_string(), line: 2 }
+        );
+        assert_eq!(diag.format(), "test:2:what: unknown field");
+    }
+
+    // upstream test: "ArgsIterator" (cli/args.zig:1367): `+` args are actions.
+    #[test]
+    fn args_iterator_ignores_action_args() {
+        let args = ["--what", "+list-things", "--a=42"];
+        let filtered: Vec<&str> = args.iter().copied().filter(|a| !is_action_arg(a)).collect();
+        assert_eq!(filtered, vec!["--what", "--a=42"]);
+    }
+
+    // Local parity check for the five environment-derived finalize defaults.
+    #[test]
+    fn finalize_environment_defaults() {
+        let cli = probable_cli_environment();
+        let mut cfg = Config::new();
+        cfg.finalize().unwrap();
+        assert_eq!(
+            cfg.working_directory,
+            Some(if cli { WorkingDirectory::Inherit } else { WorkingDirectory::Home })
+        );
+        assert_eq!(
+            cfg.gtk_single_instance,
+            if cli { GtkSingleInstance::False } else { GtkSingleInstance::True }
+        );
+        assert_eq!(cfg.click_repeat_interval, 500);
+        assert_eq!(cfg.auto_update_channel.as_deref(), Some("tip"));
+        if cli {
+            assert!(cfg.command.is_some(), "expected $SHELL-derived command");
+        }
+    }
+
+    // Local parity check: nested `config-file` directives are followed once.
+    #[test]
+    fn load_recursive_files_follows_nested_config() {
+        let dir = "/tmp/ai-agent/t0176-recursive";
+        std::fs::create_dir_all(dir).unwrap();
+        let nested = format!("{dir}/nested.conf");
+        let root = format!("{dir}/root.conf");
+        std::fs::write(&nested, "font-size = 21\n").unwrap();
+        std::fs::write(&root, format!("config-file = {nested}\n")).unwrap();
+        let mut cfg = Config::new();
+        cfg.load_reader(&std::fs::read_to_string(&root).unwrap(), &root).unwrap();
+        cfg.load_recursive_files().unwrap();
+        assert_eq!(cfg.font_size, 21.0);
+        assert_eq!(cfg.config_file.value.len(), 1);
     }
 
     // upstream test: "parse hook: invalid command"

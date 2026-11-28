@@ -154,6 +154,9 @@ mod tests {
     fn docs_mode_adds_comments() {
         let cfg = core_config::default(phantom_util::Allocator).unwrap();
         let out = format_config_from(&cfg, true, false);
-        assert!(out.starts_with("# font-size\n"), "unexpected output: {out}");
+        assert!(
+            out.contains("# The font size in points. The default is 12.\nfont-size = 12\n\n"),
+            "unexpected output: {out}"
+        );
     }
 }

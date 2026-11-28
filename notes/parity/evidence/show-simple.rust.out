@@ -1,1 +1,11 @@
+font-family = JetBrains Mono
+font-family-bold = JetBrains Mono
+font-family-italic = JetBrains Mono
+font-family-bold-italic = JetBrains Mono
 font-size = 14
+command = /usr/bin/zsh
+working-directory = inherit
+window-decoration = none
+click-repeat-interval = 500
+gtk-single-instance = false
+auto-update-channel = tip
