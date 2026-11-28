@@ -73,3 +73,15 @@ Current ported = 2,223 / 4,828 = **46.0%**.
 90% requires 4,346 blocks, so closing B1 (2,391) and B2 (214) yields
 4,828 / 4,828 = 100% of the approved denominator (subject to each card's
 fresh-waiver audit).
+
+## W3 update (2026-11-28, REPORT-W3)
+
+| Bucket | Initial | Closed in W3 | Remaining | Where |
+|---|---:|---:|---:|---|
+| B1 | 2,391 | 139 | 2,252 | T-0180 57, T-0181 22, T-0182 23, T-0183 37; remainder precisely waived in the T-0172/0173/0174/0175/0181/0182/0183 coverage reports |
+| B2 | 214 | 6 | 208 | T-0184 recorded 3 decisions and ported 6 blocks; remaining fault-injection/DECRQSS blocks have fresh one-line waivers in T-0184 |
+| B3 | 18 | 0 | 18 | structural-deviation ledger above, submitted for user approval; NO work done |
+
+Approved denominator remains 4,828 (4,846 minus 18 B3). Ported after W3:
+2,223 + 145 = **2,368 / 4,828 = 49.0%**. 90% gate requires 4,346 blocks, so
+1,978 blocks remain before the gate passes.
