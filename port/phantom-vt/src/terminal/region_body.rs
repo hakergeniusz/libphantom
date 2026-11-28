@@ -12,8 +12,12 @@
 //! precedent: the frozen `Terminal`/`Screen`/`PageList` seams stay untouched.
 
 use crate::page::{CellCountInt, Coordinate, Point};
-use crate::screen::formatter::model::{self as fmodel, Cell as FCell, PageModel as FPage, Row as FRow, TerminalModel as FTerminal};
-use crate::screen::formatter::{Format, Options, ScreenFormatter, ScreenContent, ScreenExtra, Selection};
+use crate::screen::formatter::model::{
+    self as fmodel, Cell as FCell, PageModel as FPage, Row as FRow, TerminalModel as FTerminal,
+};
+use crate::screen::formatter::{
+    Format, Options, ScreenContent, ScreenExtra, ScreenFormatter, Selection,
+};
 use crate::unicode::grapheme::BreakState;
 use crate::unicode::{self, GraphemeWidthEffect};
 
@@ -254,7 +258,12 @@ impl TerminalModel {
             rows,
             grid: (0..rows).map(|_| RowState::new(cols)).collect(),
             history: Vec::new(),
-            scrolling_region: Region { top: 0, bottom: rows - 1, left: 0, right: cols - 1 },
+            scrolling_region: Region {
+                top: 0,
+                bottom: rows - 1,
+                left: 0,
+                right: cols - 1,
+            },
             modes: Modes::default(),
             cursor: CursorState::default(),
             saved: None,
@@ -376,7 +385,9 @@ impl TerminalModel {
                 if y < self.history.len() {
                     self.history[y].dirty
                 } else {
-                    self.grid.get(y - self.history.len()).is_some_and(|r| r.dirty)
+                    self.grid
+                        .get(y - self.history.len())
+                        .is_some_and(|r| r.dirty)
                 }
             }
             Point::Active(_) | Point::Viewport(_) => {
@@ -399,10 +410,18 @@ impl TerminalModel {
             return (i + 1) as u32;
         }
         if let Some(i) = self.hyperlinks.iter().position(|e| !e.live) {
-            self.hyperlinks[i] = HyperlinkEntry { uri: uri.to_string(), live: true, refs: 1 };
+            self.hyperlinks[i] = HyperlinkEntry {
+                uri: uri.to_string(),
+                live: true,
+                refs: 1,
+            };
             return (i + 1) as u32;
         }
-        self.hyperlinks.push(HyperlinkEntry { uri: uri.to_string(), live: true, refs: 1 });
+        self.hyperlinks.push(HyperlinkEntry {
+            uri: uri.to_string(),
+            live: true,
+            refs: 1,
+        });
         self.hyperlinks.len() as u32
     }
 
@@ -462,7 +481,11 @@ impl TerminalModel {
 
     /// Upstream `Screen.cursorRight`.
     pub fn cursor_right(&mut self, n: usize) {
-        self.cursor.x = self.cursor.x.saturating_add(n).min(self.cols.saturating_sub(1));
+        self.cursor.x = self
+            .cursor
+            .x
+            .saturating_add(n)
+            .min(self.cols.saturating_sub(1));
     }
 
     /// Upstream `Screen.cursorLeft`.
@@ -697,7 +720,14 @@ impl TerminalModel {
                                     }
                                     let prev_cp = self.cell_at_cursor().cp;
                                     gps = self.cell_at_cursor().grapheme.clone();
-                                    self.write_cell(0, if row_wrap { Wide::SpacerHead } else { Wide::Narrow });
+                                    self.write_cell(
+                                        0,
+                                        if row_wrap {
+                                            Wide::SpacerHead
+                                        } else {
+                                            Wide::Narrow
+                                        },
+                                    );
                                     self.print_wrap();
                                     right_limit = self.scrolling_region.right + 1;
                                     base_x = self.cursor.x;
@@ -1067,10 +1097,11 @@ impl TerminalModel {
                 .y
                 .saturating_sub(if origin { self.scrolling_region.top } else { 0 })
                 + 1,
-            self.cursor
-                .x
-                .saturating_sub(if origin { self.scrolling_region.left } else { 0 })
-                + 1,
+            self.cursor.x.saturating_sub(if origin {
+                self.scrolling_region.left
+            } else {
+                0
+            }) + 1,
         )
     }
 
@@ -1097,7 +1128,11 @@ impl TerminalModel {
     /// Upstream `Terminal.setTopAndBottomMargin`.
     pub fn set_top_and_bottom_margin(&mut self, top_req: usize, bottom_req: usize) {
         let top = top_req.max(1);
-        let bottom = if bottom_req == 0 { self.rows } else { bottom_req.min(self.rows) };
+        let bottom = if bottom_req == 0 {
+            self.rows
+        } else {
+            bottom_req.min(self.rows)
+        };
         if top >= bottom {
             return;
         }
@@ -1112,7 +1147,11 @@ impl TerminalModel {
             return;
         }
         let left = left_req.max(1);
-        let right = if right_req == 0 { self.cols } else { right_req.min(self.cols) };
+        let right = if right_req == 0 {
+            self.cols
+        } else {
+            right_req.min(self.cols)
+        };
         if left >= right {
             return;
         }
@@ -1176,7 +1215,12 @@ impl TerminalModel {
         for row in self.grid.iter_mut() {
             row.cells.resize_with(cols, CellState::default);
         }
-        self.scrolling_region = Region { top: 0, bottom: rows - 1, left: 0, right: cols - 1 };
+        self.scrolling_region = Region {
+            top: 0,
+            bottom: rows - 1,
+            left: 0,
+            right: cols - 1,
+        };
         self.cursor_absolute(self.cursor.x, self.cursor.y);
     }
 
@@ -1268,7 +1312,11 @@ impl TerminalModel {
         opts.trim = false;
         let mut formatter = ScreenFormatter::init(&fmt, opts);
         formatter.content = ScreenContent::Selection(Some(Selection {
-            start: fmodel::PinModel { node: 0, x: 0, y: 0 },
+            start: fmodel::PinModel {
+                node: 0,
+                x: 0,
+                y: 0,
+            },
             end: fmodel::PinModel {
                 node: 0,
                 x: (self.cols - 1) as CellCountInt,

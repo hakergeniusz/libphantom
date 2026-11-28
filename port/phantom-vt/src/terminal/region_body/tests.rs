@@ -11,11 +11,17 @@ use crate::page::Point;
 use crate::stream::ansi::ProtectedMode;
 
 fn active(x: u32, y: u32) -> Point {
-    Point::Active(Coordinate { x: x as CellCountInt, y })
+    Point::Active(Coordinate {
+        x: x as CellCountInt,
+        y,
+    })
 }
 
 fn screen(x: u32, y: u32) -> Point {
-    Point::Screen(Coordinate { x: x as CellCountInt, y })
+    Point::Screen(Coordinate {
+        x: x as CellCountInt,
+        y,
+    })
 }
 
 fn t(cols: usize, rows: usize) -> TerminalModel {
@@ -23,7 +29,11 @@ fn t(cols: usize, rows: usize) -> TerminalModel {
 }
 
 fn red() -> Rgb {
-    Rgb { r: 0xFF, g: 0, b: 0 }
+    Rgb {
+        r: 0xFF,
+        g: 0,
+        b: 0,
+    }
 }
 
 // ---- insertBlanks (Terminal.zig:14007-14397) -------------------------------
@@ -625,7 +635,8 @@ fn Terminal_insertColumns() {
 #[test]
 fn Terminal_insertColumns_with_margins() {
     let mut t = t(8, 4);
-    t.print_string("abcdefg\nABCDEFG\nzyxwvut\nZYXWVUT").unwrap();
+    t.print_string("abcdefg\nABCDEFG\nzyxwvut\nZYXWVUT")
+        .unwrap();
     t.modes.enable_left_and_right_margin = true;
     t.set_left_and_right_margin(2, 5);
     t.set_top_and_bottom_margin(2, 3);
@@ -665,7 +676,8 @@ fn Terminal_deleteColumns() {
 #[test]
 fn Terminal_deleteColumns_with_margins() {
     let mut t = t(8, 4);
-    t.print_string("abcdefg\nABCDEFG\nzyxwvut\nZYXWVUT").unwrap();
+    t.print_string("abcdefg\nABCDEFG\nzyxwvut\nZYXWVUT")
+        .unwrap();
     t.modes.enable_left_and_right_margin = true;
     t.set_left_and_right_margin(2, 5);
     t.set_top_and_bottom_margin(2, 3);
@@ -695,7 +707,8 @@ fn Terminal_backIndex_moves_cursor_left() {
 #[test]
 fn Terminal_backIndex_scrolls_at_left_margin() {
     let mut t = t(8, 5);
-    t.print_string(" abcde\n fghij\n klmno\n pqrst\n uvwxy").unwrap();
+    t.print_string(" abcde\n fghij\n klmno\n pqrst\n uvwxy")
+        .unwrap();
     t.modes.enable_left_and_right_margin = true;
     t.set_left_and_right_margin(3, 5);
     t.set_top_and_bottom_margin(2, 4);
@@ -727,7 +740,8 @@ fn Terminal_forwardIndex_moves_cursor_right() {
 #[test]
 fn Terminal_forwardIndex_scrolls_at_right_margin() {
     let mut t = t(8, 5);
-    t.print_string(" abcde\n fghij\n klmno\n pqrst\n uvwxy").unwrap();
+    t.print_string(" abcde\n fghij\n klmno\n pqrst\n uvwxy")
+        .unwrap();
     t.modes.enable_left_and_right_margin = true;
     t.set_left_and_right_margin(3, 5);
     t.set_top_and_bottom_margin(2, 4);

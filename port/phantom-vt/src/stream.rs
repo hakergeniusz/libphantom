@@ -419,6 +419,33 @@ impl<'a> TerminalHandler<'a> {
         Ok(())
     }
 
+    /// Upstream `Handler.resize` mode-2048 tail (stream_terminal.zig:535-555).
+    /// Kept as a pure function because the Rust `TerminalHandler` seam has no
+    /// `effects.write_pty` field to deliver the bytes: the report is produced
+    /// exactly as upstream encodes it, and the caller owns delivery (D11).
+    pub fn in_band_size_report(
+        value: crate::terminal::Resize,
+        in_band_size_reports: bool,
+    ) -> Option<Vec<u8>> {
+        let cell_size = value.cell_size_px?;
+        if !in_band_size_reports {
+            return None;
+        }
+        let report = crate::terminal::size_report::encode(
+            crate::terminal::size_report::Style::Mode2048,
+            crate::terminal::size_report::Size {
+                rows: value.rows,
+                columns: value.cols,
+                cell_width: cell_size.width,
+                cell_height: cell_size.height,
+            },
+        );
+        let mut bytes = report.into_bytes();
+        // Upstream reserves the final byte for the callback's sentinel.
+        bytes.push(0);
+        Some(bytes)
+    }
+
     /// Upstream `Handler.paste` (stream_terminal.zig:584). Without a
     /// `write_pty` effect there is nowhere to stream the pasted bytes, so
     /// nothing is written; `Ok(false)` is the Rust seam equivalent of
@@ -1002,5 +1029,44 @@ mod dispatch_tests {
         let mut stream = Stream::init(TerminalHandler::init(&mut t));
         stream.write_slice(b"\x1b[?2026h\x1b[?2026s\x1b[?2026l\x1b[?2026r").unwrap();
         assert!(stream.handler.terminal.modes.get(Mode::synchronized_output));
+    }
+
+    // upstream test: "resize sends in-band size report" (mode-2048 tail)
+    #[test]
+    fn resize_sends_in_band_size_report() {
+        let value = crate::terminal::Resize {
+            cols: 100,
+            rows: 40,
+            cell_size_px: Some(crate::terminal::CellSizePx {
+                width: 9,
+                height: 18,
+            }),
+        };
+        let report = TerminalHandler::in_band_size_report(value, true).unwrap();
+        assert_eq!(b"\x1B[48;40;100;720;900t\0".to_vec(), report);
+    }
+
+    // upstream test: "resize no size report without mode 2048"
+    #[test]
+    fn resize_no_size_report_without_mode_2048() {
+        let value = crate::terminal::Resize {
+            cols: 100,
+            rows: 40,
+            cell_size_px: Some(crate::terminal::CellSizePx {
+                width: 9,
+                height: 18,
+            }),
+        };
+        assert_eq!(None, TerminalHandler::in_band_size_report(value, false));
+        assert_eq!(
+            None,
+            TerminalHandler::in_band_size_report(
+                crate::terminal::Resize {
+                    cell_size_px: None,
+                    ..value
+                },
+                true
+            )
+        );
     }
 }

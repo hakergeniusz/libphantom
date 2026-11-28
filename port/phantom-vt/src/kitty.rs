@@ -3,6 +3,7 @@
 // Upstream: src/terminal/kitty.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics_command.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/kitty/graphics_animation.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics_image.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/graphics_storage.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/kitty/clipboard.zig @ c4b980bff796ec248a395241593779c5bfa08a29
@@ -146,6 +147,8 @@ pub mod dnd {
 
 /// Mirrors upstream `src/terminal/kitty/graphics_command.zig`.
 pub mod graphics_command;
+/// Mirrors upstream `src/terminal/kitty/graphics_animation.zig`.
+pub mod graphics_animation;
 /// Mirrors upstream `src/terminal/kitty/graphics_image.zig` (pure helpers).
 pub mod graphics_image;
 /// Mirrors upstream `src/terminal/kitty/graphics_storage.zig` (pure helpers).

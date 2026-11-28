@@ -27,6 +27,9 @@
 // 14000-15999 test region (declaration seams stay untouched).
 pub mod region_body;
 
+// T-0173: print/plainString + scroll/resize/reflow + erase/insert/delete bodies.
+pub mod function_cluster;
+
 /// Upstream `Terminal.zig:46` tabstop interval.
 const TABSTOP_INTERVAL: usize = 8;
 
@@ -914,7 +917,10 @@ pub struct DynamicRGB {
 
 impl DynamicRGB {
     /// Upstream `DynamicRGB.unset`.
-    pub const UNSET: DynamicRGB = DynamicRGB { r#override: None, default: None };
+    pub const UNSET: DynamicRGB = DynamicRGB {
+        r#override: None,
+        default: None,
+    };
 
     pub fn get(self) -> Option<crate::screen::Rgb> {
         self.r#override.or(self.default)
@@ -1165,7 +1171,12 @@ impl Default for Terminal {
             cols: 80,
             width_px: 0,
             height_px: 0,
-            scrolling_region: ScrollingRegion { top: 0, bottom: 23, left: 0, right: 79 },
+            scrolling_region: ScrollingRegion {
+                top: 0,
+                bottom: 23,
+                left: 0,
+                right: 79,
+            },
             pwd: Vec::new(),
             title: Vec::new(),
             colors: Colors::default(),
@@ -1266,7 +1277,6 @@ impl Terminal {
         }
     }
 
-
     /// Upstream `Terminal.vtStream` (Terminal.zig:420). A fresh stream with
     /// fresh parser state; callers that need state across writes must keep
     /// the returned stream (upstream documents the same).
@@ -1277,53 +1287,62 @@ impl Terminal {
     pub fn vtHandler(&mut self) -> crate::stream::TerminalHandler<'_> {
         crate::stream::TerminalHandler::init(self)
     }
+    /// Upstream `Terminal.print` (Terminal.zig:1893).
     pub fn print(&mut self, c: u32) -> Result<(), Error> {
-        todo!()
+        self.fc_print(c)
     }
+    /// Upstream `Terminal.printString` (Terminal.zig:553).
     pub fn printString(&mut self, str: &str) -> Result<(), Error> {
-        todo!()
+        self.fc_print_string(str)
     }
+    /// Upstream `Terminal.printRepeat` (Terminal.zig:569).
     pub fn printRepeat(&mut self, count: usize) -> Result<(), Error> {
-        todo!()
+        self.fc_print_repeat(count)
     }
+    /// Upstream `Terminal.printSlice` (Terminal.zig:608). Upstream documents
+    /// the batched fast paths as semantically identical to scalar `print`.
     pub fn printSlice(&mut self, cps: &[u32]) -> Result<(), Error> {
-        todo!()
+        self.fc_print_slice(cps)
     }
     pub fn carriageReturn(&mut self) {
-        todo!()
+        self.fc_carriage_return()
     }
     pub fn linefeed(&mut self) -> Result<(), Error> {
-        todo!()
+        self.fc_linefeed()
     }
     pub fn backspace(&mut self) {
-        todo!()
+        self.fc_backspace()
     }
     pub fn cursorUp(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_up(count)
     }
     pub fn cursorDown(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_down(count)
     }
     pub fn cursorRight(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_right(count)
     }
     pub fn cursorLeft(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_left(count)
     }
+    /// No saved-cursor field exists on the `terminal.rs` `Terminal` seam
+    /// (only `TerminalCursor { is_default, default_style, default_blink }`);
+    /// DECSC/DECRC need an orchestrator seam card (fresh waiver T-0173).
     pub fn saveCursor(&mut self) {
         todo!()
     }
     pub fn restoreCursor(&mut self) {
         todo!()
     }
+    /// Upstream `Terminal.resize` (Terminal.zig:4972).
     pub fn resize(&mut self, size: Resize) -> Result<(), Error> {
-        todo!()
+        self.fc_resize(size)
     }
     pub fn setScrollbackMaxBytes(&mut self, max: Option<usize>) {
-        todo!()
+        self.fc_set_scrollback_max_bytes(max)
     }
     pub fn setScrollbackMaxLines(&mut self, max: Option<usize>) {
-        todo!()
+        self.fc_set_scrollback_max_lines(max)
     }
     /// Upstream `Terminal.setCursorStyle` (Terminal.zig:459-478) for the six
     /// concrete `screen::CursorStyle` values. The upstream `.default` request
@@ -1358,11 +1377,13 @@ impl Terminal {
     }
     /// Upstream `Terminal.setDefaultCursorStyle`.
     pub fn setDefaultCursorStyle(&mut self, configured_style: crate::screen::CursorStyle) {
-        todo!()
+        self.cursor.default_style = configured_style;
+        self.apply_default_cursor_style();
     }
     /// Upstream `Terminal.setDefaultCursorBlink`.
     pub fn setDefaultCursorBlink(&mut self, blink: Option<bool>) {
-        todo!()
+        self.cursor.default_blink = blink;
+        self.apply_default_cursor_style();
     }
     /// Upstream `Terminal.gpa`: the terminal's general allocator seam.
     /// Upstream `Terminal.gpa`. Rust owns every buffer, so the allocator is a
@@ -1370,9 +1391,9 @@ impl Terminal {
     pub fn gpa(&self) -> Allocator {
         Allocator
     }
-    /// Upstream `Terminal.printSliceAscii`.
+    /// Upstream `Terminal.printSliceAscii` (Terminal.zig:617).
     pub fn printSliceAscii(&mut self, bytes: &[u8]) -> Result<(), Error> {
-        todo!()
+        self.fc_print_slice_ascii(bytes)
     }
     /// Upstream `Terminal.configureCharset`.
     pub fn configureCharset(
@@ -1396,7 +1417,10 @@ impl Terminal {
         todo!()
     }
     /// Upstream `Terminal.semanticPrompt`.
-    pub fn semanticPrompt(&mut self, cmd: crate::stream::osc_semantic_prompt::Command) -> Result<(), Error> {
+    pub fn semanticPrompt(
+        &mut self,
+        cmd: crate::stream::osc_semantic_prompt::Command,
+    ) -> Result<(), Error> {
         todo!()
     }
     /// Upstream `Terminal.cursorIsAtPrompt`.
@@ -1405,137 +1429,148 @@ impl Terminal {
     }
     /// Upstream `Terminal.horizontalTab` / `horizontalTabBack`.
     pub fn horizontalTab(&mut self) {
-        todo!()
+        self.fc_horizontal_tab()
     }
     pub fn horizontalTabBack(&mut self) {
-        todo!()
+        self.fc_horizontal_tab_back()
     }
     /// Upstream `Terminal.tabClear` / `tabSet` / `tabReset`.
     pub fn tabClear(&mut self, cmd: crate::stream::csi::TabClear) {
-        todo!()
+        self.fc_tab_clear(cmd)
     }
     pub fn tabSet(&mut self) {
-        todo!()
+        self.fc_tab_set()
     }
     pub fn tabReset(&mut self) {
-        todo!()
+        self.fc_tab_reset()
     }
     /// Upstream `Terminal.index` / `reverseIndex`.
     pub fn index(&mut self) -> Result<(), Error> {
-        todo!()
+        self.fc_index()
     }
     pub fn reverseIndex(&mut self) {
-        todo!()
+        self.fc_reverse_index()
     }
     /// Upstream `Terminal.setCursorPos` and its row/column helpers.
     pub fn setCursorPos(&mut self, row_req: usize, col_req: usize) {
-        todo!()
+        self.fc_set_cursor_pos(row_req, col_req)
     }
     pub fn setCursorRow(&mut self, row: usize) {
-        todo!()
+        self.fc_set_cursor_row(row)
     }
     pub fn setCursorCol(&mut self, col: usize) {
-        todo!()
+        self.fc_set_cursor_col(col)
     }
     pub fn cursorRowRelative(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_row_relative(count)
     }
     pub fn cursorColRelative(&mut self, count: usize) {
-        todo!()
+        self.fc_cursor_col_relative(count)
     }
     /// Upstream `Terminal.setTopAndBottomMargin` / `setLeftAndRightMargin`.
     pub fn setTopAndBottomMargin(&mut self, top_req: usize, bottom_req: usize) {
-        todo!()
+        self.fc_set_top_and_bottom_margin(top_req, bottom_req)
     }
     pub fn setLeftAndRightMargin(&mut self, left_req: usize, right_req: usize) {
-        todo!()
+        self.fc_set_left_and_right_margin(left_req, right_req)
     }
     /// Upstream `Terminal.scrollDown` / `scrollUp` / `scrollViewport`.
     pub fn scrollDown(&mut self, count: usize) {
-        todo!()
+        self.fc_scroll_down(count)
     }
     pub fn scrollUp(&mut self, count: usize) -> Result<(), Error> {
-        todo!()
+        self.fc_scroll_up(count);
+        Ok(())
     }
     pub fn scrollViewport(&mut self, behavior: ScrollViewport) {
-        todo!()
+        self.fc_scroll_viewport(behavior)
     }
+    /// Upstream `Terminal.compressionActivity`: the Rust `PageList` owns
+    /// uncompressed `Vec`s, so there is no incremental compression counter.
     pub fn compressionActivity(&self) -> u64 {
-        todo!()
+        0
     }
     /// Upstream line/column editing methods.
     pub fn insertLines(&mut self, count: usize) {
-        todo!()
+        self.fc_insert_lines(count)
     }
     pub fn deleteLines(&mut self, count: usize) {
-        todo!()
+        self.fc_delete_lines(count)
     }
     pub fn insertBlanks(&mut self, count: usize) {
-        todo!()
+        self.fc_insert_blanks(count)
     }
     pub fn deleteChars(&mut self, count_req: usize) {
-        todo!()
+        self.fc_delete_chars(count_req)
     }
     pub fn insertColumns(&mut self, count: usize) {
-        todo!()
+        self.fc_insert_columns(count)
     }
     pub fn deleteColumns(&mut self, count: usize) {
-        todo!()
+        self.fc_delete_columns(count)
     }
     pub fn backIndex(&mut self) {
-        todo!()
+        self.fc_back_index()
     }
     pub fn forwardIndex(&mut self) {
-        todo!()
+        self.fc_forward_index()
     }
     pub fn eraseChars(&mut self, count_req: usize) {
-        todo!()
+        self.fc_erase_chars(count_req)
     }
     pub fn eraseLine(&mut self, mode: crate::stream::csi::EraseLine, protected_req: bool) {
-        todo!()
+        self.fc_erase_line(mode, protected_req)
     }
     pub fn eraseDisplay(&mut self, mode: crate::stream::csi::EraseDisplay, protected_req: bool) {
-        todo!()
+        self.fc_erase_display(mode, protected_req)
     }
     pub fn decaln(&mut self) -> Result<(), Error> {
-        todo!()
+        self.fc_decaln()
     }
     /// Upstream SGR entry points.
     pub fn setAttribute(&mut self, attr: crate::stream::sgr::Attribute) -> Result<(), Error> {
-        todo!()
+        self.fc_set_attribute(attr)
     }
     pub fn setAttributes(&mut self, parser: crate::stream::sgr::SgrParser) -> Result<(), Error> {
-        todo!()
+        self.fc_set_attributes(parser)
     }
+    /// DECRQSS response needs the active pen's style fields; the Rust
+    /// `screen::Cursor` carries only a cursor *shape*, not a text pen, and the
+    /// seam's elided return lifetime is tied to `&mut self` so it cannot
+    /// borrow `buf`. Orchestrator seam card required (fresh waiver T-0173).
     pub fn printAttributes(&mut self, buf: &mut [u8]) -> Result<&[u8], Error> {
+        let _ = buf;
         todo!()
     }
     /// Upstream OSC 7 / OSC 0-2 stored strings (NUL-terminated in Zig; the
     /// Rust seam keeps the raw bytes including the terminator).
     pub fn setPwd(&mut self, pwd: &[u8]) -> Result<(), Error> {
-        todo!()
+        self.fc_set_pwd(pwd)
     }
     pub fn getPwd(&self) -> Option<&[u8]> {
-        todo!()
+        self.fc_get_pwd()
     }
     pub fn setTitle(&mut self, title: &[u8]) -> Result<(), Error> {
-        todo!()
+        self.fc_set_title(title)
     }
     pub fn getTitle(&self) -> Option<&[u8]> {
-        todo!()
+        self.fc_get_title()
     }
     /// Upstream screen selection and reset paths.
-    pub fn switchScreen(&mut self, key: ScreenKey) -> Result<Option<&mut crate::screen::Screen>, Error> {
-        todo!()
+    pub fn switchScreen(
+        &mut self,
+        key: ScreenKey,
+    ) -> Result<Option<&mut crate::screen::Screen>, Error> {
+        self.fc_switch_screen(key)
     }
     pub fn switchScreenMode(&mut self, mode: SwitchScreenMode, enabled: bool) -> Result<(), Error> {
-        todo!()
+        self.fc_switch_screen_mode(mode, enabled)
     }
     pub fn plainString(&self) -> Result<String, Error> {
-        todo!()
+        self.fc_plain_string()
     }
     pub fn plainStringUnwrapped(&self) -> Result<String, Error> {
-        todo!()
+        self.fc_plain_string_unwrapped()
     }
     /// Upstream `Terminal.fullReset` (Terminal.zig:5928-5971), RIS.
     /// Waivers: `KittyDndState` has only `accepting`, so the OSC 72 chunking
@@ -1576,15 +1611,16 @@ impl Terminal {
         self.colors.palette.reset_all();
         self.flags.dirty.clear = true;
     }
+    /// Upstream `Terminal.softReset` (DECSTR).
     pub fn softReset(&mut self) {
-        todo!()
+        self.fc_soft_reset()
     }
     /// Testing-only dirty helpers (upstream `isDirty`/`clearDirty`).
     pub fn isDirty(&self, pt: crate::page::Point) -> bool {
-        todo!()
+        self.fc_is_dirty(pt)
     }
     pub fn clearDirty(&mut self) {
-        todo!()
+        self.fc_clear_dirty()
     }
 }
 
@@ -1952,11 +1988,19 @@ mod lifecycle_tests {
     #[test]
     fn terminal_init_rejects_zero_dimensions() {
         assert!(matches!(
-            Terminal::init(Options { cols: 0, rows: 5, ..Options::default() }),
+            Terminal::init(Options {
+                cols: 0,
+                rows: 5,
+                ..Options::default()
+            }),
             Err(Error::InvalidValue)
         ));
         assert!(matches!(
-            Terminal::init(Options { cols: 10, rows: 0, ..Options::default() }),
+            Terminal::init(Options {
+                cols: 10,
+                rows: 0,
+                ..Options::default()
+            }),
             Err(Error::InvalidValue)
         ));
     }
@@ -2003,16 +2047,28 @@ mod lifecycle_tests {
             ..Options::default()
         })
         .unwrap();
-        t.default_xt_checksum = XtChecksumFlags { positive: true, ..Default::default() };
+        t.default_xt_checksum = XtChecksumFlags {
+            positive: true,
+            ..Default::default()
+        };
         t.flags.visible = false;
         t.flags.resize_pull_scrollback = false;
-        t.flags.xt_checksum = XtChecksumFlags { full: true, ..Default::default() };
+        t.flags.xt_checksum = XtChecksumFlags {
+            full: true,
+            ..Default::default()
+        };
         t.pwd.extend_from_slice(b"/tmp\0");
         t.title.extend_from_slice(b"title\0");
         t.fullReset();
         assert!(!t.flags.visible);
         assert!(!t.flags.resize_pull_scrollback);
-        assert_eq!(XtChecksumFlags { positive: true, ..Default::default() }, t.flags.xt_checksum);
+        assert_eq!(
+            XtChecksumFlags {
+                positive: true,
+                ..Default::default()
+            },
+            t.flags.xt_checksum
+        );
         assert!(t.pwd.is_empty());
         assert!(t.title.is_empty());
         assert!(t.flags.dirty.clear);

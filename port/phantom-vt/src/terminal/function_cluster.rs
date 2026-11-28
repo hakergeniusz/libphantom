@@ -1,0 +1,1681 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 libphantom contributors (MIT)
+// Upstream: src/terminal/Terminal.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/Screen.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/PageList.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Port date: 2026-11-28
+//! T-0173 function cluster: print/plainString, scroll/resize/reflow and the
+//! erase/insert/delete editing paths of upstream `Terminal.zig`.
+//!
+//! Translation notes (D11/D2): upstream's `Screen.Cursor` carries a text
+//! `style`, `protected`, `hyperlink_id`, `semantic_content` and a saved-cursor
+//! snapshot; this port's `screen::Cursor` carries only `x`, `y`, `style`
+//! (the *shape*), and `pending_wrap`. Pending text style is therefore read
+//! from the cell under the cursor (the same stand-in `Screen::setAttributes`
+//! already uses), and saved-cursor state has no owner on this seam. Those
+//! specific upstream behaviours are listed as fresh waivers in
+//! `notes/coverage/T-0173.md` and need an orchestrator seam card.
+
+#[cfg(test)]
+mod tests;
+
+use super::*;
+use crate::page::cell::{Cell as RawCell, Wide as CellWide};
+use crate::stream::Mode;
+use crate::unicode::props::GraphemeBreakNoControl;
+
+/// Upstream `Row.wrap_continuation` bit 33 (page.zig row layout).
+const ROW_WRAP_CONTINUATION_BIT: u64 = 1 << 33;
+
+#[inline]
+fn ensure_grid(page: &mut crate::page::Page) {
+    let need = page.size.rows as usize * page.size.cols as usize;
+    if page.cells.len() < need {
+        page.cells.resize(need, crate::page::Cell(0));
+    }
+    if page.rows.len() < page.size.rows as usize {
+        page.rows
+            .resize(page.size.rows as usize, crate::page::Row(0));
+    }
+}
+
+#[inline]
+fn cell_offset(page: &crate::page::Page, x: usize, y: usize) -> Option<usize> {
+    if y >= page.size.rows as usize || x >= page.size.cols as usize {
+        return None;
+    }
+    let i = y * page.size.cols as usize + x;
+    (i < page.cells.len()).then_some(i)
+}
+
+#[inline]
+fn blank_with_style(style_id: crate::screen::StyleId) -> crate::page::Cell {
+    crate::page::Cell(RawCell::styled(style_id).0)
+}
+
+/// Upstream `Screen.clearCells` over a row span. The style ID is retained
+/// because the thin seam has no separate `cursor.style` pen.
+fn clear_span(page: &mut crate::page::Page, y: usize, start: usize, end: usize) {
+    ensure_grid(page);
+    for x in start..end.min(page.size.cols as usize) {
+        if let Some(i) = cell_offset(page, x, y) {
+            let style = page.cells[i].styleId();
+            page.cells[i] = blank_with_style(style);
+            page.cells[i].setDirty();
+        }
+    }
+    if let Some(row) = page.rows.get_mut(y) {
+        row.setDirty();
+    }
+}
+
+fn mark_row_written(page: &mut crate::page::Page, y: usize) {
+    if let Some(row) = page.rows.get_mut(y) {
+        row.setDirty();
+    }
+}
+
+fn mark_terminal_row(t: &mut Terminal, y: usize) {
+    if let Some(page) = t
+        .screens
+        .activeScreenMut()
+        .and_then(|s| s.pages.pages.last_mut())
+    {
+        if let Some(row) = page.rows.get_mut(y) {
+            row.setDirty();
+        }
+    }
+}
+
+impl Terminal {
+    // ---- write path --------------------------------------------------------
+
+    /// Upstream `Terminal.writeCell` (Terminal.zig:2301) over the owned page
+    /// grid. Charset remapping is not represented: `screen::Cursor` has no
+    /// `charset` field and `Screen` has no `charset` state (fresh waiver).
+    pub(crate) fn fc_write_cell(&mut self, c: u32, wide: CellWide) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        let Some(i) = cell_offset(page, x, y) else {
+            return;
+        };
+        let old = page.cells[i];
+        if old.wide() != wide {
+            match old.wide() {
+                CellWide::Narrow => {}
+                CellWide::Wide => {
+                    if x + 1 < page.size.cols as usize {
+                        clear_span(page, y, x + 1, x + 2);
+                    }
+                    if y > 0 && x <= 1 {
+                        let last = page.size.cols as usize - 1;
+                        if let Some(h) = cell_offset(page, last, y - 1) {
+                            if page.cells[h].wide() == CellWide::SpacerHead {
+                                page.cells[h].setWide(CellWide::Narrow);
+                            }
+                        }
+                    }
+                }
+                CellWide::SpacerTail => {
+                    if x > 0 {
+                        clear_span(page, y, x - 1, x);
+                    }
+                    if y > 0 && x <= 1 {
+                        let last = page.size.cols as usize - 1;
+                        if let Some(h) = cell_offset(page, last, y - 1) {
+                            if page.cells[h].wide() == CellWide::SpacerHead {
+                                page.cells[h].setWide(CellWide::Narrow);
+                            }
+                        }
+                    }
+                }
+                CellWide::SpacerHead => {}
+            }
+        }
+        let style = old.styleId();
+        let mut cell = crate::page::Cell(RawCell::init(c).withStyleId(style).withWide(wide).0);
+        cell.setDirty();
+        page.cells[i] = cell;
+        mark_row_written(page, y);
+    }
+
+    /// Upstream `Terminal.printWrap` (Terminal.zig:2451). Semantic prompt
+    /// carry-over is skipped: neither `screen::Cursor` nor `page::Row` exposes
+    /// a semantic-prompt setter on this seam (fresh waiver).
+    pub(crate) fn fc_print_wrap(&mut self) -> Result<(), Error> {
+        let (x, y, cols) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize, self.cols as usize),
+            None => return Ok(()),
+        };
+        let mark_wrap = x == cols.saturating_sub(1);
+        if mark_wrap {
+            if let Some(page) = self
+                .screens
+                .activeScreenMut()
+                .and_then(|s| s.pages.pages.last_mut())
+            {
+                if let Some(row) = page.rows.get_mut(y) {
+                    row.setWrap(true);
+                }
+            }
+        }
+        self.fc_index()?;
+        let (left, next_y) = {
+            let Some(s) = self.screens.activeScreenMut() else {
+                return Ok(());
+            };
+            s.cursor.x = self.scrolling_region.left as crate::page::CellCountInt;
+            (self.scrolling_region.left, s.cursor.y as usize)
+        };
+        let _ = left;
+        if mark_wrap {
+            if let Some(page) = self
+                .screens
+                .activeScreenMut()
+                .and_then(|s| s.pages.pages.last_mut())
+            {
+                if let Some(row) = page.rows.get_mut(next_y) {
+                    row.0 |= ROW_WRAP_CONTINUATION_BIT;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Upstream `Terminal.print` (Terminal.zig:1893). The batched
+    /// `printSlice` fast paths are an optimization that upstream documents as
+    /// semantically identical to calling `print` per codepoint, so the port
+    /// uses the scalar path (no premature optimization, PLAN section 11).
+    pub(crate) fn fc_print(&mut self, c: u32) -> Result<(), Error> {
+        if self.status_display != crate::stream::ansi::StatusDisplay::Main {
+            return Ok(());
+        }
+        let cols = self.cols as usize;
+        let right_limit = if self
+            .screens
+            .activeScreen()
+            .map_or(0, |s| s.cursor.x as usize)
+            > self.scrolling_region.right
+        {
+            cols
+        } else {
+            self.scrolling_region.right + 1
+        };
+
+        // Upstream applies grapheme clustering (mode 2027) before the width
+        // lookup. The full cluster state machine is already ported for the
+        // self-contained model in `terminal/region_body.rs`; on this thin
+        // seam the per-cell grapheme vector is reachable only through
+        // `page::Page::grapheme_map`, so only the break/no-break decision is
+        // reproduced here (VS15/VS16 width effects are freshly waived).
+        if c > 255 && self.modes.get(Mode::grapheme_cluster) {
+            if self.fc_try_grapheme_attach(c, right_limit)? {
+                return Ok(());
+            }
+        }
+
+        let width = if c <= 0xFF {
+            1usize
+        } else {
+            crate::unicode::codepointWidth(c) as usize
+        };
+
+        if width == 0 {
+            // Upstream attaches zero-width codepoints to the preceding cell.
+            if self.modes.get(Mode::grapheme_cluster) {
+                return Ok(());
+            }
+            let (x, y) = match self.screens.activeScreen() {
+                Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+                None => return Ok(()),
+            };
+            let left = usize::from(
+                self.modes.get(Mode::wraparound)
+                    && x > 0
+                    && self
+                        .screens
+                        .activeScreen()
+                        .is_some_and(|s| s.cursor.pending_wrap),
+            );
+            if x == 0 && left == 1 {
+                return Ok(());
+            }
+            let immediate = x.saturating_sub(left);
+            let prev_x = self
+                .spacer_base(immediate, y)
+                .unwrap_or(immediate)
+                .min(cols.saturating_sub(1));
+            let prev_cp = self.cell_codepoint(prev_x, y).unwrap_or(0);
+            if prev_cp == 0 {
+                return Ok(());
+            }
+            if (c == 0xFE0F || c == 0xFE0E)
+                && crate::unicode::table.get(prev_cp).grapheme_break()
+                    != GraphemeBreakNoControl::ExtendedPictographic
+            {
+                return Ok(());
+            }
+            self.append_grapheme(prev_x, y, c);
+            return Ok(());
+        }
+
+        self.previous_char = Some(c);
+        if self
+            .screens
+            .activeScreen()
+            .is_some_and(|s| s.cursor.pending_wrap)
+        {
+            if self.modes.get(Mode::wraparound) {
+                self.fc_print_wrap()?;
+            } else if let Some(s) = self.screens.activeScreenMut() {
+                s.cursor.pending_wrap = false;
+            }
+        }
+        if self.modes.get(Mode::insert) {
+            let x = self
+                .screens
+                .activeScreen()
+                .map_or(0, |s| s.cursor.x as usize);
+            if x + width < cols {
+                self.fc_insert_blanks(width);
+            }
+        }
+
+        if width == 1 {
+            self.fc_write_cell(c, CellWide::Narrow);
+        } else if right_limit.saturating_sub(self.scrolling_region.left) > 1 {
+            let x = self
+                .screens
+                .activeScreen()
+                .map_or(0, |s| s.cursor.x as usize);
+            if x == right_limit.saturating_sub(1) {
+                if !self.modes.get(Mode::wraparound) {
+                    return Ok(());
+                }
+                let spacer_head = right_limit == cols;
+                let wrap_y = y_of(self);
+                if let Some(page) = self
+                    .screens
+                    .activeScreenMut()
+                    .and_then(|s| s.pages.pages.last_mut())
+                {
+                    if let Some(row) = page.rows.get_mut(wrap_y) {
+                        row.setWrap(true);
+                    }
+                }
+                self.fc_write_cell(
+                    0,
+                    if spacer_head {
+                        CellWide::SpacerHead
+                    } else {
+                        CellWide::Narrow
+                    },
+                );
+                self.fc_print_wrap()?;
+            }
+            self.fc_write_cell(c, CellWide::Wide);
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorRight(1);
+            }
+            self.fc_write_cell(0, CellWide::SpacerTail);
+        } else {
+            self.fc_write_cell(0, CellWide::Narrow);
+        }
+
+        // Recompute the limit after a possible wrap, as upstream does.
+        let x = self
+            .screens
+            .activeScreen()
+            .map_or(0, |s| s.cursor.x as usize);
+        let right_limit = if x > self.scrolling_region.right {
+            cols
+        } else {
+            self.scrolling_region.right + 1
+        };
+        if x == right_limit.saturating_sub(1) {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursor.pending_wrap = true;
+            }
+        } else if let Some(s) = self.screens.activeScreenMut() {
+            s.cursorRight(1);
+        }
+        Ok(())
+    }
+
+    // ---- small cell/row accessors ------------------------------------------
+
+    fn cell_codepoint(&self, x: usize, y: usize) -> Option<u32> {
+        let page = self.screens.activeScreen()?.pages.pages.last()?;
+        cell_offset(page, x, y).map(|i| page.cells[i].codepoint())
+    }
+
+    fn spacer_base(&self, x: usize, y: usize) -> Option<usize> {
+        let page = self.screens.activeScreen()?.pages.pages.last()?;
+        let i = cell_offset(page, x, y)?;
+        if page.cells[i].wide() == CellWide::SpacerTail && x > 0 {
+            Some(x - 1)
+        } else {
+            Some(x)
+        }
+    }
+
+    fn append_grapheme(&mut self, x: usize, y: usize, cp: u32) {
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        let Some(i) = cell_offset(page, x, y) else {
+            return;
+        };
+        let mut row = page.rows[y];
+        let mut cell = page.cells[i];
+        if page.appendGrapheme(&mut row, &mut cell, cp).is_ok() {
+            page.rows[y] = row;
+            page.cells[i] = cell;
+        }
+    }
+
+    /// Mode-2027 clustering: return `true` when `c` was consumed as a
+    /// continuation of the previous cell. Width-changing VS effects need the
+    /// absent per-cursor style/pin state and are freshly waived.
+    fn fc_try_grapheme_attach(&mut self, c: u32, _right_limit: usize) -> Result<bool, Error> {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) if s.cursor.x > 0 && !s.cursor.pending_wrap => {
+                (s.cursor.x as usize, s.cursor.y as usize)
+            }
+            _ => return Ok(false),
+        };
+        let prev_x = self
+            .spacer_base(x.saturating_sub(1), y)
+            .unwrap_or(x.saturating_sub(1));
+        let prev_cp = match self.cell_codepoint(prev_x, y) {
+            Some(cp) if cp != 0 => cp,
+            _ => return Ok(false),
+        };
+        let mut state = crate::unicode::grapheme::BreakState::DEFAULT;
+        let break_result = crate::unicode::graphemeBreak(
+            crate::unicode::table.get(prev_cp).grapheme_break(),
+            crate::unicode::table.get(c).grapheme_break(),
+            &mut state,
+        );
+        if break_result {
+            return Ok(false);
+        }
+        match crate::unicode::graphemeWidthEffect(prev_cp, c) {
+            crate::unicode::GraphemeWidthEffect::Ignore => return Ok(true),
+            crate::unicode::GraphemeWidthEffect::Narrow
+            | crate::unicode::GraphemeWidthEffect::NoChange => {
+                self.append_grapheme(prev_x, y, c);
+                return Ok(true);
+            }
+            // Widening needs the page-pin/semantic state the seam lacks;
+            // report a waiver rather than inventing a partial write.
+            crate::unicode::GraphemeWidthEffect::Wide => return Ok(false),
+        }
+    }
+
+    // ---- print family ------------------------------------------------------
+
+    pub(crate) fn fc_print_string(&mut self, s: &str) -> Result<(), Error> {
+        for c in s.chars() {
+            if c == '\n' {
+                self.fc_carriage_return();
+                self.fc_linefeed()?;
+            } else {
+                self.fc_print(c as u32)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_print_slice(&mut self, cps: &[u32]) -> Result<(), Error> {
+        for &cp in cps {
+            self.fc_print(cp)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_print_slice_ascii(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        for &b in bytes {
+            self.fc_print(b as u32)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_print_repeat(&mut self, count: usize) -> Result<(), Error> {
+        let Some(c) = self.previous_char else {
+            return Ok(());
+        };
+        let mut remaining = count.max(1);
+        let cps = vec![c; 4096];
+        while remaining > 0 {
+            let n = remaining.min(cps.len());
+            self.fc_print_slice(&cps[..n])?;
+            remaining -= n;
+        }
+        Ok(())
+    }
+
+    // ---- cursor movement ---------------------------------------------------
+
+    pub(crate) fn fc_carriage_return(&mut self) {
+        let Some(s) = self.screens.activeScreenMut() else {
+            return;
+        };
+        s.cursor.pending_wrap = false;
+        let x = if self.modes.get(Mode::origin) {
+            self.scrolling_region.left
+        } else if s.cursor.x as usize >= self.scrolling_region.left {
+            self.scrolling_region.left
+        } else {
+            0
+        };
+        s.cursorHorizontalAbsolute(x as crate::page::CellCountInt);
+    }
+
+    pub(crate) fn fc_linefeed(&mut self) -> Result<(), Error> {
+        self.fc_index()?;
+        if self.modes.get(Mode::linefeed) {
+            self.fc_carriage_return();
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_backspace(&mut self) {
+        self.fc_cursor_left(1);
+    }
+
+    pub(crate) fn fc_cursor_up(&mut self, count_req: usize) {
+        let Some(s) = self.screens.activeScreenMut() else {
+            return;
+        };
+        s.cursor.pending_wrap = false;
+        let y = s.cursor.y as usize;
+        let max = if y >= self.scrolling_region.top {
+            y - self.scrolling_region.top
+        } else {
+            y
+        };
+        let count = max.min(count_req.max(1));
+        s.cursorUp(count as crate::page::CellCountInt);
+    }
+
+    pub(crate) fn fc_cursor_down(&mut self, count_req: usize) {
+        let Some(s) = self.screens.activeScreenMut() else {
+            return;
+        };
+        s.cursor.pending_wrap = false;
+        let y = s.cursor.y as usize;
+        let max = if y <= self.scrolling_region.bottom {
+            self.scrolling_region.bottom - y
+        } else {
+            (self.rows as usize).saturating_sub(y + 1)
+        };
+        let count = max.min(count_req.max(1));
+        s.cursorDown(count as crate::page::CellCountInt);
+    }
+
+    pub(crate) fn fc_cursor_right(&mut self, count_req: usize) {
+        let Some(s) = self.screens.activeScreenMut() else {
+            return;
+        };
+        s.cursor.pending_wrap = false;
+        let x = s.cursor.x as usize;
+        let max = if x <= self.scrolling_region.right {
+            self.scrolling_region.right - x
+        } else {
+            (self.cols as usize).saturating_sub(x + 1)
+        };
+        let count = max.min(count_req.max(1));
+        s.cursorRight(count as crate::page::CellCountInt);
+    }
+
+    pub(crate) fn fc_cursor_left(&mut self, count_req: usize) {
+        let Some(s) = self.screens.activeScreenMut() else {
+            return;
+        };
+        s.cursor.pending_wrap = false;
+        s.cursorLeft(count_req.max(1) as crate::page::CellCountInt);
+    }
+
+    /// Upstream `Terminal.index` (Terminal.zig:2990).
+    pub(crate) fn fc_index(&mut self) -> Result<(), Error> {
+        let (y, x) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.y as usize, s.cursor.x as usize),
+            None => return Ok(()),
+        };
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        if y < self.scrolling_region.top || y > self.scrolling_region.bottom {
+            if y + 1 < self.rows as usize {
+                mark_terminal_row(self, y);
+                if let Some(s) = self.screens.activeScreenMut() {
+                    s.cursor.y += 1;
+                }
+                mark_terminal_row(self, y + 1);
+            }
+            return Ok(());
+        }
+        if y == self.scrolling_region.bottom
+            && x >= self.scrolling_region.left
+            && x <= self.scrolling_region.right
+        {
+            let top = self.scrolling_region.top;
+            let bottom = self.scrolling_region.bottom;
+            let left = self.scrolling_region.left;
+            let right = self.scrolling_region.right;
+            let history = top == 0 && left == 0 && right + 1 == self.cols as usize;
+            self.fc_scroll_region_up(top, bottom, left, right, 1, history);
+            return Ok(());
+        }
+        if y < self.scrolling_region.bottom {
+            mark_terminal_row(self, y);
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursor.y += 1;
+            }
+            mark_terminal_row(self, y + 1);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_reverse_index(&mut self) {
+        let (y, x) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.y as usize, s.cursor.x as usize),
+            None => return,
+        };
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        if y > self.scrolling_region.top {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursor.y -= 1;
+            }
+        } else if x >= self.scrolling_region.left && x <= self.scrolling_region.right {
+            let top = self.scrolling_region.top;
+            let bottom = self.scrolling_region.bottom;
+            let left = self.scrolling_region.left;
+            let right = self.scrolling_region.right;
+            self.fc_scroll_region_down(top, bottom, left, right, 1);
+        }
+    }
+}
+
+impl Terminal {
+    // ---- scrolling ---------------------------------------------------------
+
+    /// Rotate a region up by `count` rows (upstream `Terminal.scrollUp` /
+    /// `Screen.scrollUp`). With `history`, the displaced top row is retained
+    /// as a history page copy before limits prune cold pages.
+    pub(crate) fn fc_scroll_region_up(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        count: usize,
+        history: bool,
+    ) {
+        if count == 0 || top > bottom {
+            return;
+        }
+        let cols = self.cols as usize;
+        let n = count.min(bottom - top + 1);
+        let keep_history = history
+            && self
+                .screens
+                .activeScreen()
+                .is_some_and(|s| !s.no_scrollback());
+        if keep_history {
+            let snapshot = self
+                .screens
+                .activeScreen()
+                .and_then(|s| s.pages.pages.last())
+                .cloned();
+            if let Some(snapshot) = snapshot {
+                if let Some(s) = self.screens.activeScreenMut() {
+                    let idx = s.pages.pages.len().saturating_sub(1);
+                    s.pages.pages.insert(idx, snapshot);
+                    // `PageList::setMaxBytes` runs the same prune-to-limits
+                    // path as an explicit scrollback limit change.
+                    let max = s.pages.opts.max_size;
+                    s.pages.setMaxBytes(max);
+                }
+            }
+        }
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        let right = right.min(cols.saturating_sub(1));
+        if left > right {
+            return;
+        }
+        for y in top..=bottom {
+            let src = y + n;
+            let row_copy = page.rows.get(src).copied().unwrap_or(crate::page::Row(0));
+            page.rows[y] = row_copy;
+            for x in left..=right {
+                if let (Some(s), Some(d)) = (cell_offset(page, x, y), cell_offset(page, x, src)) {
+                    page.cells[d] = page.cells[s];
+                }
+            }
+        }
+        for y in bottom.saturating_sub(n - 1)..=bottom {
+            if let Some(row) = page.rows.get_mut(y) {
+                *row = crate::page::Row(0);
+            }
+            for x in left..=right {
+                if let Some(i) = cell_offset(page, x, y) {
+                    page.cells[i] = crate::page::Cell(0);
+                    page.cells[i].setDirty();
+                }
+            }
+        }
+    }
+
+    /// Rotate a region down by `count` rows (upstream `Terminal.scrollDown`).
+    pub(crate) fn fc_scroll_region_down(
+        &mut self,
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+        count: usize,
+    ) {
+        if count == 0 || top > bottom {
+            return;
+        }
+        let cols = self.cols as usize;
+        let n = count.min(bottom - top + 1);
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        let right = right.min(cols.saturating_sub(1));
+        if left > right {
+            return;
+        }
+        for y in (top..=bottom).rev() {
+            let src = y.checked_sub(n);
+            let row_copy = src
+                .and_then(|s| page.rows.get(s).copied())
+                .unwrap_or(crate::page::Row(0));
+            page.rows[y] = row_copy;
+            for x in left..=right {
+                let s = src.and_then(|sy| cell_offset(page, x, sy));
+                let copied = s.map(|si| page.cells[si]).unwrap_or(crate::page::Cell(0));
+                if let Some(d) = cell_offset(page, x, y) {
+                    page.cells[d] = copied;
+                }
+            }
+        }
+        for y in top..top + n {
+            if let Some(row) = page.rows.get_mut(y) {
+                *row = crate::page::Row(0);
+            }
+            for x in left..=right {
+                if let Some(i) = cell_offset(page, x, y) {
+                    page.cells[i] = crate::page::Cell(0);
+                    page.cells[i].setDirty();
+                }
+            }
+        }
+    }
+
+    /// Upstream `Terminal.scrollUp` (Terminal.zig:3400).
+    pub(crate) fn fc_scroll_up(&mut self, count: usize) {
+        let top = self.scrolling_region.top;
+        let bottom = self.scrolling_region.bottom;
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right;
+        self.fc_scroll_region_up(top, bottom, left, right, count, true);
+    }
+
+    /// Upstream `Terminal.scrollDown` (Terminal.zig:3360).
+    pub(crate) fn fc_scroll_down(&mut self, count: usize) {
+        let top = self.scrolling_region.top;
+        let bottom = self.scrolling_region.bottom;
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right;
+        self.fc_scroll_region_down(top, bottom, left, right, count);
+    }
+
+    pub(crate) fn fc_scroll_viewport(&mut self, behavior: ScrollViewport) {
+        let pages = &mut self.screens;
+        let Some(screen) = pages.activeScreenMut() else {
+            return;
+        };
+        match behavior {
+            ScrollViewport::Top => screen.pages.scroll(crate::page::Scroll::ToViewport(
+                crate::page::ViewportRange {
+                    top: 0,
+                    bottom: screen.pages.opts.rows as usize,
+                },
+            )),
+            ScrollViewport::Bottom => screen
+                .pages
+                .scroll(crate::page::Scroll::Down(usize::MAX / 4)),
+            ScrollViewport::Delta(d) => {
+                if d < 0 {
+                    screen
+                        .pages
+                        .scroll(crate::page::Scroll::Up(d.unsigned_abs()));
+                } else {
+                    screen.pages.scroll(crate::page::Scroll::Down(d as usize));
+                }
+            }
+            ScrollViewport::Row(row) => {
+                if let Ok(pin) = screen.pages.trackPin(crate::page::Coordinate {
+                    x: 0,
+                    y: row.min(u32::MAX as usize) as u32,
+                }) {
+                    screen.pages.scroll(crate::page::Scroll::To(pin));
+                }
+            }
+            ScrollViewport::DeltaPrompt(_) => {
+                // Semantic prompt offsets need `Cursor.semantic_content`;
+                // no such field exists on `screen::Cursor` (fresh waiver).
+            }
+        }
+    }
+
+    // ---- line editing ------------------------------------------------------
+
+    pub(crate) fn fc_insert_lines(&mut self, count: usize) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let top = self.scrolling_region.top;
+        let bottom = self.scrolling_region.bottom;
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right;
+        if count == 0 || top > bottom {
+            return;
+        }
+        let y = y_of(self);
+        if y < top || y > bottom {
+            return;
+        }
+        self.fc_scroll_region_down(y, bottom, left, right, count);
+    }
+
+    pub(crate) fn fc_delete_lines(&mut self, count: usize) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let top = self.scrolling_region.top;
+        let bottom = self.scrolling_region.bottom;
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right;
+        if count == 0 || top > bottom {
+            return;
+        }
+        let y = y_of(self);
+        if y < top || y > bottom {
+            return;
+        }
+        self.fc_scroll_region_up(y, bottom, left, right, count, false);
+    }
+
+    pub(crate) fn fc_insert_blanks(&mut self, count: usize) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        if count == 0 {
+            return;
+        }
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right.min(self.cols as usize - 1);
+        if x < left || x > right {
+            return;
+        }
+        let rem = right - x + 1;
+        let adjusted = count.min(rem);
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        for i in (x..right).rev() {
+            let src = cell_offset(page, i, y);
+            let dst = cell_offset(page, i + adjusted, y);
+            if let (Some(s), Some(d)) = (src, dst) {
+                page.cells[d] = page.cells[s];
+            }
+        }
+        clear_span(page, y, x, x + adjusted);
+    }
+
+    pub(crate) fn fc_delete_chars(&mut self, count_req: usize) {
+        if count_req == 0 {
+            return;
+        }
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let left = self.scrolling_region.left;
+        let right = self.scrolling_region.right.min(self.cols as usize - 1);
+        if x < left || x > right {
+            return;
+        }
+        let rem = right - x + 1;
+        let count = count_req.min(rem);
+        let scroll_amount = rem - count;
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        for i in x..x + scroll_amount {
+            let src = cell_offset(page, i + count, y);
+            let dst = cell_offset(page, i, y);
+            if let (Some(s), Some(d)) = (src, dst) {
+                page.cells[d] = page.cells[s];
+            }
+        }
+        clear_span(page, y, x + scroll_amount, x + rem);
+    }
+
+    pub(crate) fn fc_insert_columns(&mut self, count: usize) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let (top, bottom, left, right) = (
+            self.scrolling_region.top,
+            self.scrolling_region.bottom,
+            self.scrolling_region.left,
+            self.scrolling_region.right,
+        );
+        if x < left || x > right || y < top || y > bottom {
+            return;
+        }
+        for row in top..=bottom {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorAbsolute(
+                    x as crate::page::CellCountInt,
+                    row as crate::page::CellCountInt,
+                );
+            }
+            self.fc_insert_blanks(count);
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursorAbsolute(
+                x as crate::page::CellCountInt,
+                y as crate::page::CellCountInt,
+            );
+        }
+    }
+
+    pub(crate) fn fc_delete_columns(&mut self, count: usize) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let (top, bottom, left, right) = (
+            self.scrolling_region.top,
+            self.scrolling_region.bottom,
+            self.scrolling_region.left,
+            self.scrolling_region.right,
+        );
+        if x < left || x > right || y < top || y > bottom {
+            return;
+        }
+        for row in top..=bottom {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorAbsolute(
+                    x as crate::page::CellCountInt,
+                    row as crate::page::CellCountInt,
+                );
+            }
+            self.fc_delete_chars(count);
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursorAbsolute(
+                x as crate::page::CellCountInt,
+                y as crate::page::CellCountInt,
+            );
+        }
+    }
+
+    pub(crate) fn fc_back_index(&mut self) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let cx = self
+            .screens
+            .activeScreen()
+            .map_or(0, |s| s.cursor.x as usize);
+        if cx == self.scrolling_region.left {
+            self.fc_insert_columns(1);
+        } else if cx > 0 {
+            self.fc_cursor_left(1);
+        }
+    }
+
+    pub(crate) fn fc_forward_index(&mut self) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let (cx, cy) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        if cx == self.scrolling_region.right {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorAbsolute(
+                    self.scrolling_region.left as crate::page::CellCountInt,
+                    cy as crate::page::CellCountInt,
+                );
+            }
+            self.fc_delete_columns(1);
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorAbsolute(
+                    cx as crate::page::CellCountInt,
+                    cy as crate::page::CellCountInt,
+                );
+            }
+        } else if cx + 1 < self.cols as usize {
+            self.fc_cursor_right(1);
+        }
+    }
+}
+
+impl Terminal {
+    // ---- erase -------------------------------------------------------------
+
+    pub(crate) fn fc_erase_chars(&mut self, count_req: usize) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let cols = self.cols as usize;
+        let remaining = cols.saturating_sub(x);
+        let mut end = remaining.min(count_req.max(1));
+        if end != remaining {
+            if let Some(cp) = self.cell_codepoint(x + end - 1, y) {
+                let _ = cp;
+            }
+            if let Some(page) = self
+                .screens
+                .activeScreen()
+                .and_then(|s| s.pages.pages.last())
+            {
+                if let Some(i) = cell_offset(page, x + end - 1, y) {
+                    if page.cells[i].wide() == CellWide::Wide {
+                        end += 1;
+                    }
+                }
+            }
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        if let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        {
+            clear_span(page, y, x, x + end);
+        }
+    }
+
+    pub(crate) fn fc_erase_line(
+        &mut self,
+        mode: crate::stream::csi::EraseLine,
+        _protected_req: bool,
+    ) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let cols = self.cols as usize;
+        let start_end = match mode {
+            crate::stream::csi::EraseLine::Right => {
+                let x0 = if x > 0
+                    && self
+                        .screens
+                        .activeScreen()
+                        .and_then(|s| s.pages.pages.last())
+                        .and_then(|p| cell_offset(p, x, y))
+                        .is_some_and(|i| p_cell_wide(s_page(self), i) == CellWide::SpacerTail)
+                {
+                    x - 1
+                } else {
+                    x
+                };
+                (x0, cols)
+            }
+            crate::stream::csi::EraseLine::Left => {
+                let x0 = if self
+                    .screens
+                    .activeScreen()
+                    .and_then(|s| s.pages.pages.last())
+                    .and_then(|p| cell_offset(p, x, y))
+                    .is_some_and(|i| p_cell_wide(s_page(self), i) == CellWide::Wide)
+                {
+                    x + 1
+                } else {
+                    x
+                };
+                (0, (x0 + 1).min(cols))
+            }
+            crate::stream::csi::EraseLine::RightUnlessPendingWrap => (x, cols),
+            crate::stream::csi::EraseLine::Complete => (0, cols),
+        };
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        if let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        {
+            clear_span(page, y, start_end.0, start_end.1);
+        }
+    }
+
+    pub(crate) fn fc_erase_display(
+        &mut self,
+        mode: crate::stream::csi::EraseDisplay,
+        _protected_req: bool,
+    ) {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return,
+        };
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        match mode {
+            crate::stream::csi::EraseDisplay::Below => {
+                clear_span(page, y, x, cols);
+                for row in y + 1..rows {
+                    clear_span(page, row, 0, cols);
+                }
+            }
+            crate::stream::csi::EraseDisplay::Above => {
+                clear_span(page, y, 0, x + 1);
+                for row in 0..y {
+                    clear_span(page, row, 0, cols);
+                }
+            }
+            crate::stream::csi::EraseDisplay::Complete => {
+                for row in 0..rows {
+                    clear_span(page, row, 0, cols);
+                }
+            }
+            crate::stream::csi::EraseDisplay::Scrollback => {
+                // Upstream erases retained history only; the thin
+                // `PageList::scroll` seam has no history-only erase (waiver).
+            }
+            crate::stream::csi::EraseDisplay::ScrollComplete => {
+                for row in 0..rows {
+                    clear_span(page, row, 0, cols);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fc_decaln(&mut self) -> Result<(), Error> {
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+            None => return Ok(()),
+        };
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return Ok(());
+        };
+        ensure_grid(page);
+        for row in 0..rows {
+            for col in 0..cols {
+                if let Some(i) = cell_offset(page, col, row) {
+                    let style = page.cells[i].styleId();
+                    page.cells[i] =
+                        crate::page::Cell(RawCell::init(b'E' as u32).withStyleId(style).0);
+                    page.cells[i].setDirty();
+                }
+            }
+            if let Some(r) = page.rows.get_mut(row) {
+                r.setDirty();
+            }
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.x = x.min(cols.saturating_sub(1)) as crate::page::CellCountInt;
+            s.cursor.y = y.min(rows.saturating_sub(1)) as u32;
+        }
+        Ok(())
+    }
+
+    // ---- resize / plain string ---------------------------------------------
+
+    /// Upstream `Terminal.resize` (Terminal.zig:4972). Allocation-failure
+    /// injection (`resize_tw.check`) has no Rust equivalent: `Vec` growth is
+    /// infallible on this seam and is freshly waived.
+    pub(crate) fn fc_resize(&mut self, size: Resize) -> Result<(), Error> {
+        if size.cols == 0 || size.rows == 0 {
+            return Err(Error::InvalidValue);
+        }
+        let old_cols = self.cols as usize;
+        let old_rows = self.rows as usize;
+        if let Some(px) = size.cell_size_px {
+            self.width_px = (size.cols as u32).saturating_mul(px.width);
+            self.height_px = (size.rows as u32).saturating_mul(px.height);
+        }
+        self.modes.set(Mode::synchronized_output, false);
+        if old_cols == size.cols as usize && old_rows == size.rows as usize {
+            return Ok(());
+        }
+
+        if old_cols != size.cols as usize {
+            self.tabstops
+                .resize(size.cols as usize)
+                .map_err(|_| Error::OutOfMemory)?;
+        }
+        for screen in self.screens.screens.iter_mut().flatten() {
+            let old_page_cols = screen.pages.opts.cols as usize;
+            let old_page_rows = screen.pages.opts.rows as usize;
+            screen
+                .pages
+                .resize(crate::page::Resize {
+                    cols: size.cols,
+                    rows: size.rows,
+                })
+                .map_err(|_| Error::OutOfMemory)?;
+            // The alternate screen never reflows; primary does when
+            // wraparound is enabled (upstream `Screen.resize.reflow`).
+            if self.modes.get(Mode::wraparound)
+                && screen.pages.pages.len() > 0
+                && (old_page_cols != size.cols as usize)
+            {
+                reflow_last_page(
+                    screen.pages.pages.last_mut().unwrap(),
+                    old_page_cols,
+                    old_page_rows,
+                    size.cols as usize,
+                    size.rows as usize,
+                );
+            }
+            ensure_grid(screen.pages.pages.last_mut().unwrap());
+            let cx = screen.cursor.x as usize;
+            let cy = screen.cursor.y as usize;
+            screen.cursor.x = cx.min(size.cols as usize - 1) as crate::page::CellCountInt;
+            screen.cursor.y = cy.min(size.rows as usize - 1) as u32;
+            screen.cursor.pending_wrap = false;
+        }
+        self.cols = size.cols;
+        self.rows = size.rows;
+        self.scrolling_region = ScrollingRegion {
+            top: 0,
+            bottom: size.rows as usize - 1,
+            left: 0,
+            right: size.cols as usize - 1,
+        };
+        self.flags.dirty.clear = true;
+        Ok(())
+    }
+
+    pub(crate) fn fc_plain_string(&self) -> Result<String, Error> {
+        let Some(screen) = self.screens.activeScreen() else {
+            return Ok(String::new());
+        };
+        screen
+            .dumpStringAlloc(self.gpa())
+            .map_err(|_| Error::OutOfMemory)
+    }
+
+    pub(crate) fn fc_plain_string_unwrapped(&self) -> Result<String, Error> {
+        let Some(screen) = self.screens.activeScreen() else {
+            return Ok(String::new());
+        };
+        screen
+            .dumpStringAllocUnwrapped(self.gpa())
+            .map_err(|_| Error::OutOfMemory)
+    }
+
+    // ---- OSC 7 / OSC 0..2 stored strings -----------------------------------
+
+    pub(crate) fn fc_set_pwd(&mut self, pwd: &[u8]) -> Result<(), Error> {
+        if pwd.is_empty() {
+            self.pwd.clear();
+            return Ok(());
+        }
+        self.pwd.clear();
+        self.pwd.extend_from_slice(pwd);
+        self.pwd.push(0);
+        Ok(())
+    }
+
+    /// Upstream `getPwd` returns `items[0..len-1]` (the NUL is omitted).
+    pub(crate) fn fc_get_pwd(&self) -> Option<&[u8]> {
+        if self.pwd.is_empty() {
+            None
+        } else {
+            Some(&self.pwd[..self.pwd.len() - 1])
+        }
+    }
+
+    pub(crate) fn fc_set_title(&mut self, title: &[u8]) -> Result<(), Error> {
+        if title.is_empty() {
+            self.title.clear();
+            return Ok(());
+        }
+        self.title.clear();
+        self.title.extend_from_slice(title);
+        self.title.push(0);
+        Ok(())
+    }
+
+    pub(crate) fn fc_get_title(&self) -> Option<&[u8]> {
+        if self.title.is_empty() {
+            None
+        } else {
+            Some(&self.title[..self.title.len() - 1])
+        }
+    }
+
+    // ---- screen selection / reset ------------------------------------------
+
+    pub(crate) fn fc_switch_screen(
+        &mut self,
+        key: ScreenKey,
+    ) -> Result<Option<&mut crate::screen::Screen>, Error> {
+        if key == ScreenKey::Alternate && self.screens.get(ScreenKey::Alternate).is_none() {
+            let opts = crate::screen::ScreenOptions {
+                cols: self.cols,
+                rows: self.rows,
+                max_scrollback_bytes: Some(0),
+                max_scrollback_lines: None,
+                kitty_image_storage_limit: self.screens.activeScreen().map_or(0, |_| 0),
+            };
+            self.screens.getInit(opts, ScreenKey::Alternate);
+        }
+        self.screens.switchTo(key);
+        Ok(self.screens.activeScreenMut())
+    }
+
+    pub(crate) fn fc_switch_screen_mode(
+        &mut self,
+        mode: SwitchScreenMode,
+        enabled: bool,
+    ) -> Result<(), Error> {
+        use crate::stream::Mode as M;
+        match mode {
+            SwitchScreenMode::Mode47 => {
+                self.modes.set(M::alt_screen_legacy, enabled);
+                if enabled {
+                    self.fc_switch_screen(ScreenKey::Alternate)?;
+                } else {
+                    self.screens.switchTo(ScreenKey::Primary);
+                }
+            }
+            SwitchScreenMode::Mode1047 => {
+                self.modes.set(M::alt_screen, enabled);
+                if enabled {
+                    self.fc_switch_screen(ScreenKey::Alternate)?;
+                } else {
+                    self.screens.switchTo(ScreenKey::Primary);
+                }
+            }
+            SwitchScreenMode::Mode1049 => {
+                self.modes
+                    .set(M::alt_screen_save_cursor_clear_enter, enabled);
+                if enabled {
+                    self.fc_switch_screen(ScreenKey::Alternate)?;
+                } else {
+                    self.screens.switchTo(ScreenKey::Primary);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_soft_reset(&mut self) {
+        self.modes.set(Mode::insert, false);
+        self.modes.set(Mode::origin, false);
+        self.scrolling_region = ScrollingRegion {
+            top: 0,
+            bottom: self.rows as usize - 1,
+            left: 0,
+            right: self.cols as usize - 1,
+        };
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        self.flags.dirty.clear = true;
+        // Upstream DECSTR also resets saved cursor, charset, protected mode
+        // and the text pen; none of those fields exist on this seam (waiver).
+    }
+
+    pub(crate) fn fc_is_dirty(&self, pt: crate::page::Point) -> bool {
+        self.screens
+            .activeScreen()
+            .is_some_and(|s| s.pages.isDirty(pt))
+    }
+
+    pub(crate) fn fc_clear_dirty(&mut self) {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.pages.clearDirty();
+        }
+    }
+
+    pub(crate) fn fc_set_scrollback_max_bytes(&mut self, max: Option<usize>) {
+        if let Some(primary) = self.screens.get(ScreenKey::Primary) {
+            let _ = primary;
+        }
+        if let Some(s) = self.screens.screens[0].as_mut() {
+            s.pages.setMaxBytes(max);
+            if max == Some(0) {
+                // Upstream erases retained history when scrollback is disabled.
+                s.pages.pages.truncate(1);
+                s.pages.total_rows = s.pages.opts.rows as usize;
+            }
+        }
+    }
+
+    pub(crate) fn fc_set_scrollback_max_lines(&mut self, max: Option<usize>) {
+        if let Some(s) = self.screens.screens[0].as_mut() {
+            s.pages.setMaxLines(max);
+        }
+    }
+
+    // ---- SGR ---------------------------------------------------------------
+
+    pub(crate) fn fc_set_attribute(
+        &mut self,
+        attr: crate::stream::sgr::Attribute,
+    ) -> Result<(), Error> {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.setAttribute(attr);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn fc_set_attributes(
+        &mut self,
+        parser: crate::stream::sgr::SgrParser,
+    ) -> Result<(), Error> {
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.setAttributes(parser);
+        }
+        Ok(())
+    }
+
+    // ---- cursor position, margins and tab stops ----------------------------
+
+    pub(crate) fn fc_set_cursor_pos(&mut self, row_req: usize, col_req: usize) {
+        let (x_off, y_off, x_max, y_max) = if self.modes.get(Mode::origin) {
+            (
+                self.scrolling_region.left,
+                self.scrolling_region.top,
+                self.scrolling_region.right + 1,
+                self.scrolling_region.bottom + 1,
+            )
+        } else {
+            (0, 0, self.cols as usize, self.rows as usize)
+        };
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursor.pending_wrap = false;
+        }
+        let row = row_req.max(1);
+        let col = col_req.max(1);
+        let x = x_max.min(col.saturating_add(x_off)).saturating_sub(1);
+        let y = y_max.min(row.saturating_add(y_off)).saturating_sub(1);
+        if let Some(s) = self.screens.activeScreenMut() {
+            if y == s.cursor.y as usize {
+                if x > s.cursor.x as usize {
+                    s.cursorRight((x - s.cursor.x as usize) as crate::page::CellCountInt);
+                } else {
+                    s.cursorLeft((s.cursor.x as usize - x) as crate::page::CellCountInt);
+                }
+            } else {
+                s.cursorAbsolute(
+                    x.min(self.cols as usize - 1) as crate::page::CellCountInt,
+                    y.min(self.rows as usize - 1) as crate::page::CellCountInt,
+                );
+            }
+        }
+    }
+
+    fn fc_cursor_pos_for_set(&self) -> (usize, usize) {
+        let origin = self.modes.get(Mode::origin);
+        let s = self.screens.activeScreen();
+        let (cx, cy) = s.map_or((0, 0), |s| (s.cursor.x as usize, s.cursor.y as usize));
+        (
+            cy.saturating_sub(if origin { self.scrolling_region.top } else { 0 }) + 1,
+            cx.saturating_sub(if origin {
+                self.scrolling_region.left
+            } else {
+                0
+            }) + 1,
+        )
+    }
+
+    pub(crate) fn fc_set_cursor_row(&mut self, row: usize) {
+        let col = self.fc_cursor_pos_for_set().1;
+        self.fc_set_cursor_pos(row, col);
+    }
+
+    pub(crate) fn fc_set_cursor_col(&mut self, col: usize) {
+        let row = self.fc_cursor_pos_for_set().0;
+        self.fc_set_cursor_pos(row, col);
+    }
+
+    pub(crate) fn fc_cursor_row_relative(&mut self, count: usize) {
+        let (row, col) = self.fc_cursor_pos_for_set();
+        self.fc_set_cursor_pos(row.saturating_add(count), col);
+    }
+
+    pub(crate) fn fc_cursor_col_relative(&mut self, count: usize) {
+        let (row, col) = self.fc_cursor_pos_for_set();
+        self.fc_set_cursor_pos(row, col.saturating_add(count));
+    }
+
+    pub(crate) fn fc_set_top_and_bottom_margin(&mut self, top_req: usize, bottom_req: usize) {
+        let top = top_req.max(1);
+        let bottom = if bottom_req == 0 {
+            self.rows as usize
+        } else {
+            bottom_req.min(self.rows as usize)
+        };
+        if top >= bottom {
+            return;
+        }
+        self.scrolling_region.top = top - 1;
+        self.scrolling_region.bottom = bottom - 1;
+        self.fc_set_cursor_pos(1, 1);
+    }
+
+    pub(crate) fn fc_set_left_and_right_margin(&mut self, left_req: usize, right_req: usize) {
+        if !self.modes.get(Mode::enable_left_and_right_margin) {
+            return;
+        }
+        let left = left_req.max(1);
+        let right = if right_req == 0 {
+            self.cols as usize
+        } else {
+            right_req.min(self.cols as usize)
+        };
+        if left >= right {
+            return;
+        }
+        self.scrolling_region.left = left - 1;
+        self.scrolling_region.right = right - 1;
+        self.fc_set_cursor_pos(1, 1);
+    }
+
+    pub(crate) fn fc_horizontal_tab(&mut self) {
+        while self.screens.activeScreen().map_or(false, |s| {
+            (s.cursor.x as usize) < self.scrolling_region.right
+        }) {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorRight(1);
+            }
+            let x = self
+                .screens
+                .activeScreen()
+                .map_or(0, |s| s.cursor.x as usize);
+            if self.tabstops.get(x) {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn fc_horizontal_tab_back(&mut self) {
+        let left_limit = if self.modes.get(Mode::origin) {
+            self.scrolling_region.left
+        } else {
+            0
+        };
+        while self
+            .screens
+            .activeScreen()
+            .map_or(false, |s| (s.cursor.x as usize) > left_limit)
+        {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorLeft(1);
+            }
+            let x = self
+                .screens
+                .activeScreen()
+                .map_or(0, |s| s.cursor.x as usize);
+            if self.tabstops.get(x) {
+                return;
+            }
+        }
+    }
+
+    pub(crate) fn fc_tab_clear(&mut self, cmd: crate::stream::csi::TabClear) {
+        match cmd {
+            crate::stream::csi::TabClear::Current => {
+                let x = self
+                    .screens
+                    .activeScreen()
+                    .map_or(0, |s| s.cursor.x as usize);
+                self.tabstops.unset(x);
+            }
+            crate::stream::csi::TabClear::All => self.tabstops.reset(0),
+        }
+    }
+
+    pub(crate) fn fc_tab_set(&mut self) {
+        let x = self
+            .screens
+            .activeScreen()
+            .map_or(0, |s| s.cursor.x as usize);
+        self.tabstops.set(x);
+    }
+
+    pub(crate) fn fc_tab_reset(&mut self) {
+        self.tabstops.reset(TABSTOP_INTERVAL);
+    }
+}
+
+/// Upstream `Screen.resize` reflow: re-chunk the old row-major cell stream
+/// into the new geometry, joining rows marked soft-wrapped.
+fn reflow_last_page(
+    page: &mut crate::page::Page,
+    old_cols: usize,
+    _old_rows: usize,
+    new_cols: usize,
+    new_rows: usize,
+) {
+    ensure_grid(page);
+    let old_cells = page.cells.clone();
+    let old_rows = page.rows.clone();
+    let old_row_count = old_cells.len() / old_cols.max(1);
+    let mut next = vec![crate::page::Cell(0); new_cols * new_rows];
+    let mut idx = 0usize;
+    for y in 0..old_row_count {
+        let mut n = old_cols;
+        while n > 0 && old_cells[y * old_cols + n - 1].codepoint() == 0 {
+            n -= 1;
+        }
+        for x in 0..n {
+            if idx < next.len() {
+                next[idx] = old_cells[y * old_cols + x];
+                idx += 1;
+            }
+        }
+        let wrapped = old_rows.get(y).is_some_and(|r| r.wrap());
+        if !wrapped && y + 1 < old_row_count && idx % new_cols != 0 {
+            idx += new_cols - (idx % new_cols);
+        }
+    }
+    page.cells = next;
+    page.rows = vec![crate::page::Row(0); new_rows];
+    page.size = crate::page::Size {
+        rows: new_rows as crate::page::CellCountInt,
+        cols: new_cols as crate::page::CellCountInt,
+    };
+}
+
+#[inline]
+fn p_cell_wide(page: &crate::page::Page, i: usize) -> CellWide {
+    page.cells.get(i).map_or(CellWide::Narrow, |c| c.wide())
+}
+
+#[inline]
+fn s_page(t: &Terminal) -> &crate::page::Page {
+    t.screens
+        .activeScreen()
+        .and_then(|s| s.pages.pages.last())
+        .unwrap_or_else(|| unreachable!())
+}
+
+#[inline]
+fn y_of(t: &Terminal) -> usize {
+    t.screens.activeScreen().map_or(0, |s| s.cursor.y as usize)
+}
