@@ -1055,16 +1055,20 @@ pub struct CharsetState {
 }
 
 impl Default for CharsetState {
+    /// Upstream `Screen.CharsetState` defaults (Screen.zig:221-231): every
+    /// slot starts as UTF-8, GL is G0 and GR is G2. T-0187 restores the G2 GR
+    /// default so 8-bit codepoints keep using an unmapped table after only
+    /// G0/G1 are reconfigured with SCS.
     fn default() -> CharsetState {
         CharsetState {
             charsets: [
                 crate::stream::Charset::Utf8,
-                crate::stream::Charset::Ascii,
-                crate::stream::Charset::Ascii,
-                crate::stream::Charset::Ascii,
+                crate::stream::Charset::Utf8,
+                crate::stream::Charset::Utf8,
+                crate::stream::Charset::Utf8,
             ],
             gl: crate::stream::CharsetSlot::G0,
-            gr: crate::stream::CharsetSlot::G0,
+            gr: crate::stream::CharsetSlot::G2,
             single_shift: None,
         }
     }
@@ -1431,7 +1435,7 @@ impl Terminal {
             x: screen.cursor.x,
             y: screen.cursor.y,
             style: screen.cursor.style,
-            protected: false, // screen::Cursor.protected is a sibling-card field
+            protected: screen.cursor.protected,
             pending_wrap: screen.cursor.pending_wrap,
             origin: self.modes.get(crate::stream::Mode::origin),
             charset: self.charset.clone(),
@@ -1444,6 +1448,7 @@ impl Terminal {
         let saved = self.saved_cursors[idx].clone().unwrap_or_default();
         if let Some(screen) = self.screens.activeScreenMut() {
             screen.cursor.style = saved.style;
+            screen.cursor.protected = saved.protected;
             screen.cursor.pending_wrap = saved.pending_wrap;
         }
         self.charset = saved.charset;
@@ -1452,8 +1457,10 @@ impl Terminal {
         let rows = self.rows as usize;
         let x = (saved.x as usize).min(cols.saturating_sub(1)) as crate::page::CellCountInt;
         let y = (saved.y as usize).min(rows.saturating_sub(1)) as crate::page::CellCountInt;
+        // Upstream `Screen.cursorAbsolute` (Screen.zig:913) does not clear the
+        // last-column flag. T-0187 removes the earlier unconditional clear so
+        // DECRC restores the saved pending-wrap state (Terminal.zig:2745).
         if let Some(screen) = self.screens.activeScreenMut() {
-            screen.cursor.pending_wrap = false;
             screen.cursorAbsolute(x, y);
         }
     }
@@ -1929,6 +1936,7 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             y: 0,
             style: crate::screen::CursorStyle::Block,
             pending_wrap: false,
+            ..Default::default()
         },
     })
 }

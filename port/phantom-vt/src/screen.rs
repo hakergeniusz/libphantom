@@ -103,6 +103,8 @@ impl DynamicPalette {
 pub struct Style(pub u128);
 pub type StyleId = u16;
 pub const default_id: StyleId = 0;
+/// Sentinel for a released style slot (unreachable by `Style::with_attribute`).
+pub const STYLE_TOMBSTONE: u128 = u128::MAX;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorStyle {
@@ -119,9 +121,41 @@ pub enum CursorStyle {
 pub struct Cursor {
     pub x: crate::page::CellCountInt,
     pub y: u32,
+    /// The visual cursor *shape* (upstream `Screen.Cursor.cursor_style`).
     pub style: CursorStyle,
     /// Upstream `Screen.Cursor.pending_wrap` (the last-column flag, LCF).
     pub pending_wrap: bool,
+    /// Upstream `Screen.Cursor.protected`: new prints carry the protected bit.
+    pub protected: bool,
+    /// Upstream `Screen.Cursor.style`: the concrete active pen. Named `pen`
+    /// here because this seam already uses `style` for the cursor shape.
+    pub pen: style::Style,
+    /// Upstream `Screen.Cursor.style_id`: page-local index of the pen's
+    /// interned style (0 = default, matching `style::default_id`).
+    pub style_id: StyleId,
+    /// Upstream `Screen.Cursor.hyperlink_id` (0 = no active link).
+    pub hyperlink_id: u32,
+    /// Upstream `Screen.Cursor.semantic_content` (OSC 133 marker).
+    pub semantic_content: body::SemanticContent,
+    /// Upstream `Screen.Cursor.semantic_content_clear_eol`.
+    pub semantic_content_clear_eol: bool,
+}
+
+impl Default for Cursor {
+    fn default() -> Cursor {
+        Cursor {
+            x: 0,
+            y: 0,
+            style: CursorStyle::Block,
+            pending_wrap: false,
+            protected: false,
+            pen: style::Style::empty(),
+            style_id: default_id,
+            hyperlink_id: 0,
+            semantic_content: body::SemanticContent::Output,
+            semantic_content_clear_eol: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -195,7 +229,7 @@ impl Screen {
         };
         Ok(Screen {
             pages,
-            cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false },
+            cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false, ..Default::default() },
         })
     }
     /// Upstream `Screen.deinit`; Rust's owned `Vec`s drop their memory, and
@@ -234,6 +268,14 @@ impl Screen {
         self.cursor.x = 0;
         self.cursor.y = 0;
         self.cursor.style = CursorStyle::Block;
+        // Upstream resets the cursor pen along with the page list; the fresh
+        // page carries an empty style table, so the pen returns to default.
+        self.cursor.pen = style::Style::empty();
+        self.cursor.style_id = default_id;
+        self.cursor.protected = false;
+        self.cursor.hyperlink_id = 0;
+        self.cursor.semantic_content = body::SemanticContent::Output;
+        self.cursor.semantic_content_clear_eol = false;
     }
     /// Upstream `Screen.clone` (Screen.zig:525) over the thin seam: deep-copy
     /// the page list and cursor. Style/hyperlink/history tables arrive with
@@ -319,54 +361,97 @@ impl Screen {
         }
     }
 
-    /// Intern one concrete style into the active page and apply its ID to the
-    /// cell under the cursor. Upstream keeps the pending style on the cursor;
-    /// the frozen `screen::Cursor` seam carries `CursorStyle` (the cursor
-    /// *shape*) instead of a text `Style`, so the page style table plus the
-    /// cursor cell is the faithful stand-in (reported as a seam gap for an
-    /// orchestrator card).
-    fn intern_pending_style(&mut self, attr: style::Attribute) {
-        let Some(page) = self.pages.pages.last_mut() else { return };
-        // With cell backing, the pending style is the one referenced by the
-        // cursor cell. Before the first print there are no cells, so the most
-        // recently interned style is the faithful stand-in for upstream's
-        // cursor pen (T-0184 DECRQSS decision).
-        let base = if (self.cursor.x as usize) < page.cells.len() {
-            let id = page.cells[self.cursor.x as usize].styleId();
-            page.styles
-                .items
-                .get(id as usize)
-                .map(|s| style::Style::from_bits(s.0))
-        } else {
-            page.styles
-                .items
-                .last()
-                .map(|s| style::Style::from_bits(s.0))
-        }
-        .unwrap_or(style::Style::empty());
-        let next = base.with_attribute(attr);
-        if next.is_default() {
-            page.styles.items.clear();
-            if (self.cursor.x as usize) < page.cells.len() {
-                page.cells[self.cursor.x as usize].setStyleId(style::default_id);
-            }
+    /// Upstream `Screen.manualStyleUpdate` / `RefCountedSet.release` for the
+    /// style table (Screen.zig:2491-2572). A released style that no cell still
+    /// references is tombstoned instead of removed, so higher cell IDs keep
+    /// pointing at their original slot (upstream never renumbers IDs).
+    fn release_pending_style(&mut self, id: StyleId) {
+        if id == default_id {
             return;
         }
-        let id = match page.styles.items.iter().position(|s| s.0 == next.bits()) {
-            Some(i) => i,
+        let Some(page) = self.pages.pages.last_mut() else { return };
+        // The bridge cell at the cursor is blank and only carries the ID for
+        // `fc_write_cell`; it is not a real style reference. Only printed
+        // (non-blank) cells keep a released style alive.
+        if page
+            .cells
+            .iter()
+            .any(|cell| cell.codepoint() != 0 && cell.styleId() == id)
+        {
+            return;
+        }
+        if let Some(slot) = page.styles.items.get_mut(id as usize) {
+            *slot = Style(STYLE_TOMBSTONE);
+        }
+    }
+
+    /// Bridge the cursor pen to the live print path, which still reads the
+    /// style ID from the cell under the cursor (`fc_write_cell`). Allocate the
+    /// viewport grid first so an SGR before the first print is not lost.
+    fn stamp_cursor_cell(&mut self) {
+        let Some(page) = self.pages.pages.last_mut() else { return };
+        let need = page.size.rows as usize * page.size.cols as usize;
+        if page.cells.len() < need {
+            page.cells.resize(need, crate::page::Cell(0));
+        }
+        if page.rows.len() < page.size.rows as usize {
+            page.rows.resize(page.size.rows as usize, crate::page::Row(0));
+        }
+        let y = self.cursor.y as usize;
+        let x = self.cursor.x as usize;
+        if y >= page.size.rows as usize || x >= page.size.cols as usize {
+            return;
+        }
+        let idx = y * page.size.cols as usize + x;
+        if idx < page.cells.len() {
+            page.cells[idx].setStyleId(self.cursor.style_id);
+        }
+    }
+
+    /// Upstream `Screen.commitStyle` (Screen.zig:2451): the concrete pen lives
+    /// on the cursor (`Cursor.style`, called `pen` on this seam) and is
+    /// interned once per SGR sequence. `old` is the pen before the sequence;
+    /// when it is unchanged the table is left alone (upstream's early return).
+    fn commit_pending_style(&mut self, old: style::Style) {
+        if self.cursor.pen.eql(old) {
+            return;
+        }
+        let old_id = self.cursor.style_id;
+        self.release_pending_style(old_id);
+        self.cursor.style_id = default_id;
+        if self.cursor.pen.is_default() {
+            self.stamp_cursor_cell();
+            return;
+        }
+        let bits = self.cursor.pen.bits();
+        let Some(page) = self.pages.pages.last_mut() else { return };
+        if page.styles.items.is_empty() {
+            // Upstream reserves style ID 0 for the default style.
+            page.styles.items.push(Style(0));
+        }
+        let slots = &mut page.styles.items;
+        let reused = slots
+            .iter()
+            .position(|s| s.0 == bits)
+            .or_else(|| slots.iter().position(|s| s.0 == STYLE_TOMBSTONE));
+        self.cursor.style_id = match reused {
+            Some(i) => {
+                slots[i] = Style(bits);
+                i as StyleId
+            }
             None => {
-                page.styles.items.push(Style(next.bits()));
-                page.styles.items.len() - 1
+                slots.push(Style(bits));
+                (slots.len() - 1) as StyleId
             }
         };
-        if (self.cursor.x as usize) < page.cells.len() {
-            page.cells[self.cursor.x as usize].setStyleId(id as crate::screen::StyleId);
-        }
+        self.stamp_cursor_cell();
     }
 
     /// Upstream `Screen.setAttribute`.
     pub fn setAttribute(&mut self, attr: crate::stream::Attribute) {
-        self.intern_pending_style(Self::sgr_attr(&attr));
+        let old = self.cursor.pen;
+        self.cursor.pen = old.with_attribute(Self::sgr_attr(&attr));
+        self.commit_pending_style(old);
     }
 
     /// Upstream `Screen.appendGrapheme`: append a codepoint to the cell under
@@ -390,11 +475,16 @@ impl Screen {
         Ok(())
     }
 
-    /// Upstream `Screen.setAttributes`: consume every SGR parameter in order.
+    /// Upstream `Screen.setAttributes`: apply every SGR parameter in order,
+    /// then intern the resulting pen once (Screen.zig:2430-2438).
     pub fn setAttributes(&mut self, mut parser: crate::stream::sgr::SgrParser) {
+        let old = self.cursor.pen;
+        let mut pen = old;
         while let Some(attr) = parser.next() {
-            self.intern_pending_style(Self::sgr_attr(&attr));
+            pen = pen.with_attribute(Self::sgr_attr(&attr));
         }
+        self.cursor.pen = pen;
+        self.commit_pending_style(old);
     }
 
     /// Upstream `Screen.cursorHorizontalAbsolute`: origin-aware column move,
@@ -476,6 +566,8 @@ impl Screen {
         let mut cell = page.cells[idx];
         page.insertHyperlink(&mut cell, &uri).map_err(|_| body::StartHyperlinkError::OutOfMemory)?;
         page.cells[idx] = cell;
+        // Upstream `Cursor.hyperlink_id` follows the active OSC 8 link.
+        self.cursor.hyperlink_id = cell.hyperlinkId();
         Ok(())
     }
 
@@ -495,6 +587,7 @@ impl Screen {
         let mut cell = page.cells[idx];
         page.clearHyperlink(&mut cell);
         page.cells[idx] = cell;
+        self.cursor.hyperlink_id = 0;
     }
 
     /// Upstream `Page.lookupHyperlink` as seen by Screen (B1 seam, T-0181).
@@ -771,6 +864,7 @@ impl RenderState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::stream::sgr::Attribute as SgrAttribute;
 
     /// 1:1 port of upstream `test "Screen forwards optional scrollback limits"`
     /// (Screen.zig:3947). Same inputs and same three assertions; field reads
@@ -912,5 +1006,136 @@ mod tests {
         screen.startHyperlink(Some(link)).unwrap();
         let found = screen.lookupHyperlink(1).expect("link 1 was interned");
         assert_eq!(b"https://example.com", found.uri.as_slice());
+    }
+
+    // ---- T-0189: upstream pending-style blocks (Screen.zig:4508-4647) ----
+
+    fn sgr(params: &[u16]) -> crate::stream::sgr::SgrParser {
+        crate::stream::sgr::SgrParser {
+            params: params.to_vec(),
+            ..crate::stream::sgr::SgrParser::EMPTY
+        }
+    }
+
+    /// Rust stand-in for upstream `page.styles.count()`: the Vec reserves slot
+    /// 0 for the default style and tombstones released slots (never renumbered).
+    fn style_count(s: &Screen) -> usize {
+        s.pages.pages.last().map_or(0, |p| {
+            p.styles.items
+                .iter()
+                .filter(|st| st.0 != 0 && st.0 != STYLE_TOMBSTONE)
+                .count()
+        })
+    }
+
+    // Upstream test: "Screen style basics" (Screen.zig:4508).
+    #[test]
+    fn Screen_style_basics() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: Some(1000),
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        assert_eq!(0, style_count(&s));
+
+        s.setAttribute(SgrAttribute::Bold);
+        assert_ne!(default_id, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+        assert!(s.cursor.pen.flags().bold);
+
+        // A second attribute re-interns into the same (still unreferenced) slot.
+        s.setAttribute(SgrAttribute::Italic);
+        assert_ne!(default_id, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+        assert!(s.cursor.pen.flags().italic);
+    }
+
+    // Upstream test: "Screen setAttributes applies several attributes with one style"
+    // (Screen.zig:4531).
+    #[test]
+    fn Screen_setAttributes_applies_several_attributes_with_one_style() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: Some(1000),
+            ..ScreenOptions::default
+        })
+        .unwrap();
+
+        // CSI 1;3;38;5;100 m
+        s.setAttributes(sgr(&[1, 3, 38, 5, 100]));
+        assert_ne!(default_id, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+        {
+            let page = s.pages.pages.last().unwrap();
+            let interned = style::Style::from_bits(page.styles.items[s.cursor.style_id as usize].0);
+            assert!(interned.eql(s.cursor.pen));
+            assert!(interned.flags().bold);
+            assert!(interned.flags().italic);
+            assert_eq!(style::Color::palette(100), interned.fg());
+        }
+
+        // CSI 0;1;3;38;5;100 m ends at the committed style: same ID.
+        let id = s.cursor.style_id;
+        s.setAttributes(sgr(&[0, 1, 3, 38, 5, 100]));
+        assert_eq!(id, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+
+        // CSI 1;0 m ends at default: the interned style is released.
+        s.setAttributes(sgr(&[1, 0]));
+        assert_eq!(default_id, s.cursor.style_id);
+        assert_eq!(0, style_count(&s));
+
+        // An empty sequence (CSI m) is a reset.
+        s.setAttribute(SgrAttribute::Bold);
+        s.setAttributes(sgr(&[]));
+        assert_eq!(default_id, s.cursor.style_id);
+        assert_eq!(0, style_count(&s));
+    }
+
+    // Waiver: upstream "Screen setAttributes failure restores the previous style"
+    // (Screen.zig:4570) is unportable because `commitStyle_tw` fault injection has
+    // no Rust counterpart: the D11 zero-sized `Allocator` makes `Vec` growth
+    // infallible, so no fail index can be forced. The no-change early return and
+    // once-per-sequence commit it checks are covered by the preceding block.
+
+    // Upstream test: "Screen style reset to default" (Screen.zig:4607).
+    #[test]
+    fn Screen_style_reset_to_default() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: Some(1000),
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        assert_eq!(0, style_count(&s));
+        s.setAttribute(SgrAttribute::Bold);
+        assert_ne!(0, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+        s.setAttribute(SgrAttribute::ResetBold);
+        assert_eq!(0, s.cursor.style_id);
+        assert_eq!(0, style_count(&s));
+    }
+
+    // Upstream test: "Screen style reset with unset" (Screen.zig:4628).
+    #[test]
+    fn Screen_style_reset_with_unset() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 80,
+            rows: 24,
+            max_scrollback_bytes: Some(1000),
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        assert_eq!(0, style_count(&s));
+        s.setAttribute(SgrAttribute::Bold);
+        assert_ne!(0, s.cursor.style_id);
+        assert_eq!(1, style_count(&s));
+        s.setAttribute(SgrAttribute::Unset);
+        assert_eq!(0, s.cursor.style_id);
+        assert_eq!(0, style_count(&s));
     }
 }
