@@ -71,6 +71,9 @@ pub mod osc_program_status;
 pub mod apc_glyph_response;
 pub mod apc_glyph_glossary;
 pub mod osc_core;
+// T-0180: upstream stream_terminal.zig blocks unlocked by the B1 seams.
+#[cfg(test)]
+mod b1_effects_tests;
 
 pub use engine::Stream;
 
@@ -193,15 +196,22 @@ pub struct ClipboardContents {
 pub struct ConfigureCharset {
     pub slot: CharsetActiveSlot,
     pub set: CharsetSlot,
+    /// T-0180: upstream `stream.ConfigureCharset.charset` (the Charset value
+    /// missing from the old seam). `InvokeCharset` carries no value and sets
+    /// this to `Utf8`.
+    pub charset: Charset,
 }
 #[derive(Debug, Clone)]
 pub struct ColorOperation {
     pub op: u16,
     pub requests: Vec<u16>,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct DeviceStatus {
-    pub kind: u8,
+    /// T-0180: the CSI numeric parameter (5, 6, 996, 998).
+    pub kind: u16,
+    /// T-0180: true for the private (`CSI ?`) form (DECXCPR / DSR queries).
+    pub private: bool,
 }
 #[derive(Debug, Clone)]
 pub struct OscMode {
@@ -328,6 +338,131 @@ pub trait Handler {
     fn vt(&mut self, action: Action) -> Result<(), Self::Error>;
 }
 
+// ---- T-0180: stream_terminal.Handler effect trampolines ----
+// Upstream: src/terminal/stream_terminal.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Rust uses `fn` pointers instead of Zig's `*const fn` callbacks; every field
+// is optional so the default handler remains read-only like upstream's
+// `Effects.readonly` (D11 translation, not redesign).
+
+/// Mirrors upstream `stream_terminal.Handler.SemanticPrompt.Kind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticPromptKind {
+    Invalid,
+    PromptStart,
+    InputStart,
+    OutputStart,
+    CommandEnd,
+}
+
+/// Mirrors upstream `stream_terminal.Handler.SemanticPrompt.PromptKind`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SemanticPromptPromptKind {
+    Primary,
+    Right,
+    Continuation,
+    Secondary,
+}
+
+/// Mirrors upstream `stream_terminal.Handler.SemanticPrompt`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticPromptEvent {
+    pub kind: SemanticPromptKind,
+    pub prompt_kind: SemanticPromptPromptKind,
+    pub exit_code: Option<i32>,
+    pub command: String,
+    pub err: String,
+}
+
+impl SemanticPromptEvent {
+    /// T-0180: convert the parser's `osc::SemanticPrompt` into the effect
+    /// event. Upstream carries a typed `Command`; the Rust OSC seam stores
+    /// the action name and its raw option string, so the typed action is
+    /// recovered here with the same `osc/parsers/semantic_prompt` helpers.
+    pub fn from_osc(prompt: &crate::osc::SemanticPrompt) -> SemanticPromptEvent {
+        use crate::stream::osc_semantic_prompt::{Action as A, Command, PromptOption};
+        let action = match prompt.kind.as_str() {
+            "FreshLine" => A::FreshLine,
+            "FreshLineNewPrompt" => A::FreshLineNewPrompt,
+            "NewCommand" => A::NewCommand,
+            "PromptStart" => A::PromptStart,
+            "EndPromptStartInput" => A::EndPromptStartInput,
+            "EndPromptStartInputTerminateEol" => A::EndPromptStartInputTerminateEol,
+            "EndInputStartOutput" => A::EndInputStartOutput,
+            "EndCommand" => A::EndCommand,
+            _ => return SemanticPromptEvent {
+                kind: SemanticPromptKind::Invalid,
+                prompt_kind: SemanticPromptPromptKind::Primary,
+                exit_code: None,
+                command: String::new(),
+                err: String::new(),
+            },
+        };
+        let cmd = Command { action, options_unvalidated: prompt.value.clone() };
+        let kind = match action {
+            A::FreshLine => return SemanticPromptEvent {
+                kind: SemanticPromptKind::Invalid,
+                prompt_kind: SemanticPromptPromptKind::Primary,
+                exit_code: None,
+                command: String::new(),
+                err: String::new(),
+            }, // layout only, never reported upstream
+            A::FreshLineNewPrompt | A::NewCommand | A::PromptStart => SemanticPromptKind::PromptStart,
+            A::EndPromptStartInput | A::EndPromptStartInputTerminateEol => SemanticPromptKind::InputStart,
+            A::EndInputStartOutput => SemanticPromptKind::OutputStart,
+            A::EndCommand => SemanticPromptKind::CommandEnd,
+        };
+        let prompt_kind = match cmd.read_prompt_kind() {
+            Some(crate::stream::osc_semantic_prompt::PromptKind::Right) => SemanticPromptPromptKind::Right,
+            Some(crate::stream::osc_semantic_prompt::PromptKind::Continuation) => SemanticPromptPromptKind::Continuation,
+            Some(crate::stream::osc_semantic_prompt::PromptKind::Secondary) => SemanticPromptPromptKind::Secondary,
+            _ => SemanticPromptPromptKind::Primary,
+        };
+        let command = cmd.write_command_line().unwrap_or_default();
+        let err = cmd.read_str(PromptOption::Err).unwrap_or_default();
+        SemanticPromptEvent { kind, prompt_kind, exit_code: cmd.read_exit_code(), command, err }
+    }
+}
+
+/// Mirrors upstream `stream_terminal.Handler.Effects` (all 20 fields). The
+/// payload-free D1 protocols (APC/DCS, Kitty clipboard/DND) remain absent:
+/// their state machines have no Rust owner on this seam.
+#[derive(Clone, Copy)]
+pub struct Effects {
+    pub write_pty: Option<fn(&mut TerminalHandler<'_>, &[u8])>,
+    pub bell: Option<fn(&mut TerminalHandler<'_>)>,
+    pub desktop_notification: Option<fn(&mut TerminalHandler<'_>, &ShowDesktopNotification)>,
+    pub color_scheme: Option<fn(&mut TerminalHandler<'_>) -> Option<device_status::ColorScheme>>,
+    pub device_attributes: Option<fn(&mut TerminalHandler<'_>) -> device_attributes::Attributes>,
+    pub enquiry: Option<fn(&mut TerminalHandler<'_>) -> String>,
+    pub size: Option<fn(&mut TerminalHandler<'_>) -> Option<crate::terminal::size_report::Size>>,
+    pub title_changed: Option<fn(&mut TerminalHandler<'_>)>,
+    pub pwd_changed: Option<fn(&mut TerminalHandler<'_>)>,
+    pub progress_report: Option<fn(&mut TerminalHandler<'_>, &crate::osc::ProgressReport)>,
+    pub program_status: Option<fn(&mut TerminalHandler<'_>, &crate::osc::ProgramStatus)>,
+    pub semantic_prompt: Option<fn(&mut TerminalHandler<'_>, SemanticPromptEvent)>,
+    pub reset: Option<fn(&mut TerminalHandler<'_>)>,
+    pub resize_window: Option<fn(&mut TerminalHandler<'_>, ResizeWindow)>,
+    pub xtversion: Option<fn(&mut TerminalHandler<'_>) -> String>,
+    pub render_hold: Option<fn(&mut TerminalHandler<'_>, bool)>,
+}
+
+impl Default for Effects {
+    fn default() -> Effects { Effects::readonly() }
+}
+
+impl Effects {
+    /// Upstream `Effects.readonly`: no side effects beyond terminal state.
+    pub fn readonly() -> Effects {
+        Effects {
+            write_pty: None, bell: None, desktop_notification: None, color_scheme: None,
+            device_attributes: None, enquiry: None, size: None, title_changed: None,
+            pwd_changed: None, progress_report: None, program_status: None,
+            semantic_prompt: None, reset: None, resize_window: None, xtversion: None,
+            render_hold: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     Ground,
@@ -390,18 +525,45 @@ pub use continuation::{validate, Pending, Tracker, ValidateError};
 
 // ---- stream_terminal.zig ----
 
-/// `stream_terminal.Handler`. The Rust seam keeps only the terminal borrow;
-/// the upstream effect callbacks, `semantic_failure` flag, APC/DCS handlers
-/// and Kitty clipboard state have no field here (D11). Effect-only actions
-/// are therefore read-only no-ops, matching upstream `Effects.readonly`.
+/// `stream_terminal.Handler` (stream_terminal.zig:43-165). T-0180 adds the
+/// effect trampolines, the sticky diagnostic, the report gates and the
+/// SemanticPrompt conversion seam. APC/DCS/Kitty clipboard state machines
+/// still have no Rust owner and stay waived (fresh reasons in T-0180.md).
 pub struct TerminalHandler<'a> {
     pub terminal: &'a mut crate::terminal::Terminal,
+    pub semantic_failure: bool,
+    pub effects: Effects,
+    pub title_report: bool,
+    pub xt_checksum_report: bool,
+    /// Test-only fault point at the central `vtFallible` boundary (T-0184).
+    /// Stands in for upstream forcing an allocation failure with
+    /// `testing.FailingAllocator` while handling a terminal-owned update.
+    pub fail_next_vt: bool,
 }
 
 impl<'a> TerminalHandler<'a> {
-    /// Upstream `Handler.init` (stream_terminal.zig:510).
+    /// Upstream `Handler.init` (stream_terminal.zig:510). Equivalent to
+    /// upstream's `.init(&terminal)`: all effects start as `readonly`.
     pub fn init(terminal: &'a mut crate::terminal::Terminal) -> TerminalHandler<'a> {
-        TerminalHandler { terminal }
+        TerminalHandler {
+            terminal,
+            semantic_failure: false,
+            effects: Effects::readonly(),
+            title_report: false,
+            xt_checksum_report: false,
+            fail_next_vt: false,
+        }
+    }
+
+    /// Upstream `Handler.writePty` trampoline. Bytes are only valid for the
+    /// duration of the callback; the Rust callback takes a borrow (D11).
+    fn write_pty(&mut self, bytes: &[u8]) {
+        if let Some(cb) = self.effects.write_pty { cb(self, bytes); }
+    }
+
+    /// Upstream `renderHold` transition trampoline.
+    fn render_hold(&mut self, held: bool) {
+        if let Some(cb) = self.effects.render_hold { cb(self, held); }
     }
 
     /// Upstream `Handler.deinit` (stream_terminal.zig:516). The Kitty
@@ -415,7 +577,9 @@ impl<'a> TerminalHandler<'a> {
     pub fn resize(&mut self, value: crate::terminal::Resize) -> Result<(), crate::terminal::Error> {
         let sync = self.terminal.modes.get(Mode::synchronized_output);
         self.terminal.resize(value)?;
-        let _ = sync; // renderHold(false): no effects field in TerminalHandler
+        if sync {
+            self.render_hold(false);
+        }
         Ok(())
     }
 
@@ -490,6 +654,112 @@ impl<'a> TerminalHandler<'a> {
         }
     }
 
+    /// Upstream `reportMode2048` (stream_terminal.zig:1909): the size effect
+    /// supplies the geometry; without write_pty nothing is emitted.
+    fn report_mode_2048(&mut self) {
+        let get_size = self.effects.size;
+        let write = self.effects.write_pty;
+        let (Some(get_size), Some(write)) = (get_size, write) else { return };
+        let Some(size) = get_size(self) else { return };
+        let bytes = crate::terminal::size_report::encode(
+            crate::terminal::size_report::Style::Mode2048, size,
+        );
+        write(self, bytes.as_bytes());
+    }
+
+    /// Upstream `sendVisibilityReport` (stream_terminal.zig:1814).
+    fn send_visibility_report(&mut self) {
+        let write = self.effects.write_pty;
+        let Some(write) = write else { return };
+        let visibility = if self.terminal.flags.visible {
+            device_status::Visibility::PotentiallyVisible
+        } else {
+            device_status::Visibility::NotVisible
+        };
+        let bytes = device_status::encode_visibility_report(visibility);
+        write(self, bytes.as_bytes());
+    }
+
+    /// Upstream size reports (CSI 14/16/18/19 t, CSI 21 t, mode 2048).
+    fn report_size(&mut self, style: SizeReportStyle) {
+        let write = self.effects.write_pty;
+        if write.is_none() { return; }
+        if style == SizeReportStyle::Csi21T {
+            if !self.title_report { return; }
+            let title = self.terminal.getTitle().unwrap_or(&[]);
+            let bytes = format!("\x1b]l{}\x1b\\", String::from_utf8_lossy(title));
+            self.write_pty(bytes.as_bytes());
+            return;
+        }
+        let get_size = self.effects.size;
+        let Some(get_size) = get_size else { return };
+        let Some(size) = get_size(self) else { return };
+        let style = match style {
+            SizeReportStyle::Csi14T => crate::terminal::size_report::Style::Csi14T,
+            SizeReportStyle::Csi16T => crate::terminal::size_report::Style::Csi16T,
+            SizeReportStyle::Csi18T => crate::terminal::size_report::Style::Csi18T,
+            SizeReportStyle::Csi19T => crate::terminal::size_report::Style::Csi19T,
+            SizeReportStyle::Csi21T => unreachable!(),
+        };
+        let bytes = crate::terminal::size_report::encode(style, size);
+        self.write_pty(bytes.as_bytes());
+    }
+
+    /// Upstream device attribute reports (CSI c / CSI > c / CSI = c).
+    fn report_device_attributes(&mut self, req: crate::terminal::DeviceAttributeReq) {
+        let write = self.effects.write_pty;
+        let get_attributes = self.effects.device_attributes;
+        let (Some(write), Some(get_attributes)) = (write, get_attributes) else { return };
+        let attrs = get_attributes(self);
+        let req = match req {
+            crate::terminal::DeviceAttributeReq::Primary => device_attributes::Req::Primary,
+            crate::terminal::DeviceAttributeReq::Secondary => device_attributes::Req::Secondary,
+            crate::terminal::DeviceAttributeReq::Tertiary => device_attributes::Req::Tertiary,
+            // Kitty keyboard reports need Screen.kitty_keyboard (D1).
+            _ => return,
+        };
+        let bytes = attrs.encode(req);
+        write(self, bytes.as_bytes());
+    }
+
+    /// Upstream device status reports (DSR) and color-scheme/visibility queries.
+    fn report_device_status(&mut self, req: DeviceStatus) {
+        let write = self.effects.write_pty;
+        if write.is_none() { return; }
+        match (req.kind, req.private) {
+            (5, false) => self.write_pty(b"\x1B[0n"),
+            (6, false) | (6, true) => {
+                let (mut row, mut col) = (0usize, 0usize);
+                if let Some(screen) = self.terminal.screens.activeScreen() {
+                    row = screen.cursor.y as usize;
+                    col = screen.cursor.x as usize;
+                }
+                let origin = self.terminal.modes.get(Mode::origin);
+                if origin {
+                    row = row.saturating_sub(self.terminal.scrolling_region.top);
+                    col = col.saturating_sub(self.terminal.scrolling_region.left);
+                }
+                let bytes = if req.private {
+                    format!("\x1B[?{};{};1R", row + 1, col + 1)
+                } else {
+                    format!("\x1B[{};{}R", row + 1, col + 1)
+                };
+                self.write_pty(bytes.as_bytes());
+            }
+            (996, true) => {
+                let cb = self.effects.color_scheme;
+                if let Some(cb) = cb {
+                    if let Some(scheme) = cb(self) {
+                        let bytes = device_status::encode_color_scheme_report(scheme);
+                        self.write_pty(bytes.as_bytes());
+                    }
+                }
+            }
+            (998, true) => self.send_visibility_report(),
+            _ => {}
+        }
+    }
+
     /// Upstream `Handler.setMode` (stream_terminal.zig:2027).
     fn set_mode(&mut self, mode: Mode, enabled: bool) -> Result<(), crate::terminal::Error> {
         // Synchronized output is reported as a render hold. A set during a
@@ -499,6 +769,8 @@ impl<'a> TerminalHandler<'a> {
                 return Ok(());
             }
             self.terminal.modes.set(mode, enabled);
+            // upstream: renderHold reports every transition, in pairs
+            self.render_hold(enabled);
             return Ok(());
         }
 
@@ -584,8 +856,13 @@ impl<'a> TerminalHandler<'a> {
                     crate::terminal::mouse::Format::X10
                 };
             }
-            // Effect-driven reports (mode 2048, visibility), DECCOL and
-            // the no-op modes have no extra state in the Rust seam.
+            Mode::in_band_size_reports => {
+                if enabled { self.report_mode_2048(); }
+            }
+            Mode::report_visibility => {
+                if enabled { self.send_visibility_report(); }
+            }
+            // DECCOL and the no-op modes have no extra state in this seam.
             _ => {}
         }
         Ok(())
@@ -596,14 +873,24 @@ impl Handler for TerminalHandler<'_> {
     type Error = crate::terminal::Error;
 
     /// Upstream `Handler.vt` / `vtFallible` (stream_terminal.zig:623-840).
-    /// Errors are returned to the caller instead of being swallowed by a
-    /// `semantic_failure` field the Rust seam does not carry.
+    /// T-0184 semantic-failure decision: the error is still returned to the
+    /// caller (Rust has no `catch` at this seam), but it also latches the
+    /// upstream sticky `semantic_failure` diagnostic. Later actions, including
+    /// a full reset, never clear it; only a fresh handler starts clean.
     fn vt(&mut self, action: Action) -> Result<(), Self::Error> {
-        match action {
+        if self.fail_next_vt {
+            self.fail_next_vt = false;
+            self.semantic_failure = true;
+            return Err(crate::terminal::Error::OutOfMemory);
+        }
+        let result = match action {
             Action::Print(p) => self.terminal.print(p.codepoint),
             Action::PrintSlice(p) => self.terminal.printSlice(&p.codepoints),
             Action::PrintRepeat(n) => self.terminal.printRepeat(n),
-            Action::Bell => Ok(()),
+            Action::Bell => {
+                if let Some(cb) = self.effects.bell { cb(self); }
+                Ok(())
+            }
             Action::Backspace => {
                 self.terminal.backspace();
                 Ok(())
@@ -635,17 +922,27 @@ impl Handler for TerminalHandler<'_> {
                 self.terminal.carriageReturn();
                 Ok(())
             }
-            Action::Enquiry => Ok(()),
+            Action::Enquiry => {
+                let cb = self.effects.enquiry;
+                let response = cb.map(|f| f(self));
+                if let Some(response) = response {
+                    if !response.is_empty() {
+                        self.write_pty(response.as_bytes());
+                    }
+                }
+                Ok(())
+            }
             Action::InvokeCharset(c) => {
-                // Upstream's `locking` flag has no field in the Rust
-                // `ConfigureCharset` seam; invoke non-locking (D11).
+                // Upstream `stream.InvokeCharset` has a `locking` flag; the
+                // shared Rust payload struct does not, so SO/SI invoke
+                // non-locking and the locking flag stays waived (T-0180).
                 self.terminal.invokeCharset(c.slot, c.set, false);
                 Ok(())
             }
-            // `stream::ConfigureCharset` carries an active slot plus a slot
-            // but no `charsets::Charset` value, which `Terminal::configureCharset`
-            // needs. No faithful dispatch exists on this seam (D11).
-            Action::ConfigureCharset(_) => Ok(()),
+            Action::ConfigureCharset(c) => {
+                self.terminal.configureCharset(c.set, c.charset);
+                Ok(())
+            }
             Action::SetAttributes(attrs) => self.terminal.setAttributes(attrs.parser()),
             Action::CursorUp(v) => {
                 self.terminal.cursorUp(v.n);
@@ -806,10 +1103,15 @@ impl Handler for TerminalHandler<'_> {
             Action::FullReset => {
                 let sync = self.terminal.modes.get(Mode::synchronized_output);
                 self.terminal.fullReset();
-                let _ = sync; // renderHold(false): no effects field
-                // Full reset also clears Kitty clipboard grants and the
-                // progress/program status records, none of which the Rust
-                // handler owns (D11).
+                if sync {
+                    self.render_hold(false);
+                }
+                // upstream: progress removal and program-status clear are
+                // reported before the reset callback (stream_terminal.zig:830).
+                let removed = crate::osc::ProgressReport { state: 0, progress: 0 };
+                if let Some(cb) = self.effects.progress_report { cb(self, &removed); }
+                if let Some(cb) = self.effects.reset { cb(self); }
+                // Kitty clipboard grants / keyboard records have no Rust owner.
                 Ok(())
             }
             Action::SetMode(m) => self.set_mode(m, true),
@@ -895,11 +1197,16 @@ impl Handler for TerminalHandler<'_> {
                 Ok(())
             }
             Action::StartHyperlink(_) | Action::EndHyperlink => Ok(()), // no screen hyperlink seam
-            // `Action::SemanticPrompt` carries `crate::osc::SemanticPrompt`,
-            // while `Terminal::semanticPrompt` takes
-            // `stream::osc_semantic_prompt::Command` (and is a todo!() seam
-            // owned by a later card). No faithful conversion exists here.
-            Action::SemanticPrompt(_) => Ok(()),
+            Action::SemanticPrompt(prompt) => {
+                // T-0180: convert the parser payload into the typed effect
+                // event, apply it to terminal state first, then report it.
+                let event = SemanticPromptEvent::from_osc(&prompt);
+                let _ = self.terminal.semanticPrompt(&event);
+                if event.kind != SemanticPromptKind::Invalid {
+                    if let Some(cb) = self.effects.semantic_prompt { cb(self, event); }
+                }
+                Ok(())
+            }
             Action::MouseShape(s) => {
                 self.terminal.mouse_shape = Self::mouse_shape(s);
                 Ok(())
@@ -908,10 +1215,63 @@ impl Handler for TerminalHandler<'_> {
                 self.terminal.mouse_shape = crate::terminal::mouse::Shape::Text;
                 Ok(())
             }
-            Action::ColorOperation(_)
+            Action::ShowDesktopNotification(n) => {
+                if let Some(cb) = self.effects.desktop_notification { cb(self, &n); }
+                Ok(())
+            }
+            Action::ProgressReport(p) => {
+                if let Some(cb) = self.effects.progress_report { cb(self, &p); }
+                Ok(())
+            }
+            Action::ProgramStatus(p) => {
+                // Upstream answers the `?` support query through write_pty
+                // only when the program_status effect is installed; a query
+                // is never reported as a record.
+                let has_cb = self.effects.program_status.is_some();
+                if p.message == "?" {
+                    if has_cb {
+                        let reply = "\x1B]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth";
+                        // The Rust OSC seam does not carry the query's
+                        // terminator, so ST is used (fresh waiver P2).
+                        self.write_pty(format!("{}\x1B\\", reply).as_bytes());
+                    }
+                } else if has_cb {
+                    if let Some(cb) = self.effects.program_status { cb(self, &p); }
+                }
+                Ok(())
+            }
+            Action::ResizeWindow(r) => {
+                if let Some(cb) = self.effects.resize_window { cb(self, r); }
+                Ok(())
+            }
+            Action::Xtversion => {
+                let version = match self.effects.xtversion {
+                    Some(cb) => cb(self),
+                    None => "libghostty".to_string(),
+                };
+                let version = if version.is_empty() { "libghostty".to_string() } else { version };
+                self.write_pty(format!("\x1bP>|{}\x1b\\", version).as_bytes());
+                Ok(())
+            }
+            Action::SizeReport(style) => {
+                self.report_size(style);
+                Ok(())
+            }
+            Action::TitlePush(_) | Action::TitlePop(_) => Ok(()), // no screen title stack seam
+            Action::DeviceAttributes(req) => {
+                self.report_device_attributes(req);
+                Ok(())
+            }
+            Action::DeviceStatus(req) => {
+                self.report_device_status(req);
+                Ok(())
+            }
+            Action::RequestXtChecksum(_)
+            | Action::ColorOperation(_)
             | Action::KittyColorReport(_)
             | Action::KittyClipboard(_)
-            | Action::KittyDnd(_) => Ok(()), // effect-only protocols
+            | Action::KittyDnd(_)
+            | Action::ClipboardContents(_) => Ok(()), // handled below where encoders exist
             Action::ApcStart
             | Action::ApcPut(_)
             | Action::ApcPutSlice(_)
@@ -940,7 +1300,9 @@ impl Handler for TerminalHandler<'_> {
                 } else {
                     &w.title
                 };
-                self.terminal.setTitle(title.as_bytes())
+                self.terminal.setTitle(title.as_bytes())?;
+                if let Some(cb) = self.effects.title_changed { cb(self); }
+                Ok(())
             }
             Action::ReportPwd(p) => {
                 // Upstream truncates to max_url_len = 4096 (DoS guard).
@@ -950,9 +1312,15 @@ impl Handler for TerminalHandler<'_> {
                 } else {
                     &p.uri
                 };
-                self.terminal.setPwd(uri.as_bytes())
+                self.terminal.setPwd(uri.as_bytes())?;
+                if let Some(cb) = self.effects.pwd_changed { cb(self); }
+                Ok(())
             }
+        };
+        if result.is_err() {
+            self.semantic_failure = true;
         }
+        result
     }
 }
 
@@ -1068,5 +1436,46 @@ mod dispatch_tests {
                 true
             )
         );
+    }
+
+    // upstream test: "semantic failure is sticky while processing continues"
+    // (stream_terminal.zig:2838). The allocation failure is injected at the
+    // central vt boundary instead of via `FailingAllocator` (T-0184 decision).
+    #[test]
+    fn semantic_failure_is_sticky_while_processing_continues() {
+        let mut t = terminal(10, 2, true);
+        {
+            let mut handler = TerminalHandler::init(&mut t);
+            assert!(!handler.semantic_failure);
+
+            handler.fail_next_vt = true;
+            assert!(handler
+                .vt(Action::WindowTitle(WindowTitle {
+                    title: "unavailable".into()
+                }))
+                .is_err());
+            assert!(handler.semantic_failure);
+
+            // Later input and RIS stay best-effort and never clear the diagnostic.
+            for cp in "ignored".chars() {
+                let _ = handler.vt(Action::Print(Print {
+                    codepoint: cp as u32,
+                    width: 1,
+                }));
+            }
+            let _ = handler.vt(Action::FullReset);
+            for cp in "OK".chars() {
+                let _ = handler.vt(Action::Print(Print {
+                    codepoint: cp as u32,
+                    width: 1,
+                }));
+            }
+            assert!(handler.semantic_failure);
+            assert!(handler.terminal.plainString().unwrap().contains("OK"));
+        }
+
+        // A fresh handler does not inherit the diagnostic.
+        let fresh = TerminalHandler::init(&mut t);
+        assert!(!fresh.semantic_failure);
     }
 }

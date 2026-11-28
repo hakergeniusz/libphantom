@@ -30,6 +30,14 @@ pub mod region_body;
 // T-0173: print/plainString + scroll/resize/reflow + erase/insert/delete bodies.
 pub mod function_cluster;
 
+// T-0184: DECRQSS response payload; the returned slice borrows only the buffer.
+pub mod decrqss;
+
+// T-0180: upstream Terminal.zig charset/saved-cursor blocks unlocked by the
+// terminal-owned charset state.
+#[cfg(test)]
+mod charset_state_tests;
+
 /// Upstream `Terminal.zig:46` tabstop interval.
 const TABSTOP_INTERVAL: usize = 8;
 
@@ -1031,6 +1039,85 @@ pub struct TerminalCursor {
     pub default_blink: Option<bool>,
 }
 
+// ---- T-0180: saved-cursor / charset / text-pen state ----
+// Upstream: src/terminal/Terminal.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream stores these on `Screen`; this seam stores them on `Terminal`
+// because screen.rs/page.rs belong to sibling cards. State is one set per
+// screen key so the primary/alternate distinction is preserved.
+
+/// Mirrors upstream `Screen.CharsetState` (Screen.zig charset fields).
+#[derive(Debug, Clone)]
+pub struct CharsetState {
+    pub charsets: [crate::stream::Charset; 4],
+    pub gl: crate::stream::CharsetSlot,
+    pub gr: crate::stream::CharsetSlot,
+    pub single_shift: Option<crate::stream::CharsetSlot>,
+}
+
+impl Default for CharsetState {
+    fn default() -> CharsetState {
+        CharsetState {
+            charsets: [
+                crate::stream::Charset::Utf8,
+                crate::stream::Charset::Ascii,
+                crate::stream::Charset::Ascii,
+                crate::stream::Charset::Ascii,
+            ],
+            gl: crate::stream::CharsetSlot::G0,
+            gr: crate::stream::CharsetSlot::G0,
+            single_shift: None,
+        }
+    }
+}
+
+impl CharsetState {
+    fn index(slot: crate::stream::CharsetSlot) -> usize {
+        match slot {
+            crate::stream::CharsetSlot::G0 => 0,
+            crate::stream::CharsetSlot::G1 => 1,
+            crate::stream::CharsetSlot::G2 => 2,
+            crate::stream::CharsetSlot::G3 => 3,
+        }
+    }
+    pub fn set(&mut self, slot: crate::stream::CharsetSlot, set: crate::stream::Charset) {
+        self.charsets[Self::index(slot)] = set;
+    }
+    /// Upstream `printCell` charset selection; single-shift is consumed once.
+    pub fn take_for_print(&mut self, c: u32) -> crate::stream::Charset {
+        if let Some(slot) = self.single_shift.take() {
+            return self.charsets[Self::index(slot)];
+        }
+        let slot = if c >= 0x80 { self.gr } else { self.gl };
+        self.charsets[Self::index(slot)]
+    }
+}
+
+/// Mirrors upstream `Screen.SavedCursor` on the T-0180 terminal seam.
+#[derive(Debug, Clone)]
+pub struct SavedCursorState {
+    pub x: crate::page::CellCountInt,
+    pub y: u32,
+    pub style: crate::screen::CursorStyle,
+    pub protected: bool,
+    pub pending_wrap: bool,
+    pub origin: bool,
+    pub charset: CharsetState,
+}
+
+impl Default for SavedCursorState {
+    fn default() -> SavedCursorState {
+        SavedCursorState {
+            x: 0,
+            y: 0,
+            style: crate::screen::CursorStyle::Block,
+            protected: false,
+            pending_wrap: false,
+            origin: false,
+            charset: CharsetState::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     pub cols: crate::page::CellCountInt,
@@ -1159,6 +1246,13 @@ pub struct Terminal {
     pub glyph_glossary: GlyphGlossary,
     pub kitty_dnd: Option<KittyDndState>,
     pub flags: Flags,
+    /// T-0180: charset invocation state (upstream `Screen.charset`).
+    pub charset: CharsetState,
+    /// T-0180: one DECSC save slot per screen (upstream `Screen.saved_cursor`).
+    pub saved_cursors: [Option<SavedCursorState>; 2],
+    /// T-0180: terminal-level stand-in for the active text pen style ID
+    /// (upstream `Screen.Cursor.style_id`, owned by a sibling card).
+    pub text_pen_style: crate::screen::StyleId,
 }
 
 impl Default for Terminal {
@@ -1192,6 +1286,9 @@ impl Default for Terminal {
             glyph_glossary: GlyphGlossary::empty(),
             kitty_dnd: None,
             flags: Flags::default(),
+            charset: CharsetState::default(),
+            saved_cursors: [None, None],
+            text_pen_style: crate::screen::default_id,
         }
     }
 }
@@ -1325,14 +1422,40 @@ impl Terminal {
     pub fn cursorLeft(&mut self, count: usize) {
         self.fc_cursor_left(count)
     }
-    /// No saved-cursor field exists on the `terminal.rs` `Terminal` seam
-    /// (only `TerminalCursor { is_default, default_style, default_blink }`);
-    /// DECSC/DECRC need an orchestrator seam card (fresh waiver T-0173).
+    /// Upstream `Terminal.saveCursor` (Terminal.zig:2703). T-0180: state is
+    /// now owned by the terminal seam, one slot per screen (D11 relocation).
     pub fn saveCursor(&mut self) {
-        todo!()
+        let idx = self.screens.active_key.index();
+        let Some(screen) = self.screens.activeScreen() else { return };
+        self.saved_cursors[idx] = Some(SavedCursorState {
+            x: screen.cursor.x,
+            y: screen.cursor.y,
+            style: screen.cursor.style,
+            protected: false, // screen::Cursor.protected is a sibling-card field
+            pending_wrap: screen.cursor.pending_wrap,
+            origin: self.modes.get(crate::stream::Mode::origin),
+            charset: self.charset.clone(),
+        });
     }
+    /// Upstream `Terminal.restoreCursor` (Terminal.zig:2719). With no prior
+    /// save, upstream restores the documented initial values.
     pub fn restoreCursor(&mut self) {
-        todo!()
+        let idx = self.screens.active_key.index();
+        let saved = self.saved_cursors[idx].clone().unwrap_or_default();
+        if let Some(screen) = self.screens.activeScreenMut() {
+            screen.cursor.style = saved.style;
+            screen.cursor.pending_wrap = saved.pending_wrap;
+        }
+        self.charset = saved.charset;
+        self.modes.set(crate::stream::Mode::origin, saved.origin);
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let x = (saved.x as usize).min(cols.saturating_sub(1)) as crate::page::CellCountInt;
+        let y = (saved.y as usize).min(rows.saturating_sub(1)) as crate::page::CellCountInt;
+        if let Some(screen) = self.screens.activeScreenMut() {
+            screen.cursor.pending_wrap = false;
+            screen.cursorAbsolute(x, y);
+        }
     }
     /// Upstream `Terminal.resize` (Terminal.zig:4972).
     pub fn resize(&mut self, size: Resize) -> Result<(), Error> {
@@ -1401,27 +1524,59 @@ impl Terminal {
         slot: crate::stream::charsets::CharsetSlot,
         set: crate::stream::charsets::Charset,
     ) {
-        todo!()
+        self.charset.set(slot, set);
     }
-    /// Upstream `Terminal.invokeCharset`.
+    /// Upstream `Terminal.invokeCharset` (Terminal.zig:2497).
     pub fn invokeCharset(
         &mut self,
         active: crate::stream::charsets::CharsetActiveSlot,
         slot: crate::stream::charsets::CharsetSlot,
         single: bool,
     ) {
-        todo!()
+        use crate::stream::charsets::CharsetActiveSlot as Slot;
+        if single {
+            // Upstream asserts active == GL; a GR single shift is ignored.
+            if active == Slot::GL { self.charset.single_shift = Some(slot); }
+            return;
+        }
+        match active {
+            Slot::GL => self.charset.gl = slot,
+            Slot::GR => self.charset.gr = slot,
+        }
     }
     /// Upstream `Terminal.setProtectedMode`.
     pub fn setProtectedMode(&mut self, mode: crate::stream::ansi::ProtectedMode) {
         todo!()
     }
-    /// Upstream `Terminal.semanticPrompt`.
-    pub fn semanticPrompt(
-        &mut self,
-        cmd: crate::stream::osc_semantic_prompt::Command,
-    ) -> Result<(), Error> {
-        todo!()
+    /// Upstream `Terminal.semanticPrompt` (Terminal.zig:2784). T-0180 takes
+    /// the converted effect event; the fresh-line layout rule is applied on
+    /// this seam. Prompt/input/output content markers live on `screen::Cursor`
+    /// upstream and remain waived while sibling cards own screen.rs.
+    pub fn semanticPrompt(&mut self, event: &crate::stream::SemanticPromptEvent) -> Result<(), Error> {
+        match event.kind {
+            crate::stream::SemanticPromptKind::PromptStart => {
+                // OSC 133;A / ;N / ;P: fresh line before the prompt.
+                let left = if self
+                    .screens
+                    .activeScreen()
+                    .is_some_and(|s| s.cursor.x as usize >= self.scrolling_region.left)
+                {
+                    self.scrolling_region.left
+                } else {
+                    0
+                };
+                let at_left = self.screens.activeScreen().is_some_and(|s| s.cursor.x as usize == left);
+                if !at_left {
+                    self.carriageReturn();
+                    self.index()?;
+                }
+            }
+            crate::stream::SemanticPromptKind::InputStart
+            | crate::stream::SemanticPromptKind::OutputStart
+            | crate::stream::SemanticPromptKind::CommandEnd => {}
+            crate::stream::SemanticPromptKind::Invalid => {}
+        }
+        Ok(())
     }
     /// Upstream `Terminal.cursorIsAtPrompt`.
     pub fn cursorIsAtPrompt(&self) -> bool {
@@ -1534,13 +1689,11 @@ impl Terminal {
     pub fn setAttributes(&mut self, parser: crate::stream::sgr::SgrParser) -> Result<(), Error> {
         self.fc_set_attributes(parser)
     }
-    /// DECRQSS response needs the active pen's style fields; the Rust
-    /// `screen::Cursor` carries only a cursor *shape*, not a text pen, and the
-    /// seam's elided return lifetime is tied to `&mut self` so it cannot
-    /// borrow `buf`. Orchestrator seam card required (fresh waiver T-0173).
-    pub fn printAttributes(&mut self, buf: &mut [u8]) -> Result<&[u8], Error> {
-        let _ = buf;
-        todo!()
+    /// DECRQSS response payload (Terminal.zig:4793). T-0184 gives the return
+    /// slice the explicit lifetime of `buf`, so the response can outlive the
+    /// mutable borrow of `self` and be written straight to the pty sink.
+    pub fn printAttributes<'a>(&self, buf: &'a mut [u8]) -> Result<&'a [u8], Error> {
+        decrqss::print_attributes(self, buf)
     }
     /// Upstream OSC 7 / OSC 0-2 stored strings (NUL-terminated in Zig; the
     /// Rust seam keeps the raw bytes including the terminator).
@@ -1609,6 +1762,11 @@ impl Terminal {
         };
         self.apply_default_cursor_style();
         self.colors.palette.reset_all();
+        // T-0180: RIS clears both screens' saved cursor and resets charsets
+        // and the text pen (upstream Terminal.zig:6008-6011).
+        self.saved_cursors = [None, None];
+        self.charset = CharsetState::default();
+        self.text_pen_style = crate::screen::default_id;
         self.flags.dirty.clear = true;
     }
     /// Upstream `Terminal.softReset` (DECSTR).

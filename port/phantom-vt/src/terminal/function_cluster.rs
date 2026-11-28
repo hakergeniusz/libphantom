@@ -91,8 +91,9 @@ impl Terminal {
     // ---- write path --------------------------------------------------------
 
     /// Upstream `Terminal.writeCell` (Terminal.zig:2301) over the owned page
-    /// grid. Charset remapping is not represented: `screen::Cursor` has no
-    /// `charset` field and `Screen` has no `charset` state (fresh waiver).
+    /// grid. T-0180 applies the upstream `printCell` charset mapping: UTF-8
+    /// and ASCII pass through, single-shift is consumed once, and codepoints
+    /// above 0xFF are never remapped (Terminal.zig:2278-2295).
     pub(crate) fn fc_write_cell(&mut self, c: u32, wide: CellWide) {
         let (x, y) = match self.screens.activeScreen() {
             Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
@@ -143,7 +144,15 @@ impl Terminal {
             }
         }
         let style = old.styleId();
-        let mut cell = crate::page::Cell(RawCell::init(c).withStyleId(style).withWide(wide).0);
+        let set = self.charset.take_for_print(c);
+        let mapped = if c <= 0xFF
+            && matches!(set, crate::stream::Charset::British | crate::stream::Charset::DecSpecial)
+        {
+            crate::stream::charsetTableFn(set)[c as usize] as u32
+        } else {
+            c
+        };
+        let mut cell = crate::page::Cell(RawCell::init(mapped).withStyleId(style).withWide(wide).0);
         cell.setDirty();
         page.cells[i] = cell;
         mark_row_written(page, y);
@@ -1395,8 +1404,12 @@ impl Terminal {
             s.cursor.pending_wrap = false;
         }
         self.flags.dirty.clear = true;
-        // Upstream DECSTR also resets saved cursor, charset, protected mode
-        // and the text pen; none of those fields exist on this seam (waiver).
+        // T-0180: DECSTR clears the active screen's saved cursor, resets
+        // charsets and the text pen. Protected mode stays waived: it lives
+        // on `screen::Cursor`, owned by a sibling card.
+        self.saved_cursors[self.screens.active_key.index()] = None;
+        self.charset = crate::terminal::CharsetState::default();
+        self.text_pen_style = crate::screen::default_id;
     }
 
     pub(crate) fn fc_is_dirty(&self, pt: crate::page::Point) -> bool {
