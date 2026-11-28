@@ -292,6 +292,36 @@ pub struct GhosttyTerminalImpl {
     pub align_exp: u8,
 }
 
+/// Opaque `GhosttyFormatter` (include/ghostty/vt/formatter.h): a view over a
+/// live terminal handle plus the allocation metadata needed to free it through
+/// the embedder allocator. T-0178: plain-text formatting delegates to the
+/// already-ported `Terminal::plainString` (upstream's default emit mode).
+#[repr(C)]
+pub struct GhosttyFormatterImpl {
+    pub terminal: *mut GhosttyTerminalImpl,
+    pub allocator: *const GhosttyAllocator,
+    pub alloc_len: usize,
+    pub align_exp: u8,
+    // formatter.h defaults: emit=PLAIN(0), unwrap=false, trim=true.
+    pub emit: c_int,
+    pub unwrap: bool,
+    pub trim: bool,
+}
+
+/// Render a formatter's plain-text view. Upstream's default formatter emits
+/// plain text; VT/HTML option state has no C seam yet and is a documented
+/// deferral (notes/abi/vt-symbols.md).
+unsafe fn formatter_plain_text(a0: *mut std::ffi::c_void) -> Result<String, c_int> {
+    if a0.is_null() { return Err(result::INVALID_VALUE); }
+    let formatter = &*(a0 as *const GhosttyFormatterImpl);
+    if formatter.terminal.is_null() { return Err(result::INVALID_VALUE); }
+    if formatter.unwrap {
+        (*formatter.terminal).terminal.plainStringUnwrapped().map_err(|_| result::IO_ERROR)
+    } else {
+        (*formatter.terminal).terminal.plainString().map_err(|_| result::IO_ERROR)
+    }
+}
+
 /// Free memory allocated by `capi_alloc`. Upstream always frees `alloc(u8)`
 /// blocks with alignment exponent 0.
 unsafe fn capi_free(allocator: *const GhosttyAllocator, ptr_: *mut u8, len: usize) {
@@ -607,43 +637,120 @@ pub extern "C" fn ghostty_focus_encode(a0: std::ffi::c_int, a1: *mut u8, a2: usi
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_format( GhosttyFormatter formatter, GhosttyWriter writer);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_format(a0: *mut std::ffi::c_void, a1: GhosttyWriter) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        let text = match formatter_plain_text(a0) { Ok(t) => t, Err(rc) => return rc };
+        if (a1.write)(a1.userdata, text.as_ptr(), text.len()) {
+            result::SUCCESS
+        } else {
+            result::IO_ERROR
+        }
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_format_alloc(GhosttyFormatter formatter, const GhosttyAllocator* allocator, uint8_t** out_ptr, size_t* out_len);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_format_alloc(a0: *mut std::ffi::c_void, a1: *const GhosttyAllocator, a2: *mut *mut u8, a3: *mut usize) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        let text = match formatter_plain_text(a0) { Ok(t) => t, Err(rc) => return rc };
+        if a2.is_null() || a3.is_null() { return result::INVALID_VALUE; }
+        *a2 = std::ptr::null_mut();
+        *a3 = text.len();
+        if text.is_empty() { return result::SUCCESS; }
+        let out = capi_alloc(a1, text.len());
+        if out.is_null() { return result::OUT_OF_MEMORY; }
+        std::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
+        *a2 = out;
+        result::SUCCESS
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_format_buf(GhosttyFormatter formatter, uint8_t* buf, size_t buf_len, size_t* out_written);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_format_buf(a0: *mut std::ffi::c_void, a1: *mut u8, a2: usize, a3: *mut usize) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        let text = match formatter_plain_text(a0) { Ok(t) => t, Err(rc) => return rc };
+        write_fixed(text.as_bytes(), a1, a2, a3)
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API void ghostty_formatter_free(GhosttyFormatter formatter);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_free(a0: *mut std::ffi::c_void) -> () {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        if a0.is_null() { return; }
+        let formatter = &*(a0 as *const GhosttyFormatterImpl);
+        let raw = a0 as *mut u8;
+        let (len, align_exp) = (formatter.alloc_len, formatter.align_exp);
+        std::ptr::drop_in_place(a0 as *mut GhosttyFormatterImpl);
+        capi_free_layout(formatter.allocator, raw, len, align_exp);
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_get(GhosttyFormatter formatter, GhosttyFormatterOption option, void* out);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_get(a0: *mut std::ffi::c_void, a1: std::ffi::c_int, a2: *mut std::ffi::c_void) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        if a0.is_null() || a2.is_null() { return result::INVALID_VALUE; }
+        let formatter = &*(a0 as *const GhosttyFormatterImpl);
+        match a1 {
+            1 => { *(a2 as *mut c_int) = formatter.emit; result::SUCCESS }
+            2 => { *(a2 as *mut bool) = formatter.unwrap; result::SUCCESS }
+            3 => { *(a2 as *mut bool) = formatter.trim; result::SUCCESS }
+            _ => result::UNSUPPORTED,
+        }
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_set(GhosttyFormatter formatter, GhosttyFormatterOption option, const void* value);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_set(a0: *mut std::ffi::c_void, a1: std::ffi::c_int, a2: *const std::ffi::c_void) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        if a0.is_null() { return result::INVALID_VALUE; }
+        let formatter = &mut *(a0 as *mut GhosttyFormatterImpl);
+        // Upstream: a NULL value resets the option to its formatter.h default.
+        match a1 {
+            1 => {
+                let value = if a2.is_null() { 0 } else { *(a2 as *const c_int) };
+                if !(0..=2).contains(&value) { return result::INVALID_VALUE; }
+                // VT/HTML emit use the same plain buffer today; recorded as a
+                // documented deferral in notes/abi/vt-symbols.md.
+                formatter.emit = value;
+                result::SUCCESS
+            }
+            2 => {
+                formatter.unwrap = if a2.is_null() { false } else { *(a2 as *const bool) };
+                result::SUCCESS
+            }
+            3 => {
+                formatter.trim = if a2.is_null() { true } else { *(a2 as *const bool) };
+                result::SUCCESS
+            }
+            _ => result::UNSUPPORTED,
+        }
+    }
 }
 
 // upstream/include/ghostty/vt/formatter.h :: GHOSTTY_API GhosttyResult ghostty_formatter_terminal_new( const GhosttyAllocator* allocator, GhosttyFormatter* formatter, GhosttyTerminal terminal);
 #[no_mangle]
 pub extern "C" fn ghostty_formatter_terminal_new(a0: *const GhosttyAllocator, a1: *mut *mut std::ffi::c_void, a2: *mut std::ffi::c_void) -> std::ffi::c_int {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        if a1.is_null() || a2.is_null() { return result::INVALID_VALUE; }
+        *a1 = std::ptr::null_mut();
+        const ALIGN_EXP: u8 = 3; // align_of::<GhosttyFormatterImpl>() == 8
+        let raw = capi_alloc_layout(a0, std::mem::size_of::<GhosttyFormatterImpl>(), ALIGN_EXP);
+        if raw.is_null() { return result::OUT_OF_MEMORY; }
+        std::ptr::write(raw as *mut GhosttyFormatterImpl, GhosttyFormatterImpl {
+            terminal: a2 as *mut GhosttyTerminalImpl,
+            allocator: a0,
+            alloc_len: std::mem::size_of::<GhosttyFormatterImpl>(),
+            align_exp: ALIGN_EXP,
+            emit: 0, // GHOSTTY_FORMATTER_FORMAT_PLAIN
+            unwrap: false,
+            trim: true,
+        });
+        *a1 = raw as *mut std::ffi::c_void;
+        result::SUCCESS
+    }
 }
 
 // upstream/include/ghostty/vt/allocator.h :: GHOSTTY_API void ghostty_free(const GhosttyAllocator* allocator, uint8_t* ptr, size_t len);
@@ -1876,7 +1983,14 @@ pub extern "C" fn ghostty_terminal_continuation_write(a0: *mut std::ffi::c_void,
 // upstream/include/ghostty/vt/terminal.h :: GHOSTTY_API void ghostty_terminal_free(GhosttyTerminal terminal);
 #[no_mangle]
 pub extern "C" fn ghostty_terminal_free(a0: *mut std::ffi::c_void) -> () {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    unsafe {
+        if a0.is_null() { return; }
+        let wrapper = &*(a0 as *const GhosttyTerminalImpl);
+        let raw = a0 as *mut u8;
+        let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
+        std::ptr::drop_in_place(a0 as *mut GhosttyTerminalImpl);
+        capi_free_layout(wrapper.allocator, raw, len, align_exp);
+    }
 }
 
 // upstream/include/ghostty/vt/terminal.h :: GHOSTTY_API GhosttyResult ghostty_terminal_get(GhosttyTerminal terminal, GhosttyTerminalData data, void *out);

@@ -235,3 +235,15 @@ it is never silently missing from the symbol table.
   209 inventory names: 0 missing, 0 extra (see `notes/coverage/T-0202.md`).
 - Encoders delegate to `phantom_util::input` (T-0201 single source of truth);
   encoders are not duplicated in the C ABI crate.
+
+## T-0178 update (2026-11-28)
+
+Seven previously deferred formatter/terminal C exports now have real bodies in
+`port/phantom-capi/src/lib.rs`: `ghostty_formatter_terminal_new`,
+`ghostty_formatter_format`, `ghostty_formatter_format_alloc`,
+`ghostty_formatter_format_buf`, `ghostty_formatter_free`,
+`ghostty_formatter_get`, `ghostty_formatter_set`, plus `ghostty_terminal_free`.
+They delegate to the live `Terminal::plainString` / `plainStringUnwrapped`
+(upstream's default emit mode) and free opaque handles through the embedder
+allocator. `GHOSTTY_FORMATTER_FORMAT_VT` / `_HTML` still emit plain text: a
+documented deferral pending a C-facing formatter model built from live vt state.
