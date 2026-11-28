@@ -860,7 +860,10 @@ impl Terminal {
                     .map(|y| {
                         let start = y * page_cols;
                         let end = start.saturating_add(page_cols).min(page.cells.len());
-                        (start, page.rows[y], page.cells[start..end].to_vec())
+                        // `ensure_grid` runs after the history insert, so a
+                        // fresh page can still have an empty cell vector.
+                        let cells = page.cells.get(start..end).unwrap_or(&[]).to_vec();
+                        (start, page.rows[y], cells)
                     })
                     .collect()
             };

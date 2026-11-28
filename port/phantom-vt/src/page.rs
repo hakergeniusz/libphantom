@@ -740,6 +740,24 @@ impl PageList {
         }
     }
 
+    /// Upstream `Screen.cursorScrollAbove` / `cursorDownScroll` via
+    /// `PageList.grow`: retain one displaced row as a one-row history page
+    /// immediately before the active page. Upstream stores many rows per
+    /// page; the row-granular seam models every row as its own page so the
+    /// dump contract can count history rows 1:1. Pins and the viewport are
+    /// unaffected because the active page and its row indices do not move.
+    ///
+    /// Provenance: translation of `src/terminal/PageList.zig` @ c4b980b,
+    /// port date 2026-11-28.
+    pub fn push_history_page(&mut self, page: Page) {
+        if self.pages.is_empty() {
+            return;
+        }
+        let idx = self.pages.len() - 1;
+        self.pages.insert(idx, page);
+        self.prune_to_limits();
+    }
+
     /// Upstream `PageList.setMaxBytes`: update the byte limit and prune cold
     /// pages immediately, always keeping the active page.
     pub fn setMaxBytes(&mut self, max: Option<usize>) {
@@ -843,13 +861,28 @@ impl PageList {
     }
 
     fn prune_to_limits(&mut self) {
+        // Upstream `Limits.max` is `max(explicit, min)`; `minMaxSize`
+        // (PageList.zig:7918) reserves at least one extra standard page, and
+        // `minMaxLines` (PageList.zig:7964) reserves one standard page of
+        // rows. Model a standard page with this list's column count so a
+        // small explicit scrollback limit cannot prune all history.
+        let cols = self.opts.cols.max(1);
+        let std_cap = layout::Capacity { cols, ..layout::STD_CAPACITY };
+        let std_bytes = layout::layout(std_cap).total_size;
+        let std_rows = layout::STD_CAPACITY.rows.max(1) as usize;
+        let min_bytes = std_bytes.saturating_mul(2);
+        let max_bytes = self.opts.max_size.map_or(usize::MAX, |m| m.max(min_bytes));
+        let max_lines = self.opts.max_lines.map_or(usize::MAX, |m| m.max(std_rows));
         while self.pages.len() > 1 {
             let total_rows: usize = self.pages.iter().map(|p| p.size.rows as usize).sum();
             let active_rows = self.pages.last().unwrap().size.rows as usize;
-            let bytes: usize = self.pages.iter().map(|p| layout::layout(full_capacity(p.capacity)).total_size).sum();
             let active_bytes = layout::layout(full_capacity(self.pages.last().unwrap().capacity)).total_size;
-            let over_lines = self.opts.max_lines.is_some_and(|max| total_rows.saturating_sub(active_rows) >= max);
-            let over_bytes = self.opts.max_size.is_some_and(|max| bytes.saturating_sub(active_bytes) >= max);
+            let history_rows = total_rows.saturating_sub(active_rows);
+            // One standard page holds `std_rows` history rows upstream, so
+            // charge row-granular pages in the same whole-page units.
+            let history_pages = history_rows.div_ceil(std_rows);
+            let over_lines = history_rows > max_lines;
+            let over_bytes = active_bytes.saturating_add(history_pages.saturating_mul(std_bytes)) > max_bytes;
             if !over_lines && !over_bytes {
                 break;
             }
