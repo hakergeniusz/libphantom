@@ -97,7 +97,7 @@
 {"id":"T-0190","type":"w35","area":"W3.5","title":"T-0190","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0191","type":"w35","area":"W3.5","title":"T-0191","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0310","type":"w35","area":"W3.5","title":"T-0310","status":"queued","deps":[],"outputs":[],"owner":null}
-{"id":"T-0311","type":"w35","area":"W3.5","title":"T-0311","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0311","type":"w35","area":"W3.5","title":"T-0311","status":"done","deps":[],"outputs":[],"owner":"orchestrator"}
 {"id":"T-0192","type":"w4","area":"W4-B1","title":"B1 vt dispatch residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0193","type":"w4","area":"W4-B1","title":"B1 Screen/Page/snapshot residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0194","type":"w4","area":"W4-B1","title":"B1 kitty/C residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
