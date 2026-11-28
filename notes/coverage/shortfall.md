@@ -85,3 +85,32 @@ fresh-waiver audit).
 Approved denominator remains 4,828 (4,846 minus 18 B3). Ported after W3:
 2,223 + 145 = **2,368 / 4,828 = 49.0%**. 90% gate requires 4,346 blocks, so
 1,978 blocks remain before the gate passes.
+
+## shortfall.md v2 (W3.5, 2026-11-28)
+
+### B3 ledger RULING (recorded, not re-argued)
+
+All 18 B3 items above are **APPROVED 2026-11-28** as the structural-deviation
+ledger (nacre precedent). Condition: item 2 (`c/result.zig` C ABI reification)
+and item 4 (`input/kitty.zig` comptime resolution) assert real C-ABI/key-code
+values; their compensating Rust tests (`notes/coverage/T-0204.md` ABI layout
+tests, `phantom_util::input` kitty encoder tests) must stay green in every phase
+gate. If a compensating test is ever removed, that item's approval lapses and
+the block returns to the queue.
+
+### B1 v2: waiving is not allowed
+
+The 2,252 remaining B1 blocks are NOT waived. They are QUEUED work in
+dependency order (denominator stays 4,828; 90% gate stays 4,346):
+
+| Card | B1 area | Queued blocks | Source waivers |
+|---|---|---:|---|
+| T-0192 | vt dispatch/effects/charset residual | 542 | T-0172/T-0173/T-0180 fresh waivers |
+| T-0193 | Screen/Page/snapshot residual | 756 | T-0174/T-0181 fresh waivers |
+| T-0194 | kitty/C live-handle residual | 274 | T-0175/T-0182 fresh waivers |
+| T-0195 | config/input/font/render residual | 680 | T-0183 re-bucketed blocks |
+| | **Total queued** | **2,252** | |
+
+B3 escalation proposals from B1: **0**. Every B1 block is portable with modest
+seam work by definition; none needs structural-deviation approval. W4 will
+execute T-0192..T-0195 toward the 90% gate after W3.5 closes.
