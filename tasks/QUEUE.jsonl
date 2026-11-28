@@ -79,3 +79,4 @@
 {"id":"T-0174","type":"body","area":"W26","title":"remaining Screen/Page seam bodies + Pin pool + snapshots","status":"queued","deps":["T-0171"],"outputs":["port/"],"owner":null}
 {"id":"T-0175","type":"body","area":"W26","title":"TerminalHandler::init/resize + kitty live graphics + live C wrappers","status":"queued","deps":["T-0172","T-0174"],"outputs":["port/"],"owner":null}
 {"id":"T-0176","type":"body","area":"W26","title":"A6 CLI byte-diff completion (five exact causes)","status":"queued","deps":[],"outputs":["port/"],"owner":null}
+{"id":"T-0177","type":"interface","area":"W26-seams","title":"vt pump seam requests from T-0172","status":"queued","deps":["T-0172"],"outputs":["port/phantom-vt","port/phantom-capi"],"owner":"orchestrator"}
