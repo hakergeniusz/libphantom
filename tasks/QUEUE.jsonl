@@ -69,3 +69,4 @@
 {"id":"T-0302","type":"parity","area":"W3-subset","title":"CLI byte-diff (+show-config, +validate-config)","status":"queued","deps":[],"outputs":["notes/parity/cli-diff.md"],"owner":null}
 {"id":"T-0303","type":"parity","area":"W3-subset","title":"Criterion benchmarks (numbers recorded)","status":"queued","deps":[],"outputs":["notes/parity/bench.md"],"owner":null}
 {"id":"T-0304","type":"parity","area":"W3-subset","title":"Offscreen EGL/llvmpipe GL smoke","status":"queued","deps":[],"outputs":["notes/parity/gl-smoke.md"],"owner":null}
+{"id":"T-0168","type":"interface","area":"W25-seams","title":"widen Terminal struct/method seams","status":"queued","deps":["T-0167","T-0161"],"outputs":["port/phantom-vt"],"owner":"orchestrator"}
