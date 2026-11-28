@@ -598,6 +598,10 @@ impl ImageStorage {
                 ..ImageStorage::default()
             };
             self.mark_mutated();
+            // Upstream `setLimit` (graphics_storage.zig:363) assigns the limit
+            // unconditionally after the disabling special case; without this
+            // the storage stays "enabled" with the default 320 MB limit.
+            self.total_limit = limit;
             return;
         }
         if limit < self.total_bytes {

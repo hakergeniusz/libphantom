@@ -5,9 +5,10 @@
 // Port date: 2026-11-28
 //
 // Rust half of the T-0305 full-core differential. It mirrors the pinned
-// oracle-dump v1 screen-state contract byte for byte: real Terminal lifecycle,
+// oracle-dump screen-state contract byte for byte: real Terminal lifecycle,
 // vtStream replay, grid/scrollback cells, styles, cursor and kitty/hyperlink
-// state. No port/ source is edited; this is a new W3 harness file.
+// state. T-0191 bumps the contract to v2 (additive K record). This is a W3
+// harness file; no core body is invented here.
 
 use std::io::{self, Write};
 
@@ -255,7 +256,7 @@ fn emit(input: &[u8], out: &mut impl Write, rows: usize, cols: usize, scrollback
         }
     }
 
-    out.write_all(b"libphantom-screen-dump v1\n")?;
+    out.write_all(b"libphantom-screen-dump v2\n")?;
     writeln!(out, "input_sha256 {}", sha256_hex(replay))?;
     writeln!(out, "size {} {}", rows, cols)?;
     writeln!(
@@ -266,6 +267,32 @@ fn emit(input: &[u8], out: &mut impl Write, rows: usize, cols: usize, scrollback
         u8::from(terminal.modes.get(Mode::cursor_visible))
     )?;
     writeln!(out, "scrollback_len {}", history_lines.len())?;
+
+    // v2 contract (T-0191): the same additive K record the Zig oracle emits,
+    // read from the Screen's now-wired Kitty image storage. All v1 records
+    // above keep their exact bytes.
+    let kitty = &screen.kitty_images;
+    let temp_enabled = matches!(
+        kitty.image_limits.temporary_file,
+        phantom_vt::kitty::graphics_image::TemporaryFileLimit::Enabled { .. }
+    );
+    writeln!(
+        out,
+        "K {} {} {} {} {} {} {} {} {} {} {} {} {}",
+        u8::from(kitty.enabled()),
+        kitty.total_bytes,
+        kitty.total_limit,
+        kitty.images.len(),
+        kitty.placements.len(),
+        u8::from(kitty.loading.is_some()),
+        kitty.dirty,
+        kitty.generation,
+        kitty.next_image_id,
+        kitty.next_internal_placement_id,
+        u8::from(kitty.image_limits.file),
+        u8::from(kitty.image_limits.shared_memory),
+        u8::from(temp_enabled),
+    )?;
 
     let mut wrecs = Vec::new();
     let mut truns = Vec::new();

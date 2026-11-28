@@ -202,6 +202,9 @@ pub struct MemoryUsage {
 pub struct Screen {
     pub pages: crate::page::PageList,
     pub cursor: Cursor,
+    /// Upstream `Screen.kitty_images` (Screen.zig:78). Per-screen Kitty
+    /// graphics protocol storage: images, placements and the byte ledger.
+    pub kitty_images: crate::kitty::graphics_storage::ImageStorage,
 }
 
 impl Screen {
@@ -227,13 +230,21 @@ impl Screen {
             pins: Vec::new(),
             ..Default::default()
         };
+        // Upstream `Screen.init` (Screen.zig:348-356) installs the configured
+        // byte limit on the fresh storage. The loading-medium limits remain
+        // `Limits::direct()` until the `ScreenOptions` loading-limits seam lands.
+        let mut kitty_images = crate::kitty::graphics_storage::ImageStorage::default();
+        kitty_images.set_limit(opts.kitty_image_storage_limit);
         Ok(Screen {
             pages,
             cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false, ..Default::default() },
+            kitty_images,
         })
     }
     /// Upstream `Screen.deinit`; Rust's owned `Vec`s drop their memory, and
     /// the cursor holds no heap state in this incrementally ported body (D11).
+    /// Dropping `kitty_images` releases every image and placement (upstream
+    /// `ImageStorage.deinit`).
     pub fn deinit(self) {}
     /// Upstream `Screen.no_scrollback`: only `max_scrollback_bytes == 0`
     /// triggers it; `null` (unlimited) does not.
@@ -276,10 +287,24 @@ impl Screen {
         self.cursor.hyperlink_id = 0;
         self.cursor.semantic_content = body::SemanticContent::Output;
         self.cursor.semantic_content_clear_eol = false;
+        // Upstream `Screen.reset` (Screen.zig:464-480): rebuild the storage,
+        // carrying over the dirty counter, loading limits and byte limit so a
+        // renderer that saw the old storage observes a changed counter.
+        let image_limits = self.kitty_images.image_limits.clone();
+        let total_limit = self.kitty_images.total_limit;
+        let dirty = self.kitty_images.dirty;
+        self.kitty_images = crate::kitty::graphics_storage::ImageStorage {
+            dirty,
+            image_limits,
+            total_limit,
+            ..crate::kitty::graphics_storage::ImageStorage::default()
+        };
+        self.kitty_images.mark_dirty();
     }
     /// Upstream `Screen.clone` (Screen.zig:525) over the thin seam: deep-copy
     /// the page list and cursor. Style/hyperlink/history tables arrive with
-    /// the T-0167 widening.
+    /// the T-0167 widening. Upstream's cloned `Screen` omits `kitty_images`,
+    /// so the clone starts with a fresh default storage.
     pub fn clone(&self) -> Result<Screen, crate::page::AllocError> {
         Ok(Screen {
             pages: crate::page::PageList {
@@ -289,6 +314,7 @@ impl Screen {
                 ..Default::default()
             },
             cursor: self.cursor,
+            kitty_images: crate::kitty::graphics_storage::ImageStorage::default(),
         })
     }
     /// Upstream `Screen.cursorRight` (Screen.zig:840), narrow-cell path.
@@ -1137,5 +1163,99 @@ mod tests {
         s.setAttribute(SgrAttribute::Unset);
         assert_eq!(0, s.cursor.style_id);
         assert_eq!(0, style_count(&s));
+    }
+
+    // ---- T-0191: upstream tests for the wired Kitty storage state ----
+
+    // Upstream test: "Terminal: fullReset preserves kitty graphics limits"
+    // (Terminal.zig:18510). D11 stand-in: `Screen.reset` is the storage-reset
+    // path reached by `Terminal.fullReset`; the terminal wrapper is owned by
+    // another seam, so the assertions are made on the Screen directly.
+    #[test]
+    fn Screen_fullReset_preserves_kitty_graphics_limits() {
+        let temp_dir = b"/tmp/ghostty-kitty-images";
+        for total_limit in [1234usize, 0] {
+            let mut s = Screen::init(ScreenOptions {
+                cols: 10,
+                rows: 10,
+                ..ScreenOptions::default
+            })
+            .unwrap();
+            s.kitty_images.image_limits =
+                crate::kitty::graphics_image::Limits::all_with_temp_dir(temp_dir);
+            s.kitty_images.set_limit(total_limit);
+            s.reset();
+
+            assert_eq!(total_limit, s.kitty_images.total_limit);
+            assert!(s.kitty_images.image_limits.file);
+            assert!(s.kitty_images.image_limits.shared_memory);
+            match &s.kitty_images.image_limits.temporary_file {
+                crate::kitty::graphics_image::TemporaryFileLimit::Enabled { directory } => {
+                    assert_eq!(temp_dir, directory.as_slice());
+                }
+                crate::kitty::graphics_image::TemporaryFileLimit::Disabled => {
+                    panic!("temporary file medium was disabled by reset");
+                }
+            }
+        }
+    }
+
+    // Upstream test: "Terminal: fullReset changes kitty dirty"
+    // (Terminal.zig:18582). Same D11 stand-in as above.
+    #[test]
+    fn Screen_reset_changes_kitty_dirty() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 10,
+            rows: 10,
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        let dirty = s.kitty_images.dirty;
+        s.reset();
+        assert_ne!(dirty, s.kitty_images.dirty);
+    }
+
+    // Upstream `Screen.clone` (Screen.zig:651-660) builds its result without
+    // `kitty_images`, so the clone starts from the upstream default storage
+    // even when the source had been mutated.
+    #[test]
+    fn Screen_clone_starts_with_fresh_kitty_storage() {
+        let mut s = Screen::init(ScreenOptions {
+            cols: 10,
+            rows: 10,
+            kitty_image_storage_limit: 1234,
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        s.kitty_images.mark_mutated();
+        assert_eq!(1234, s.kitty_images.total_limit);
+        assert!(!s.kitty_images.images.is_empty() || s.kitty_images.dirty != 0);
+
+        let cloned = s.clone().unwrap();
+        assert!(cloned.kitty_images.images.is_empty());
+        assert!(cloned.kitty_images.placements.is_empty());
+        assert_eq!(0, cloned.kitty_images.dirty);
+        assert_eq!(0, cloned.kitty_images.generation);
+        assert_eq!(320 * 1000 * 1000, cloned.kitty_images.total_limit);
+    }
+
+    // Upstream `Screen.init` (Screen.zig:348-355) installs the configured
+    // storage limit; this is the state the v2 dump exposes as `K`.
+    #[test]
+    fn Screen_init_installs_kitty_storage_limit() {
+        let s = Screen::init(ScreenOptions {
+            cols: 10,
+            rows: 10,
+            kitty_image_storage_limit: 4096,
+            ..ScreenOptions::default
+        })
+        .unwrap();
+        assert_eq!(4096, s.kitty_images.total_limit);
+        assert!(s.kitty_images.enabled());
+        assert_eq!(0, s.kitty_images.total_bytes);
+        assert_eq!(0, s.kitty_images.images.len());
+        assert_eq!(0, s.kitty_images.placements.len());
+        assert_eq!(0, s.kitty_images.dirty);
+        assert_eq!(0, s.kitty_images.generation);
     }
 }

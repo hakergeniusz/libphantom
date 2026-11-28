@@ -5,7 +5,8 @@
 //
 // Oracle screen-state dumper for libphantom differential testing. The terminal
 // setup and stream drive mirror upstream's fuzz_stream.zig; the dump format is
-// documented in tools/README.md (v1 contract, owned by T-0005a).
+// documented in tools/README.md (v2 contract, T-0191 extends the T-0005a v1
+// records with one additive K record).
 
 const std = @import("std");
 const vt = @import("ghostty-vt");
@@ -286,7 +287,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer dump.deinit();
     const w = &dump.writer;
 
-    try w.writeAll("libphantom-screen-dump v1\n");
+    try w.writeAll("libphantom-screen-dump v2\n");
     try w.print("input_sha256 {s}\n", .{&std.fmt.bytesToHex(digest, .lower)});
     try w.print("size {d} {d}\n", .{ rows, cols });
     try w.print("cursor {d} {d} {d}\n", .{
@@ -295,6 +296,32 @@ pub fn main(init: std.process.Init.Minimal) !void {
         @intFromBool(terminal.modes.get(.cursor_visible)),
     });
     try w.print("scrollback_len {d}\n", .{history_roots.items.len});
+
+    // v2 contract (T-0191): one additive K record exposing the upstream
+    // `Screen.kitty_images` state. All v1 records keep their exact bytes.
+    const kitty = &terminal.screens.active.kitty_images;
+    const temp_enabled: bool = switch (kitty.image_limits.temporary_file) {
+        .enabled => true,
+        .disabled => false,
+    };
+    try w.print(
+        "K {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d} {d}\n",
+        .{
+            @intFromBool(kitty.enabled()),
+            kitty.total_bytes,
+            kitty.total_limit,
+            kitty.images.count(),
+            kitty.placements.count(),
+            @intFromBool(kitty.loading != null),
+            kitty.dirty,
+            kitty.generation,
+            kitty.next_image_id,
+            kitty.next_internal_placement_id,
+            @intFromBool(kitty.image_limits.file),
+            @intFromBool(kitty.image_limits.shared_memory),
+            @intFromBool(temp_enabled),
+        },
+    );
 
     for (history_roots.items, 0..) |row_pin, line| {
         try emitLine(alloc, w, row_pin, AREA_S, line, &wrecs, &truns);

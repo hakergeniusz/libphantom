@@ -1938,6 +1938,9 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             pending_wrap: false,
             ..Default::default()
         },
+        // T-0191: targeted field addition only; the fallback keeps the
+        // upstream default storage (Screen.zig:78, Init at :348).
+        kitty_images: crate::kitty::graphics_storage::ImageStorage::default(),
     })
 }
 

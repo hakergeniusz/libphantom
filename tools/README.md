@@ -128,19 +128,23 @@ for the same seed. Snapshot `.hex` files under `src/terminal/snapshot/testdata`
 are serialized state, not input byte streams, and are intentionally excluded.
 `src/synthetic` is read as a description only; no Zig is imported or executed.
 
-## Screen-state dump format (contract for tools/diff-dump.py)
+## Screen-state dump format (v2 contract; extends v1)
 
 Both cores (upstream Zig oracle and Rust `phantom-vt`) must emit **the same
-bytes** for the same input stream and terminal size. Format v1 is plain ASCII,
+bytes** for the same input stream and terminal size. Format v2 is plain ASCII,
 LF line endings, a trailing LF, no timestamps, no paths, no locale-dependent
-formatting, and decimal integers without leading zeros.
+formatting, and decimal integers without leading zeros. v2 is strictly
+additive over v1: every v1 record below keeps its exact bytes and position;
+only the header version changes and one `K` record is inserted after
+`scrollback_len` (T-0191, fuzz blocker B6).
 
 ```
-libphantom-screen-dump v1
+libphantom-screen-dump v2
 input_sha256 <64 lowercase hex of the replayed input bytes>
 size <rows> <cols>
 cursor <row> <col> <visible:0|1>
 scrollback_len <n>
+K <enabled> <total_bytes> <total_limit> <images> <placements> <loading> <dirty> <generation> <next_image_id> <next_internal_placement_id> <limits_file> <limits_shm> <limits_temp>
 S <line> <cells>                         # n lines, oldest first
 G <row> <cells>                          # exactly rows lines, 0-based top-down
 W <area> <line> <col> <width>            # only cells whose width != 1
@@ -167,7 +171,23 @@ Rules:
   `bold,dim,italic,underline,blink,reverse,hidden,strikethrough`, or `none`.
   `link` is `none` or `id:<sha256 of the URI bytes>` (hash avoids URI escaping
   ambiguity). `T` runs are emitted for every cell, including default styles.
-- Header and `END` are always present; there are no blank or comment lines.
+- `K` is emitted exactly once by both cores, immediately after
+  `scrollback_len`. It exposes `Screen.kitty_images` (upstream
+  `src/terminal/Screen.zig:78`): `enabled` is `0|1` from
+  `ImageStorage.enabled()`; `total_bytes` and `total_limit` are the byte
+  ledger and limit; `images` and `placements` are map counts; `loading` is
+  `0|1` for an in-progress chunked load; `dirty` is the change counter;
+  `generation` is the content-mutation stamp; `next_image_id` and
+  `next_internal_placement_id` are the allocators; and the last three fields
+  are `0|1` for the `Limits` media flags `file`, `shared_memory` and
+  `temporary_file` (the temp directory path is not emitted because it is a
+  container path, not terminal state). Values are decimal, unsigned, and
+  unmodified: no leniency, canonicalization or omission is applied. Because
+  `generation` comes from a process-global counter, each dump is from a fresh
+  dumper process.
+- Header (`v2`) and `END` are always present; there are no blank or comment
+  lines. An empty storage still emits a `K` record (all zeros except the
+  configured limit, allocator start and media flags).
 
 Suggested driver interface for `diff-dump.py` (another card owns the file):
 
@@ -184,9 +204,14 @@ section is the stable format contract, not a claim that dumps exist yet.
 
 ## Diff dumper (T-0005b)
 
-`tools/diff-dump.py` implements the contract above (uv/Python 3.11+, stdlib
-only). It drives a core-specific dumper, verifies the v1 header/size/hash, and
-compares two dumps byte-for-byte. It never edits a core or rewrites the dump.
+`tools/diff-dump.py` implements the v1 subset of the contract above
+(uv/Python 3.11+, stdlib only). It drives a core-specific dumper, verifies the
+v1 header/size/hash, and compares two dumps byte-for-byte. It never edits a
+core or rewrites the dump. T-0191 did **not** change this comparator: it still
+gates on the `v1` header, so the v2 dumps emitted by both cores need a separate
+orchestrator card to teach `diff-dump.py` the v2 header and `K` record without
+weakening the byte-for-byte comparison. The full-core harness
+(`tools/full-core-fuzz.py`) compares raw dumps directly and needs no change.
 
 ### Oracle dump driver
 
