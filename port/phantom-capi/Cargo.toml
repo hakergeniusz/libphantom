@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors (MIT). Upstream pin c4b980bff796ec248a395241593779c5bfa08a29.
+[package]
+name = "phantom-capi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "libghostty-vt C ABI packaging for the libphantom Rust port"
+
+[lib]
+name = "phantom_capi"
+path = "src/lib.rs"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+phantom-vt = { path = "../phantom-vt" }
+phantom-util = { path = "../phantom-util" }

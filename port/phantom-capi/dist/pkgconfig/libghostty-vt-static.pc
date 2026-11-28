@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 libphantom contributors (MIT)
+# Upstream: src/build/GhosttyPkgConfig.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+# Port date: 2026-11-28
+
+prefix=${pcfiledir}/../..
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: libghostty-vt-static
+Description: libghostty-vt static C ABI provided by the libphantom Rust port
+Version: 1.0.3-dev
+URL: https://github.com/ghostty-org/ghostty
+Cflags: -I${includedir} -DGHOSTTY_STATIC
+Libs: -L${libdir} -lphantom_capi -lpthread -ldl -lm

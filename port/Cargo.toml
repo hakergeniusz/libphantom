@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "phantom-util",
     "phantom-vt",
+    "phantom-capi",
     "phantom-termio",
     "phantom-core",
     "phantom-app",
