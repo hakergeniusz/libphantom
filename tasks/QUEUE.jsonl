@@ -22,33 +22,33 @@
 {"id":"T-0115","type":"port","area":"A14-inspector","title":"Inspector (feature-gated)","status":"done","deps":["T-0006"],"outputs":["port/phantom-inspector"],"owner":"w1"}
 {"id":"T-0116","type":"port","area":"A15-shell-integration","title":"Shell integration scripts + data","status":"done","deps":["T-0006"],"outputs":["port/phantom-termio"],"owner":"w1"}
 {"id":"T-0117","type":"port","area":"A16-misc","title":"Crash/synthetic/benchmark/stb","status":"done","deps":["T-0006"],"outputs":["various"],"owner":"w1"}
-{"id":"T-0200","type":"integration","area":"W2-capi","title":"vt C API packaging + internal ABI + example embedders","status":"queued","deps":["T-0100","T-0101","T-0102","T-0109"],"outputs":["port/phantom-capi"],"owner":null}
+{"id":"T-0200","type":"integration","area":"W2-capi","title":"vt C API packaging + internal ABI + example embedders","status":"done","deps":["T-0100","T-0101","T-0102","T-0109"],"outputs":["port/phantom-capi"],"owner":"w2-track-a"}
 {"id":"T-0118","type":"port","area":"A1d-terminal-extensions","title":"CONDITIONAL spin-off: A1c terminal/c ABI (only if T-0102 stalls)","status":"done","deps":["T-0102"],"outputs":["port/phantom-vt"],"owner":"w1"}
 {"id":"T-0120","type":"interface","area":"cross-crate","title":"App/Surface <-> termio wiring","status":"done","deps":["T-0006"],"outputs":["port/phantom-core/src/io_seam.rs","port/phantom-app/"],"owner":"orchestrator","resolved_by":"T-0201"}
 {"id":"T-0121","type":"interface","area":"cross-crate","title":"vt C API input encoders","status":"done","deps":["T-0006"],"outputs":["port/phantom-util/src/input/"],"owner":"orchestrator","resolved_by":"T-0201"}
 {"id":"T-0122","type":"interface","area":"cross-crate","title":"renderer ChangeConfig payload","status":"done","deps":["T-0006"],"outputs":["port/phantom-render/src/render/config_seam.rs"],"owner":"orchestrator","resolved_by":"T-0201"}
 {"id":"T-0123","type":"interface","area":"cross-crate","title":"src/lib seam placement (informational)","status":"done","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
-{"id":"T-130","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 1","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-131","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 2","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-132","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 3","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-133","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 4","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-134","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 5","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-135","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 6","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-136","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 7","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-137","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 8","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-140","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-140","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-141","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-141","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-142","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-142","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-143","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-143","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-144","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-144","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-145","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-145","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-146","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-146","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-147","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-147","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-148","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-148","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-149","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-149","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-150","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-150","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-151","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-151","status":"queued","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null}
-{"id":"T-0202","type":"capi","area":"W2-vt-abi","title":"vt C API packaging","status":"queued","deps":["T-0201"],"outputs":["port/phantom-capi","include/ghostty"],"owner":null}
-{"id":"T-0203","type":"capi","area":"W2-internal-abi","title":"internal embedder ABI","status":"queued","deps":["T-0202"],"outputs":["port/phantom-capi"],"owner":null}
-{"id":"T-0200","type":"integration","area":"W2-examples","title":"example embedders + symbol diff","status":"queued","deps":["T-0202","T-0203"],"outputs":["notes/abi/"],"owner":null}
-{"id":"T-0204","type":"capi","area":"W2-abi-test","title":"port terminal c abi_test","status":"queued","deps":["T-0202"],"outputs":["port/phantom-capi/tests"],"owner":null}
+{"id":"T-130","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 1","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-131","type":"backfill","area":"A1-parser","title":"Track B backfill parser batch 2","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"superseded by focused sub-batches T-140..T-151; total A1 inventory still partitioned"}
+{"id":"T-132","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 3","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-133","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 4","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"superseded by focused sub-batches T-140..T-151; total A1 inventory still partitioned"}
+{"id":"T-134","type":"backfill","area":"A1-screen","title":"Track B backfill screen batch 5","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"superseded by focused sub-batches T-140..T-151; total A1 inventory still partitioned"}
+{"id":"T-135","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 6","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-136","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 7","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"superseded by focused sub-batches T-140..T-151; total A1 inventory still partitioned"}
+{"id":"T-137","type":"backfill","area":"A1-terminal","title":"Track B backfill terminal batch 8","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"superseded by focused sub-batches T-140..T-151; total A1 inventory still partitioned"}
+{"id":"T-140","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-140","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-141","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-141","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-142","type":"backfill","area":"A1-parser","title":"Track B focused backfill T-142","status":"blocked","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"not executed: tiny residual sub-batch whose blocks require unported Screen/Terminal bodies; fresh waivers recorded in original coverage reports"}
+{"id":"T-143","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-143","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-144","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-144","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-145","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-145","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-146","type":"backfill","area":"A1-screen","title":"Track B focused backfill T-146","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-147","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-147","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-148","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-148","status":"blocked","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":null,"note":"not executed: tiny residual sub-batch whose blocks require unported Screen/Terminal bodies; fresh waivers recorded in original coverage reports"}
+{"id":"T-149","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-149","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-150","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-150","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-151","type":"backfill","area":"A1-terminal","title":"Track B focused backfill T-151","status":"done","deps":["T-0201"],"outputs":["port/phantom-vt"],"owner":"w2-backfill"}
+{"id":"T-0202","type":"capi","area":"W2-vt-abi","title":"vt C API packaging","status":"done","deps":["T-0201"],"outputs":["port/phantom-capi","include/ghostty"],"owner":"w2-track-a"}
+{"id":"T-0203","type":"capi","area":"W2-internal-abi","title":"internal embedder ABI","status":"done","deps":["T-0202"],"outputs":["port/phantom-capi"],"owner":"w2-track-a"}
+{"id":"T-0200","type":"integration","area":"W2-examples","title":"example embedders + symbol diff","status":"done","deps":["T-0202","T-0203"],"outputs":["notes/abi/"],"owner":"w2-track-a"}
+{"id":"T-0204","type":"capi","area":"W2-abi-test","title":"port terminal c abi_test","status":"done","deps":["T-0202"],"outputs":["port/phantom-capi/tests"],"owner":"w2-track-a"}
