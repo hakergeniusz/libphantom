@@ -106,3 +106,8 @@
 {"id":"T-0197","type":"interface","area":"W35","title":"dump v2 comparator + KITTY bucket","status":"done","deps":["T-0191"],"outputs":["tools/"],"owner":"w35"}
 {"id":"T-0320","type":"decomposition","area":"W4","title":"decompose T-0310 residuals","status":"queued","deps":[],"outputs":["notes/parity/t0310-decomposition.md"],"owner":null}
 {"id":"T-0321","type":"decomposition","area":"W4","title":"decompose B2 remainder","status":"queued","deps":[],"outputs":["notes/coverage/shortfall.md","notes/coverage/second-ledger.md"],"owner":null}
+{"id":"T-0322","type":"w4","area":"W4-B2","title":"non-terminal allocator fault rows","status":"queued","deps":["T-0195"],"outputs":[],"owner":null}
+{"id":"T-0323","type":"w4","area":"W4-B2","title":"terminal allocator fault rows","status":"queued","deps":["T-0192","T-0193","T-0194"],"outputs":[],"owner":null}
+{"id":"T-0324","type":"w4","area":"W4-B2","title":"semantic_failure rows","status":"queued","deps":["T-0192","T-0194"],"outputs":[],"owner":null}
+{"id":"T-0325","type":"w4","area":"W4-B2","title":"DECRQSS lifetime rows","status":"queued","deps":["T-0192","T-0194","T-0324"],"outputs":[],"owner":null}
+{"id":"T-0326","type":"w4","area":"W4-B2","title":"persistent parser rows","status":"queued","deps":["T-0177","T-0192","T-0197"],"outputs":[],"owner":null}
