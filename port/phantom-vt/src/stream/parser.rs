@@ -517,6 +517,8 @@ mod tests {
     #[test]
     fn osc_112_incomplete_sequence() {
         let mut p = Parser::init();
+        // upstream test: p.osc_parser.alloc = std.testing.allocator;
+        p.osc_parser.alloc = true;
         for c in [0x1B, b']', b'1', b'1', b'2'] { let _ = p.next(c); }
         let a = p.next(0x07);
         assert_eq!(p.state, ParserState::Ground);
@@ -532,6 +534,8 @@ mod tests {
     #[test]
     fn osc_104_empty() {
         let mut p = Parser::init();
+        // upstream test: p.osc_parser.alloc = std.testing.allocator;
+        p.osc_parser.alloc = true;
         for c in [0x1B, b']', b'1', b'0', b'4'] { let _ = p.next(c); }
         let a = p.next(0x07);
         assert_eq!(tag(&a[0]), "osc_dispatch");
@@ -546,6 +550,8 @@ mod tests {
     #[test]
     fn osc_105_empty() {
         let mut p = Parser::init();
+        // upstream test: p.osc_parser.alloc = std.testing.allocator;
+        p.osc_parser.alloc = true;
         for c in b"\x1b]105" { let _ = p.next(*c); }
         let a = p.next(0x07);
         if let Some(ParserAction::OscDispatch(crate::osc::Command::ColorOperation(op))) = &a[0] {

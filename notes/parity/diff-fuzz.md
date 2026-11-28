@@ -298,3 +298,24 @@ OSC command dispatch decisions and are explicitly listed above as requiring the
 unported OSC/Terminal/Screen bodies. No parser state, CSI/ESC/DCS/APC payload,
 width, or encoder probe diverged. This is *not* a full screen-state parity
 claim: that gate remains blocked until the Rust `Terminal`/`Screen` bodies land.
+
+## 8. T-0170 re-run: the 33 skipped inputs are no longer skipped
+
+Update 2026-11-28 (T-0170). All 33 inputs in section 6 were re-run after the OSC
+payload dispatch bodies were completed in `port/phantom-vt/src/stream/osc_parser.rs`
+(no seam changes; see `notes/coverage/T-0170.md`). The Rust dumper was rebuilt
+under `tasks/build.lock` with the fallback target dir and the same batch command
+was repeated:
+
+```
+nice -n 19 ionice -c 3 tools/surface-fuzz.py --per-set-limit 40 --max-bytes 8192 --out /var/cache/zstd5/t0170-results
+```
+
+exit **0**; `results.json` summary:
+`{"UNEXPLAINED": 0, "identical": 251, "osc-command-divergence": 0}`.
+
+All 33 previously skipped shas now appear with `class=identical` and
+`identical=true`; the section 6 table is retained as the historical T-0300
+record, not as a current skip list. Current claim: **251/251 inputs compared,
+zero unexplained diffs, zero skips** on the implemented surface. Full-screen
+`Terminal`/`Screen` parity remains outside this surface, as stated in section 7.
