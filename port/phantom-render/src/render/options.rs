@@ -14,8 +14,13 @@ pub struct Options {
 }
 
 /// The renderer-side derived configuration. Upstream's `Renderer.DerivedConfig`
-/// is built from the app `Config`; the payload wiring is T-0122.
+/// (`generic.zig:585-639`) copies config fields into renderer-owned, plain-Rust
+/// values so no `Config` pointer outlives a reload. The subset here is the
+/// fields the W0 config seam exposes; T-0122 derives all of them per reload.
 #[derive(Debug, Clone, Copy)]
 pub struct DerivedConfig {
     pub antialiasing: bool,
+    pub font_thicken: bool,
+    pub background_opacity: f64,
+    pub padding: super::Padding,
 }

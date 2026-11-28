@@ -5,6 +5,7 @@ members = [
     "phantom-vt",
     "phantom-termio",
     "phantom-core",
+    "phantom-app",
     "phantom-font",
     "phantom-render",
     "phantom-os",

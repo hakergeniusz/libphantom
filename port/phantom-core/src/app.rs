@@ -96,13 +96,19 @@ pub struct App<'a> {
     pub font_grid_set: Option<phantom_font::SharedGridSet>,
     /// App-scoped render device (shared by all surface renderers).
     pub device: Option<*mut phantom_render::render::Device>,
+    /// T-0120: injected IO-adapter factory. `addSurface` calls it so every
+    /// surface owns its Termio (upstream `Surface.zig:134-135`, `App.zig:199-218`).
+    pub io_factory: Option<crate::io_seam::IoSeamFactory>,
 }
 
 impl<'a> App<'a> {
     /// Mirrors upstream `App.create` (App.zig:80-111). The font/renderer
     /// warmup threads are gated by comptime `@hasDecl` upstream; the Rust seams
     /// expose no `warmup`, so those branches are absent here.
-    pub fn create(alloc: phantom_util::Allocator) -> Result<&'static mut App<'static>, CreateError> {
+    pub fn create(
+        alloc: phantom_util::Allocator,
+        io_factory: Option<crate::io_seam::IoSeamFactory>,
+    ) -> Result<&'static mut App<'static>, CreateError> {
         let app: Box<App<'static>> = Box::new(App {
             surfaces: Vec::new(),
             mailbox: Mailbox { queue: Vec::new() },
@@ -116,12 +122,17 @@ impl<'a> App<'a> {
             alloc,
             font_grid_set: None,
             device: None,
+            io_factory,
         });
         Ok(Box::leak(app))
     }
 
     /// Mirrors upstream `App.init` (App.zig:119-134).
-    pub fn init(&mut self, alloc: phantom_util::Allocator) -> Result<(), CreateError> {
+    pub fn init(
+        &mut self,
+        alloc: phantom_util::Allocator,
+        io_factory: Option<crate::io_seam::IoSeamFactory>,
+    ) -> Result<(), CreateError> {
         self.alloc = alloc;
         self.surfaces.clear();
         self.mailbox = Mailbox { queue: Vec::new() };
@@ -132,6 +143,7 @@ impl<'a> App<'a> {
         self.last_notification_digest = 0;
         self.font_grid_set = None;
         self.device = None;
+        self.io_factory = io_factory;
         Ok(())
     }
 
@@ -189,6 +201,11 @@ impl<'a> App<'a> {
 
     /// Mirrors upstream `App.addSurface` (App.zig:199-218).
     pub fn addSurface(&mut self, surface: &'a mut crate::surface::Surface) -> Result<(), CreateError> {
+        // Upstream hands each surface its own IO; the seam factory is the
+        // acyclic way to do that (phantom-core never names phantom-termio).
+        if let Some(factory) = self.io_factory.as_ref() {
+            surface.io = Some(factory());
+        }
         self.surfaces.push(surface);
         self.first = false;
         Ok(())
@@ -430,6 +447,7 @@ mod tests {
             alloc: phantom_util::Allocator,
             font_grid_set: None,
             device: None,
+            io_factory: None,
         };
         assert_eq!(app.mailbox.push(Message::Quit), 1);
         assert_eq!(app.mailbox.push(Message::OpenConfig(OpenConfig::OsOpen)), 2);
@@ -454,6 +472,7 @@ mod tests {
             alloc: phantom_util::Allocator,
             font_grid_set: None,
             device: None,
+            io_factory: None,
         };
         app.focusEvent(true);
         assert!(app.focused);

@@ -956,6 +956,38 @@ pub fn changed(old: &Config, new: &Config, key: Key) -> bool {
     old.changed(new, key)
 }
 
+// T-0122: implement the renderer's config source in the crate that owns
+// `Config`. `phantom-render` stays free of any `phantom-core` dependency.
+impl phantom_render::render::RendererConfigSource for Config {
+    fn thread_derived(&self) -> phantom_render::render::thread::DerivedConfig {
+        // Upstream `Thread.zig:106-110` reads `scrollback-compression`; the W0
+        // config seam does not expose it, so the upstream default is used.
+        phantom_render::render::thread::DerivedConfig { scrollback_compression: false }
+    }
+
+    fn impl_derived(
+        &self,
+    ) -> std::result::Result<
+        phantom_render::render::options::DerivedConfig,
+        phantom_render::render::Error,
+    > {
+        // Translation of upstream `renderer/generic.zig:627-...`: copy plain
+        // values out of Config into renderer-owned storage. Never share the
+        // Config pointer across a reload (generic.zig:585-587).
+        Ok(phantom_render::render::options::DerivedConfig {
+            antialiasing: false,
+            font_thicken: self.font_thicken,
+            background_opacity: self.background_opacity,
+            padding: phantom_render::Padding {
+                top: self.window_padding.top_left,
+                left: self.window_padding.top_left,
+                bottom: self.window_padding.bottom_right,
+                right: self.window_padding.bottom_right,
+            },
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

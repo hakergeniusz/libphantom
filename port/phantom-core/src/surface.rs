@@ -56,6 +56,28 @@ pub enum Error {
     Render,
 }
 
+impl From<crate::io_seam::IoError> for Error {
+    fn from(err: crate::io_seam::IoError) -> Self {
+        match err {
+            crate::io_seam::IoError::OutOfMemory => Error::OutOfMemory,
+            crate::io_seam::IoError::Io | crate::io_seam::IoError::InvalidConfig => Error::Render,
+        }
+    }
+}
+
+/// Build the renderer size used at surface init (upstream `Surface.zig` derives
+/// it from the apprt window size; the W0 seam uses a 10x20 cell).
+fn render_size(cols: u16, rows: u16) -> phantom_render::Size {
+    phantom_render::Size {
+        screen: phantom_render::ScreenSize {
+            width: cols as u32 * 10,
+            height: rows as u32 * 20,
+        },
+        cell: phantom_render::CellSize { width: 10, height: 20 },
+        padding: phantom_render::Padding::default(),
+    }
+}
+
 /// Mirrors upstream `Surface.DerivedConfig` (Surface.zig:303-359). Only fields
 /// that exist in the T-0107 config seam are derived here; the remaining fields
 /// are documented cut seams rather than invented values.
@@ -142,6 +164,12 @@ pub struct Surface {
     /// Upstream `size: rendererpkg.Size`; the render seam carries cols/rows.
     pub cols: u16,
     pub rows: u16,
+    /// T-0120: the IO side of the surface. Upstream owns `io`/`io_thread`
+    /// directly (Surface.zig:134-135); the crate cycle is cut by injection.
+    pub io: Option<Box<dyn crate::io_seam::IoSeam>>,
+    /// T-0122: renderer-thread mailbox (upstream `renderer_thread.mailbox`).
+    /// `ChangeConfig` is pushed here before the IO config message.
+    pub renderer_mailbox: Vec<phantom_render::Message>,
 }
 
 impl Surface {
@@ -169,11 +197,25 @@ impl Surface {
         self.closed = false;
         self.cols = 80;
         self.rows = 24;
+        self.renderer_mailbox.clear();
+
+        // Upstream Surface.zig:608-721 (Thread.init, Exec/Mailbox/Termio init)
+        // then :754-767 (thread spawn). The injected adapter owns those types.
+        if let Some(io) = self.io.as_mut() {
+            io.init(config, render_size(self.cols, self.rows))?;
+            io.spawn_threads()?;
+        }
         Ok(())
     }
 
-    /// Mirrors upstream `Surface.deinit`.
-    pub fn deinit(&mut self) {}
+    /// Mirrors upstream `Surface.deinit`: stop the IO thread, then release it.
+    pub fn deinit(&mut self) {
+        if let Some(io) = self.io.as_mut() {
+            io.wake();
+            io.deinit();
+        }
+        self.io = None;
+    }
 
     /// Mirrors upstream `Surface.close`: notify the runtime via the mailbox.
     pub fn close(&mut self) {
@@ -217,12 +259,53 @@ impl Surface {
         Ok(())
     }
 
-    /// Mirrors upstream `Surface.updateConfig`.
+    /// Mirrors upstream `Surface.queueIo` (Surface.zig:895-920). The readonly
+    /// write filter stays here; only `io.queue` crosses the seam.
+    pub fn queue_io(
+        &mut self,
+        msg: crate::io_seam::IoMessage,
+        mutex: crate::io_seam::MutexState,
+    ) -> Result<(), Error> {
+        if self.readonly && msg.is_write() {
+            return Ok(());
+        }
+        if let Some(io) = self.io.as_mut() {
+            io.queue(msg, mutex);
+        }
+        Ok(())
+    }
+
+    /// Convenience wrapper for surface-originated PTY writes.
+    pub fn queue_write(&mut self, data: &[u8]) -> Result<(), Error> {
+        self.queue_io(
+            crate::io_seam::IoMessage::write_req(data),
+            crate::io_seam::MutexState::Unlocked,
+        )
+    }
+
+    /// Mirrors upstream `Surface.updateConfig` (Surface.zig:1872-1892). The
+    /// renderer `ChangeConfig` snapshot is pushed BEFORE the IO config message;
+    /// both are derived fresh on every reload (no shared Config pointer).
     pub fn updateConfig(&mut self, config: &crate::config::Config) -> Result<(), Error> {
         self.config = config.clone();
         self.derived_config = DerivedConfig::init(self.alloc.clone(), config)?;
+
+        // Surface.zig:1874-1881: renderer config message first.
+        let render_msg = phantom_render::Message::init_change_config(config)
+            .map_err(|_| Error::Render)?;
+        self.renderer_mailbox.push(render_msg);
+
+        // Surface.zig:1882-1887: termio config message second.
+        if let Some(io) = self.io.as_mut() {
+            io.change_config(config)?;
+        }
+        self.queueRender();
         Ok(())
     }
+
+    /// Upstream `Surface.queueRender` (Surface.zig:1890). The render thread is
+    /// a separate seam; the push-order guarantee above is what this card owns.
+    pub fn queueRender(&mut self) {}
 
     /// Mirrors upstream `Surface.dumpText`. The terminal cell accessors are a
     /// T-0101 seam, so the viewport is returned with an empty buffer.

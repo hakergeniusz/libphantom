@@ -35,53 +35,80 @@ pub use terminal::{
 };
 
 /// Targeted input encoders are part of the vt public API (`lib_vt.zig:123-161`).
-/// The full `input` area lives in `phantom-core::input`; cross-crate wiring of
-/// the re-export is deferred to an orchestrator card (see notes/T-0006.md).
+/// T-0121 moved the pure encoders to `phantom_util::input`; the same public
+/// names are re-exported here so the vt C ABI has a single source of truth.
 pub mod input {
-    pub const max_focus_encode_size: usize = 3;
-    pub const max_paste_frame_size: usize = 4096;
+    pub use phantom_util::input::{
+        key::{Key, KeyEvent},
+        key_encode::{self, Error as PasteError},
+        key_mods::Mods as KeyMods,
+        mouse::{Action as MouseAction, Button as MouseButton},
+        paste::{self, is_safe as isSafePaste},
+        Action,
+    };
 
+    /// Upstream `focus.max_encode_size` (vt-owned, not an input encoder).
+    pub const max_focus_encode_size: usize = 3;
+    /// Upstream `input/paste.zig:max_frame_size`.
+    pub const max_paste_frame_size: usize = paste::MAX_FRAME_SIZE;
+
+    /// Upstream `terminal.focus.Event`.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum FocusEvent {
         Focused,
         Unfocused,
     }
-    pub struct Key {
-        pub code: u32,
-    }
-    pub struct KeyEvent {
-        pub key: Key,
-    }
-    pub struct KeyMods {
-        pub bits: u16,
-    }
-    pub struct MouseAction {
-        pub kind: u8,
-    }
-    pub struct MouseButton {
-        pub kind: u8,
-    }
 
+    /// Encode a focus event (upstream `focus.encode`). Bytes are unchanged from
+    /// the T-0006 stub contract; the encoder itself is vt-owned.
     pub fn encodeFocus(event: FocusEvent, buf: &mut [u8]) -> usize {
-        todo!()
-    }
-    pub fn isSafePaste(bytes: &[u8]) -> bool {
-        todo!()
-    }
-    pub fn encodePaste(bytes: &[u8], buf: &mut [u8]) -> Result<usize, PasteError> {
-        todo!()
-    }
-    pub fn encodeKey(event: &KeyEvent, buf: &mut [u8]) -> Result<usize, PasteError> {
-        todo!()
-    }
-    pub fn encodeMouse(action: MouseAction, button: MouseButton, buf: &mut [u8]) -> usize {
-        todo!()
+        let bytes: &[u8] = match event {
+            FocusEvent::Focused => b"\x1b[I",
+            FocusEvent::Unfocused => b"\x1b[O",
+        };
+        let n = bytes.len().min(buf.len());
+        buf[..n].copy_from_slice(&bytes[..n]);
+        n
     }
 
-    /// Mirrors `input/paste.zig:Error` / `input/key_encode.zig` error set.
-    #[derive(Debug)]
-    pub enum PasteError {
-        InvalidUtf8,
-        NoSpaceLeft,
+    /// Encode paste data (upstream `input/paste.zig:encode`).
+    pub fn encodePaste(bytes: &[u8], buf: &mut [u8]) -> Result<usize, PasteError> {
+        let out = paste::encode(bytes, paste::Options { bracketed: false })
+            .map_err(|_| PasteError::InvalidInput)?;
+        let n = out.len().min(buf.len());
+        buf[..n].copy_from_slice(&out[..n]);
+        Ok(n)
+    }
+
+    /// Encode a key event (upstream `input/key_encode.zig:encode`).
+    pub fn encodeKey(event: &KeyEvent, buf: &mut [u8]) -> Result<usize, PasteError> {
+        let mut out = Vec::new();
+        key_encode::encode(&mut out, event, key_encode::Options::default())?;
+        let n = out.len().min(buf.len());
+        buf[..n].copy_from_slice(&out[..n]);
+        Ok(n)
+    }
+
+    /// Encode a mouse event (upstream `input/mouse_encode.zig:encode`).
+    pub fn encodeMouse(action: MouseAction, button: MouseButton, buf: &mut [u8]) -> usize {
+        use phantom_util::input::mouse_encode as me;
+        let size = me::Size {
+            screen: me::ScreenSize { width: 1000, height: 1000 },
+            cell: me::CellSize { width: 1, height: 1 },
+            padding: me::Padding::default(),
+        };
+        let mut opts = me::Options::new(me::MouseEvent::Any, me::MouseFormat::Sgr, size);
+        let event = me::Event {
+            action,
+            button: Some(button),
+            mods: phantom_util::input::Mods::default(),
+            pos: me::Pos::default(),
+        };
+        let mut out = Vec::new();
+        me::encode(&mut out, event, &mut opts);
+        let n = out.len().min(buf.len());
+        buf[..n].copy_from_slice(&out[..n]);
+        n
     }
 }
 

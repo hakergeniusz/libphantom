@@ -12,6 +12,7 @@
 
 pub mod datastruct;
 pub mod extra;
+pub mod input;
 pub mod libseam;
 pub mod util;
 

@@ -5,9 +5,14 @@
 
 use super::Message;
 
-/// Thread-side derived configuration (upstream `Thread.DerivedConfig`).
+/// Thread-side derived configuration (upstream `Thread.DerivedConfig`,
+/// `Thread.zig:103-111`). The sole upstream field is
+/// `scrollback-compression`; the W0 config seam does not expose it yet, so the
+/// T-0122 source sets the upstream default explicitly.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DerivedConfig {}
+pub struct DerivedConfig {
+    pub scrollback_compression: bool,
+}
 
 impl DerivedConfig {
     pub fn init() -> Self { Self::default() }

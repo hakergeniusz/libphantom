@@ -1,0 +1,15 @@
+[package]
+name = "phantom-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+# T-0120 integration crate: the only place that names BOTH phantom-core and
+# phantom-termio. Keeps core -> termio acyclic while owning the real
+# Termio/Thread/Exec/Mailbox assembly (upstream Surface.zig:661-767).
+[dependencies]
+phantom-util = { path = "../phantom-util" }
+phantom-vt = { path = "../phantom-vt" }
+phantom-core = { path = "../phantom-core" }
+phantom-termio = { path = "../phantom-termio" }
+phantom-render = { path = "../phantom-render" }

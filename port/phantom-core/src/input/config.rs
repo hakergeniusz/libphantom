@@ -2,15 +2,8 @@
 // Copyright (c) 2026 libphantom contributors (MIT)
 // Upstream: src/input/config.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
-//! Input configuration types (upstream/src/input/config.zig).
+//! T-0121: moved verbatim to `phantom_util::input::config`. This module
+//! re-exports the single source of truth so `phantom_core::input::config`
+//! paths and the 1:1 tests keep their original home in the app crate.
 
-/// Determines the macOS option key behavior (upstream `OptionAsAlt`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[repr(i32)]
-pub enum OptionAsAlt {
-    #[default]
-    False = 0,
-    True = 1,
-    Left = 2,
-    Right = 3,
-}
+pub use phantom_util::input::config::*;

@@ -12,4 +12,7 @@
 pub mod app;
 pub mod config;
 pub mod input;
+pub mod io_seam;
 pub mod surface;
+
+pub use io_seam::{IoError, IoMessage, IoSeam, IoSeamFactory, MutexState};

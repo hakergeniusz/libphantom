@@ -34,14 +34,9 @@ pub use key_mods::Mods;
 pub use mouse::{Action as MouseAction, Button as MouseButton, ButtonState as MouseButtonState};
 pub use mouse::{Momentum as MouseMomentum, PressureStage as MousePressureStage, ScrollMods};
 
-/// Input action (upstream `key.Action`, backed by a C int).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub enum Action {
-    Release = 0,
-    Press = 1,
-    Repeat = 2,
-}
+/// Input action (upstream `key.Action`, backed by a C int). T-0121 moved the
+/// pure type to `phantom_util::input`; the app-facing wrappers stay here.
+pub use phantom_util::input::Action;
 
 /// Which encoding format to use (seam-level convenience wrapper).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

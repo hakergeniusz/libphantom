@@ -15,6 +15,7 @@
 
 pub mod backend;
 pub mod cell;
+pub mod config_seam;
 pub mod cursor;
 pub mod generic;
 pub mod image;
@@ -30,6 +31,7 @@ pub mod state;
 pub mod thread;
 
 pub use backend::Backend;
+pub use config_seam::RendererConfigSource;
 pub use cursor::Style as CursorStyle;
 pub use message::Message;
 pub use options::{DerivedConfig as RendererDerivedConfig, Options};
