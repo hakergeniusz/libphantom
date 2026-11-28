@@ -1,7 +1,7 @@
 {"id":"T-0001","type":"infra","area":"base","title":"Repo init + pin upstream","status":"done","deps":[],"outputs":["BASELINE.md","LICENSE","NOTICE.md","upstream/"],"owner":"orchestrator"}
 {"id":"T-0002","type":"oracle","area":"base","title":"Zig 0.17 oracle build + zig build test","status":"claimed","deps":["T-0001"],"outputs":["notes/oracle.md","/var/cache/zstd5/zig-0.17/"],"owner":"oracle"}
 {"id":"T-0003","type":"mapping","area":"base","title":"Area map + test-block inventory + libghostty-vt boundary","status":"claimed","deps":["T-0001"],"outputs":["notes/area-map.md"],"owner":"area-map"}
-{"id":"T-0004","type":"decisions","area":"base","title":"Decision spikes D1..D11 (+ D11 idiom guide)","status":"claimed","deps":["T-0001","T-0003"],"outputs":["notes/decisions.md","notes/zig-to-rust-idioms.md"],"owner":"spikes-1/2/3"}
+{"id":"T-0004","type":"decisions","area":"base","title":"Decision spikes D1..D11 (+ D11 idiom guide)","status":"done","deps":["T-0001","T-0003"],"outputs":["notes/decisions.md","notes/zig-to-rust-idioms.md"],"owner":"spikes-1/2/3"}
 {"id":"T-0005","type":"tooling","area":"base","title":"Differential dumper + test runner + corpus generator + cache packer","status":"queued","deps":["T-0002","T-0003"],"outputs":["tools/"],"owner":null}
 {"id":"T-0006","type":"seam","area":"base","title":"Compiling skeleton crates (W1 gate)","status":"queued","deps":["T-0003","T-0004"],"outputs":["port/"],"owner":null}
 {"id":"T-0100","type":"port","area":"A1a-terminal-parser","title":"Terminal parser + escape sequences","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
