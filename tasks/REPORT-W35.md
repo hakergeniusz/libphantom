@@ -33,13 +33,27 @@ Baseline T-0305: 4,034 inputs; 90 identical / 2,682 diffs / 1,262 rust-todo
 panics / 0 harness errors; reasons CURSOR 2,669, GRID_CELLS 1,065, STYLE_RUNS
 640, SCROLLBACK_LEN 168, WIDTH_RECORDS 22.
 
-_PENDING the background re-gate result. Fill with identical/panic/diff counts,
-reason histogram and panic-site histogram before finalizing._
+| Metric | T-0305 | T-0310 |
+|---|---:|---:|
+| identical | 90 | **1,948** |
+| diff | 2,682 | 2,078 |
+| rust-todo-panic | 1,262 | **0** |
+| harness-error | 0 | 8 |
+| CURSOR | 2,669 | 1,008 |
+| GRID_CELLS | 1,065 | 1,696 |
+| KITTY | n/a | 1,004 |
+| SCROLLBACK_LEN | 168 | 545 |
+| STYLE_RUNS | 640 | 1,188 |
+| WIDTH_RECORDS | 22 | 126 |
 
-Known caveat from T-0188: on a 1,032-input subset, `SCROLLBACK_LEN` reasons
-rose 30 -> 277 because the row-granular history is correct in isolation but
-later scrolls retain different rows while B1/B4/B5 cursor states diverge.
-No comparator leniency was added.
+The 8 harness-error rows are Zig oracle 60 s timeouts (`zig_rc=-1`,
+`rust_rc=0`) on `parser-cmin` corpus files, not Rust faults. All 1,262
+previous todo panics are retired. **Gate verdict: FAIL** (2,078 diffs remain).
+Known caveat from T-0188: row-granular history is correct in isolation but
+interacts with remaining cursor divergence; STYLE_RUNS/GRID_CELLS and the
+newly observable KITTY record dominate. No comparator leniency was added.
+Evidence: `notes/parity/full-core-fuzz-v2.md` and
+`/var/cache/zstd5/t0310-results/results.json`.
 
 ## 3. No-regression guards
 
@@ -76,9 +90,12 @@ overlap with B2/B3 accounting, B2 208). W4 will execute the B1 queue.
 
 ## 6. W3-full final verdict
 
-_PENDING T-0310 result. On a green re-gate plus the green guards above, the
-W3-full final verdict can be requested; W4 (bulk B1 porting toward 90%) is
-planned separately._
+NOT YET GREEN: T-0310 improved identical inputs 90 -> 1,948 and retired all
+1,262 todo panics, but 2,078 diffs and 8 oracle timeouts remain. The W3-full
+final verdict is therefore still blocked on the six-blocker closure not being
+complete (notably Kitty command execution, StyleRun/GridCell divergence and
+scrollback interaction). All no-regression guards are green. W4 (bulk B1
+porting toward 90%) remains planned separately after approval.
 
 ## 7. Explicitly not verified
 
