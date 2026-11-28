@@ -89,3 +89,4 @@
 {"id":"T-0182","type":"w3","area":"W3","title":"W3-5 B1: kitty/C structs + tracked pins","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0183","type":"w3","area":"W3","title":"W3-5 B1: residual config/input/font/render waivers","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0184","type":"w3","area":"W3","title":"W3-5 B2: fault injection + semantic_failure + DECRQSS decisions","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0185","type":"w3","area":"W3","title":"close all-action CLI byte diffs","status":"queued","deps":["T-0306"],"outputs":["port/phantom-cli"],"owner":null}
