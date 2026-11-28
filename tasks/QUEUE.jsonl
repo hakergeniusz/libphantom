@@ -3,7 +3,7 @@
 {"id":"T-0003","type":"mapping","area":"base","title":"Area map + test-block inventory + libghostty-vt boundary","status":"done","deps":["T-0001"],"outputs":["notes/area-map.md"],"owner":"area-map"}
 {"id":"T-0004","type":"decisions","area":"base","title":"Decision spikes D1..D11 (+ D11 idiom guide)","status":"done","deps":["T-0001","T-0003"],"outputs":["notes/decisions.md","notes/zig-to-rust-idioms.md"],"owner":"spikes-1/2/3"}
 {"id":"T-0005","type":"tooling","area":"base","title":"Differential dumper + test runner + corpus generator + cache packer","status":"queued","deps":["T-0002","T-0003"],"outputs":["tools/"],"owner":null}
-{"id":"T-0006","type":"seam","area":"base","title":"Compiling skeleton crates (W1 gate)","status":"queued","deps":["T-0003","T-0004"],"outputs":["port/"],"owner":null}
+{"id":"T-0006","type":"seam","area":"base","title":"Compiling skeleton crates (W1 gate)","status":"done","deps":["T-0003","T-0004"],"outputs":["port/"],"owner":"seam"}
 {"id":"T-0100","type":"port","area":"A1a-terminal-parser","title":"Terminal parser + escape sequences","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0101","type":"port","area":"A1b-terminal-screen","title":"Terminal screen + page storage","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0102","type":"port","area":"A1c-terminal-extras","title":"Terminal selection/search/charsets/OSC/kitty","status":"queued","deps":["T-0006"],"outputs":["port/phantom-vt"],"owner":null}
@@ -24,3 +24,7 @@
 {"id":"T-0117","type":"port","area":"A16-misc","title":"Crash/synthetic/benchmark/stb","status":"queued","deps":["T-0006"],"outputs":["various"],"owner":null}
 {"id":"T-0200","type":"integration","area":"W2-capi","title":"vt C API packaging + internal ABI + example embedders","status":"queued","deps":["T-0100","T-0101","T-0102","T-0109"],"outputs":["port/phantom-capi"],"owner":null}
 {"id":"T-0118","type":"port","area":"A1d-terminal-extensions","title":"CONDITIONAL spin-off: A1c terminal/c ABI (only if T-0102 stalls)","status":"queued","deps":["T-0102"],"outputs":["port/phantom-vt"],"owner":null}
+{"id":"T-0120","type":"interface","area":"cross-crate","title":"App/Surface <-> termio wiring","status":"blocked","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
+{"id":"T-0121","type":"interface","area":"cross-crate","title":"vt C API input encoders","status":"blocked","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
+{"id":"T-0122","type":"interface","area":"cross-crate","title":"renderer ChangeConfig payload","status":"blocked","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}
+{"id":"T-0123","type":"interface","area":"cross-crate","title":"src/lib seam placement (informational)","status":"done","deps":["T-0006"],"outputs":[],"owner":"orchestrator"}

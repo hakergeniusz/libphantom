@@ -1,0 +1,12 @@
+[package]
+name = "phantom-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phantom-util = { path = "../phantom-util" }
+phantom-vt = { path = "../phantom-vt" }
+phantom-os = { path = "../phantom-os" }
+phantom-font = { path = "../phantom-font" }
+phantom-render = { path = "../phantom-render" }

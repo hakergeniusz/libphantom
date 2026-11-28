@@ -1,0 +1,18 @@
+[workspace]
+resolver = "2"
+members = [
+    "phantom-util",
+    "phantom-vt",
+    "phantom-termio",
+    "phantom-core",
+    "phantom-font",
+    "phantom-render",
+    "phantom-os",
+    "phantom-cli",
+    "phantom-inspector",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"

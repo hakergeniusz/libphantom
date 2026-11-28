@@ -1,0 +1,13 @@
+[package]
+name = "phantom-render"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phantom-util = { path = "../phantom-util" }
+phantom-vt = { path = "../phantom-vt" }
+phantom-font = { path = "../phantom-font" }
+phantom-os = { path = "../phantom-os" }
+
+[build-dependencies]
