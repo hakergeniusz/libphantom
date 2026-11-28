@@ -4,9 +4,17 @@
 // Port date: 2026-11-28
 //! Ports the self-contained NULL-argument validation prefix of the libghostty-vt C
 //! terminal handle API. Every non-NULL path past these checks needs the full
-//! `Terminal` object (T-147 `todo!()` seam) and is deliberately not duplicated
-//! here. W2 owns the real `extern "C"` exports; this module mirrors the Zig
-//! signatures and the exact early-return results up to that seam.
+//! `Terminal` object and is deliberately not duplicated here. W2 owns the real
+//! `extern "C"` exports; this module mirrors the Zig signatures and the exact
+//! early-return results up to that seam.
+//!
+//! T-0165 exact blockers for the live paths (all `todo!()`, owned by other cards):
+//! `terminal.rs:1174 Terminal::init`, `terminal.rs:1177 deinit`,
+//! `terminal.rs:1183 vtHandler`, `terminal.rs:1427 fullReset`,
+//! `terminal.rs:1225 resize`, `terminal.rs:1421 plainString`,
+//! `stream.rs:398 TerminalHandler::init`, `stream.rs:404 resize`,
+//! `stream.rs:415 TerminalHandler::vt`. A live `TerminalWrapper` cannot be built
+//! from these seams, so no live-handle C body is implemented here.
 
 use super::Result;
 use std::ffi::c_void;
@@ -211,7 +219,9 @@ pub fn resize(
 
 /// Upstream `get`: out-pointer, invalid key and NULL-handle checks in order.
 pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> Result {
-    if out.is_none() {
+    // Upstream `const out_ptr = out orelse return .invalid_value`: a NULL pointer
+    // supplied by C (Some(null) through the FFI cast) is a missing out pointer.
+    if out.map_or(true, |p| p.is_null()) {
         return Result::invalid_value;
     }
     if data == TerminalData::INVALID {
@@ -222,7 +232,7 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
             if terminal.is_null() {
                 Result::invalid_value
             } else {
-                // `getTyped` needs the Terminal object (T-147 seam).
+                // `getTyped` needs the Terminal object (T-0165 blocker above).
                 todo!()
             }
         }
@@ -462,6 +472,20 @@ mod tests {
                 std::ptr::null_mut(),
                 TerminalData::COLS,
                 Some(&mut cols as *mut u16 as *mut c_void),
+            )
+        );
+    }
+
+    // extra parity check (not an upstream block): upstream `out orelse` rejects a
+    // NULL out pointer even when it arrives through the FFI as Some(null).
+    #[test]
+    fn get_null_out_pointer_slot() {
+        assert_eq!(
+            Result::invalid_value,
+            get(
+                std::ptr::null_mut(),
+                TerminalData::COLS,
+                Some(std::ptr::null_mut()),
             )
         );
     }
