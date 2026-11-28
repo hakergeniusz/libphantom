@@ -165,7 +165,11 @@ impl<H: Handler> Stream<H> {
     fn csi_dispatch(&mut self, csi: &Csi) -> Result<(), H::Error> {
         let p = &csi.params;
         let one = |idx: usize, default: usize| -> usize {
-            match p.len() { 0 => default, n if n <= idx + 1 => p[idx] as usize, _ => default }
+            // T-0166: a parameter is present only when its index exists. The old
+            // `n <= idx + 1` guard indexed p[idx] for len == idx + 1, panicking
+            // on inputs such as ESC [ 3 r. Mirrors upstream's AFL regression
+            // guard (stream_terminal.zig:5717-5729).
+            match p.len() { n if n > idx => p[idx] as usize, _ => default }
         };
         let movement = |idx: usize| CursorMovement { n: one(idx, 1) };
         if !csi.intermediates.is_empty() {
