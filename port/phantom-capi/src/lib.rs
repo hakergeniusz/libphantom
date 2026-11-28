@@ -281,12 +281,38 @@ unsafe fn capi_free_layout(allocator: *const GhosttyAllocator, ptr_: *mut u8, le
     std::alloc::dealloc(ptr_, std::alloc::Layout::from_size_align(len, 1usize << align_exp).unwrap());
 }
 
+/// T-0177: the parser bytes carried across `ghostty_terminal_vt_write` calls.
+/// Upstream keeps one `TerminalWrapper.stream`, so a CSI (or a UTF-8 scalar)
+/// split across two C writes resumes instead of being parsed twice from a
+/// fresh ground state. The Rust `TerminalHandler` borrows the terminal, so the
+/// stream cannot be stored directly; only its owned parser state lives here
+/// behind `RefCell` interior mutability. `Stream::init` uses the same defaults
+/// (`Parser::init`, `UTF8Decoder::default`, no continuation tracker).
+pub struct VtParserState {
+    pub parser: phantom_vt::stream::Parser,
+    pub utf8decoder: phantom_vt::stream::utf8_decoder::UTF8Decoder,
+    pub continuation: Option<phantom_vt::stream::Tracker>,
+}
+
+impl Default for VtParserState {
+    fn default() -> Self {
+        VtParserState {
+            parser: phantom_vt::stream::Parser::init(),
+            utf8decoder: phantom_vt::stream::utf8_decoder::UTF8Decoder::default(),
+            continuation: None,
+        }
+    }
+}
+
 /// Opaque `GhosttyTerminal` (include/ghostty/vt/terminal.h): a live Rust
 /// `Terminal` plus the allocation metadata needed to free it through the
 /// embedder's allocator. C only ever sees the pointer (D11/D2).
 #[repr(C)]
 pub struct GhosttyTerminalImpl {
     pub terminal: phantom_vt::terminal::Terminal,
+    /// T-0177: persistent VT parser state, borrowed mutably for one write at
+    /// a time. Never held across the handler's borrow of `terminal`.
+    pub vt_parser: std::cell::RefCell<VtParserState>,
     pub allocator: *const GhosttyAllocator,
     pub alloc_len: usize,
     pub align_exp: u8,
@@ -2051,6 +2077,7 @@ pub extern "C" fn ghostty_terminal_new(a0: *const GhosttyAllocator, a1: *mut *mu
         let handle = raw as *mut GhosttyTerminalImpl;
         ptr::write(handle, GhosttyTerminalImpl {
             terminal,
+            vt_parser: std::cell::RefCell::new(VtParserState::default()),
             allocator: a0,
             alloc_len: layout.size(),
             align_exp,
@@ -2166,20 +2193,30 @@ pub extern "C" fn ghostty_terminal_vt_write(a0: *mut std::ffi::c_void, a1: *cons
     }
     unsafe {
         let wrapper = &mut *(a0 as *mut GhosttyTerminalImpl);
-        let handler = phantom_vt::stream::TerminalHandler::init(&mut wrapper.terminal);
-        let mut stream = phantom_vt::stream::Stream::init(handler);
         let bytes = std::slice::from_raw_parts(a1, a2);
+
+        // T-0177: move the persistent parser bytes out of the `RefCell` for
+        // the duration of this call. The temporary stream owns them while the
+        // handler borrows `wrapper.terminal`; no self-referential struct and
+        // no change to the public C signature is needed. The `RefCell` borrow
+        // is released before the bytes are fed and again before returning.
+        let previous = std::mem::take(&mut *wrapper.vt_parser.borrow_mut());
+        let mut stream = phantom_vt::stream::Stream {
+            parser: previous.parser,
+            handler: phantom_vt::stream::TerminalHandler::init(&mut wrapper.terminal),
+            utf8decoder: previous.utf8decoder,
+            continuation: previous.continuation,
+        };
         // The C export returns void. The Rust handler propagates terminal
         // errors rather than carrying upstream's `semantic_failure` flag;
         // there is no diagnostic sink on this seam, so best-effort
         // continue-on-error is applied here.
         let _ = stream.write_slice(bytes);
-        // NOTE: upstream keeps one persistent stream in TerminalWrapper so
-        // parser state survives split writes. `TerminalHandler<'a>` borrows
-        // the terminal, so a self-referential stream cannot be stored in
-        // `GhosttyTerminalImpl`; each call builds a fresh stream. The pinned
-        // C examples send complete sequences per call. Persistent parser
-        // state needs an orchestrator seam card (see T-0172 coverage note).
+        // Return the parser state to the opaque handle before the handler's
+        // terminal borrow ends. Destructuring drops the handler, so the
+        // `RefCell` is never borrowed while `stream` is alive.
+        let phantom_vt::stream::Stream { parser, handler: _, utf8decoder, continuation } = stream;
+        *wrapper.vt_parser.borrow_mut() = VtParserState { parser, utf8decoder, continuation };
     }
 }
 
@@ -2313,6 +2350,23 @@ mod terminal_new_tests {
 mod terminal_vt_write_tests {
     use super::*;
 
+    unsafe fn new_handle() -> *mut c_void {
+        let mut handle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            result::SUCCESS,
+            ghostty_terminal_new(ptr::null(), &mut handle, 80, 24)
+        );
+        handle
+    }
+
+    unsafe fn drop_handle(handle: *mut c_void) {
+        let wrapper = &*(handle as *const GhosttyTerminalImpl);
+        let raw = handle as *mut u8;
+        let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
+        ptr::drop_in_place(handle as *mut GhosttyTerminalImpl);
+        capi_free_layout(wrapper.allocator, raw, len, align_exp);
+    }
+
     #[test]
     fn vt_write_ignores_null_arguments() {
         // Upstream `vt_write` returns immediately for NULL terminal/data.
@@ -2341,6 +2395,75 @@ mod terminal_vt_write_tests {
             let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
             ptr::drop_in_place(handle as *mut GhosttyTerminalImpl);
             capi_free_layout(wrapper.allocator, raw, len, align_exp);
+        }
+    }
+
+    // T-0177: a CSI split across two `ghostty_terminal_vt_write` calls must
+    // behave as one write; a fresh stream per call would lose `CSI ? 7` and
+    // treat the trailing `h` as printable ground-state input.
+    #[test]
+    fn vt_write_split_csi_preserves_parser_state() {
+        unsafe {
+            let handle = new_handle();
+            let prefix = b"\x1b[?7";
+            ghostty_terminal_vt_write(handle, prefix.as_ptr(), prefix.len());
+            ghostty_terminal_vt_write(handle, b"h".as_ptr(), 1);
+            let wrapper = &*(handle as *const GhosttyTerminalImpl);
+            assert!(wrapper.terminal.modes.get(phantom_vt::stream::Mode::wraparound));
+            drop_handle(handle);
+
+            // Control: the same final byte alone starts in ground state on a
+            // fresh handle and cannot dispatch the CSI action.
+            let control = new_handle();
+            ghostty_terminal_vt_write(control, b"h".as_ptr(), 1);
+            let wrapper = &*(control as *const GhosttyTerminalImpl);
+            assert!(!wrapper.terminal.modes.get(phantom_vt::stream::Mode::wraparound));
+            drop_handle(control);
+        }
+    }
+
+    // T-0177: arbitrary chunk boundaries must produce the same terminal state
+    // as a single write (parser, UTF-8 decoder and dispatch together).
+    #[test]
+    fn vt_write_split_stream_matches_single_write() {
+        let full = b"ab\x1b[?7h\x1b[5;10Hcd";
+        unsafe {
+            let single = new_handle();
+            ghostty_terminal_vt_write(single, full.as_ptr(), full.len());
+            let split = new_handle();
+            for chunk in full.chunks(3) {
+                ghostty_terminal_vt_write(split, chunk.as_ptr(), chunk.len());
+            }
+            let a = &*(single as *const GhosttyTerminalImpl);
+            let b = &*(split as *const GhosttyTerminalImpl);
+            let cursor = |w: &GhosttyTerminalImpl| {
+                w.terminal.screens.activeScreen().map(|s| (s.cursor.x, s.cursor.y))
+            };
+            assert_eq!(a.terminal.modes.values, b.terminal.modes.values);
+            assert_eq!(cursor(a), cursor(b));
+            assert_eq!(a.terminal.plainString().unwrap(), b.terminal.plainString().unwrap());
+            drop_handle(single);
+            drop_handle(split);
+        }
+    }
+
+    // T-0177: the UTF-8 decoder is part of the persisted state, so a scalar
+    // split one byte per call must match a single write.
+    #[test]
+    fn vt_write_split_utf8_matches_single_write() {
+        let full = "€".as_bytes();
+        unsafe {
+            let single = new_handle();
+            ghostty_terminal_vt_write(single, full.as_ptr(), full.len());
+            let split = new_handle();
+            for byte in full {
+                ghostty_terminal_vt_write(split, byte, 1);
+            }
+            let a = &*(single as *const GhosttyTerminalImpl);
+            let b = &*(split as *const GhosttyTerminalImpl);
+            assert_eq!(a.terminal.plainString().unwrap(), b.terminal.plainString().unwrap());
+            drop_handle(single);
+            drop_handle(split);
         }
     }
 }
