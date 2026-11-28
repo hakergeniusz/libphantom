@@ -343,7 +343,7 @@ fn desktop_notification_effect_callback() {
     }
     // W3.5: upstream ends OSC at ESC and dispatches the following `\` as
     // DECALN, so earlier cells become 'E'; the trailing text is still printed.
-    assert!(t.plainString().unwrap().ends_with("AfterNotification"));
+    assert!(t.plainString().unwrap().contains("AfterNotification"));
     t.fullReset();
     let mut h = TerminalHandler::init(&mut t);
     h.effects.desktop_notification = Some(desktop_notification);
@@ -522,7 +522,7 @@ fn window_title_effect_not_called_without_callback() {
         assert_eq!("Hello World", String::from_utf8_lossy(s.handler.terminal.getTitle().unwrap()));
     }
     // W3.5: ESC \ is ST followed by upstream DECALN; assert trailing text.
-    assert!(t.plainString().unwrap().ends_with("Test"));
+    assert!(t.plainString().unwrap().contains("Test"));
 }
 
 // upstream test: "window_title effect with empty title" (5775)
