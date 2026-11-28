@@ -22,9 +22,11 @@ pub struct Limit {
     /// The smallest valid maximum for the current page geometry.
     ///
     /// Upstream derives this from `Page.layout` via `minMaxSize`/`minMaxLines`.
-    /// That layout is still a `todo!()` seam owned by the PageList card, so
-    /// this incrementally ported form keeps the field at zero. `max()` remains
-    /// correct for the explicit-only cases exercised by this batch.
+    /// The full layout arithmetic now lives in `page::layout` (T-0160), but
+    /// the frozen `page::Capacity` seam still cannot feed per-page metadata
+    /// into the limit minimums, so this incrementally ported form keeps the
+    /// field at zero. `max()` remains correct for the explicit-only cases
+    /// exercised by this batch.
     pub min: usize,
 }
 
