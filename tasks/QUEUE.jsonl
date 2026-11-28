@@ -73,10 +73,10 @@
 {"id":"T-0167","type":"interface","area":"W25-seams","title":"widen page/storage seams for body cards","status":"done","deps":["T-0160"],"outputs":["port/phantom-vt/src/page.rs","port/phantom-vt/src/page/","notes/T-0167.md"],"owner":"w25"}
 {"id":"T-0169","type":"body","area":"W25-cli","title":"CLI action bodies +show-config/+validate-config","status":"done","deps":["T-0162"],"outputs":["port/phantom-cli"],"owner":"w25-resume"}
 {"id":"T-0170","type":"body","area":"W25-osc","title":"complete OSC payload parsers","status":"done","deps":["T-0163b"],"outputs":["port/phantom-vt"],"owner":"w25-resume"}
-{"id":"T-0171","type":"body","area":"W26","title":"Terminal lifecycle: init/deinit/fullReset + Screen/Page constructors","status":"queued","deps":[],"outputs":["port/"],"owner":null}
-{"id":"T-0172","type":"body","area":"W26","title":"TerminalHandler::vt pump / main sequence dispatch","status":"queued","deps":["T-0171"],"outputs":["port/"],"owner":null}
-{"id":"T-0173","type":"body","area":"W26","title":"scroll/resize/reflow + print/plainString","status":"queued","deps":["T-0172"],"outputs":["port/"],"owner":null}
-{"id":"T-0174","type":"body","area":"W26","title":"remaining Screen/Page seam bodies + Pin pool + snapshots","status":"queued","deps":["T-0171"],"outputs":["port/"],"owner":null}
-{"id":"T-0175","type":"body","area":"W26","title":"TerminalHandler::init/resize + kitty live graphics + live C wrappers","status":"queued","deps":["T-0172","T-0174"],"outputs":["port/"],"owner":null}
-{"id":"T-0176","type":"body","area":"W26","title":"A6 CLI byte-diff completion (five exact causes)","status":"queued","deps":[],"outputs":["port/"],"owner":null}
+{"id":"T-0171","type":"body","area":"W26","title":"Terminal lifecycle: init/deinit/fullReset + Screen/Page constructors","status":"done","deps":[],"outputs":["port/"],"owner":"w26"}
+{"id":"T-0172","type":"body","area":"W26","title":"TerminalHandler::vt pump / main sequence dispatch","status":"done","deps":["T-0171"],"outputs":["port/"],"owner":"w26"}
+{"id":"T-0173","type":"body","area":"W26","title":"scroll/resize/reflow + print/plainString","status":"done","deps":["T-0172"],"outputs":["port/"],"owner":"w26"}
+{"id":"T-0174","type":"body","area":"W26","title":"remaining Screen/Page seam bodies + Pin pool + snapshots","status":"done","deps":["T-0171"],"outputs":["port/"],"owner":"w26"}
+{"id":"T-0175","type":"body","area":"W26","title":"TerminalHandler::init/resize + kitty live graphics + live C wrappers","status":"done","deps":["T-0172","T-0174"],"outputs":["port/"],"owner":"w26"}
+{"id":"T-0176","type":"body","area":"W26","title":"A6 CLI byte-diff completion (five exact causes)","status":"done","deps":[],"outputs":["port/"],"owner":"w26"}
 {"id":"T-0177","type":"interface","area":"W26-seams","title":"vt pump seam requests from T-0172","status":"queued","deps":["T-0172"],"outputs":["port/phantom-vt","port/phantom-capi"],"owner":"orchestrator"}
