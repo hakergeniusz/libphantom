@@ -8,7 +8,7 @@
 //! formatting and its 6 test blocks.
 
 use super::args::{self, ArgIter, CliArgs, Error, FieldSpec};
-use super::ghostty::RunError;
+use super::ghostty::{RunError, RunError::ActionHelpRequested};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "ssh-cache/Entry.zig.rs"]
@@ -115,6 +115,7 @@ pub fn run() -> Result<u8, RunError> {
     let mut iter = args::SliceIterator::from_vec(flags);
     match args::parse(&mut opts, &mut iter) {
         Ok(()) => {}
+        Err(Error::Other("ActionHelpRequested")) => return Err(ActionHelpRequested),
         Err(Error::InvalidField) => {
             eprintln!("Error: unknown flag.");
             return Ok(2);

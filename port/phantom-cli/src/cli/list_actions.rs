@@ -7,7 +7,7 @@
 
 use super::args::{self, CliArgs, Error, FieldSpec};
 use super::ghostty::{RunError, RunError::ActionHelpRequested};
-use super::help_strings;
+use super::help_strings::helpgen_actions;
 
 #[derive(Default)]
 pub struct Options {
@@ -57,18 +57,10 @@ pub fn run() -> Result<u8, RunError> {
 }
 
 /// Mirrors `helpgen_actions.generate(writer, .plaintext, docs, ...)`.
+///
+/// Upstream lists keybind actions (`ignore`, `unbind`, `csi`, ...), not the
+/// CLI actions listed by `+help`; the generated table lives in
+/// `helpgen_actions.rs`.
 pub fn list_actions_text(docs: bool) -> String {
-    let mut out = String::new();
-    for name in help_strings::ACTION_NAMES {
-        out.push_str(name);
-        out.push('\n');
-        if docs {
-            if let Some(doc) = help_strings::keybind_help(name) {
-                out.push_str("  ");
-                out.push_str(doc);
-                out.push('\n');
-            }
-        }
-    }
-    out
+    helpgen_actions::generate(docs).to_owned()
 }

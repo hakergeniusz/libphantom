@@ -1,12 +1,22 @@
-Ghostty 1.4.1-dev
+Ghostty 1.4.1-main+c4b980b
 
 Version
-  - version: 1.4.1-dev
-  - channel: development
+  - version: 1.4.1-main+c4b980b
+  - channel: tip
 Build Config
-  - Zig version   : 0.17.0
-  - build mode    : Debug
-  - app runtime   : gtk
-  - font engine   : fontconfig_freetype
-  - renderer      : opengl
-  - libxev        : auto
+  - Zig version   : 0.17.1
+  - build mode    : .debug
+  - app runtime   : .gtk
+  - font engine   : .fontconfig_freetype
+  - renderer      : renderer.generic.Renderer(renderer.OpenGL)
+  - libxev        : io_uring
+  - kernel version: 7.3.5-zen1-1-zen
+  - desktop env   : gnome
+  - GTK version   :
+    build         : 4.24.1
+    runtime       : 4.24.1
+  - libadwaita    : enabled
+    build         : 1.10.0
+    runtime       : 1.10.0
+  - libX11        : enabled
+  - libwayland    : enabled

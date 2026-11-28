@@ -8,7 +8,7 @@
 
 use super::args::{self, ArgIter, CliArgs, Error, FieldSpec};
 use super::diagnostics::DiagnosticList;
-use super::ghostty::RunError;
+use super::ghostty::{RunError, RunError::ActionHelpRequested};
 
 /// Upstream `usage` text.
 pub const USAGE: &str = "Usage: ghostty +ssh [flags] [--] <ssh args...>\n";
@@ -98,13 +98,26 @@ impl CliArgs for Options {
         }
         Ok(true)
     }
+
+    /// Enables `-h` and `--help` to work. Mirrors the upstream `help` decl,
+    /// which returns `Action.help_error`.
+    fn has_help() -> bool {
+        true
+    }
+    fn help(&mut self) -> Result<(), Error> {
+        Err(Error::Other("ActionHelpRequested"))
+    }
 }
 
 /// Wrap `ssh` to configure Ghostty terminal integration on remote hosts.
 pub fn run() -> Result<u8, RunError> {
     let mut opts = Options::default();
     let mut iter = super::args::args_iterator(std::env::args().collect());
-    args::parse(&mut opts, &mut iter).map_err(|_| RunError::Other)?;
+    match args::parse(&mut opts, &mut iter) {
+        Ok(()) => {}
+        Err(Error::Other("ActionHelpRequested")) => return Err(ActionHelpRequested),
+        Err(_) => return Err(RunError::Other),
+    }
     opts.deinit();
     Ok(0)
 }
