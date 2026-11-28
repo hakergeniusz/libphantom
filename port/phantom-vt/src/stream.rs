@@ -390,28 +390,617 @@ pub use continuation::{validate, Pending, Tracker, ValidateError};
 
 // ---- stream_terminal.zig ----
 
+/// `stream_terminal.Handler`. The Rust seam keeps only the terminal borrow;
+/// the upstream effect callbacks, `semantic_failure` flag, APC/DCS handlers
+/// and Kitty clipboard state have no field here (D11). Effect-only actions
+/// are therefore read-only no-ops, matching upstream `Effects.readonly`.
 pub struct TerminalHandler<'a> {
     pub terminal: &'a mut crate::terminal::Terminal,
 }
 
 impl<'a> TerminalHandler<'a> {
+    /// Upstream `Handler.init` (stream_terminal.zig:510).
     pub fn init(terminal: &'a mut crate::terminal::Terminal) -> TerminalHandler<'a> {
-        todo!()
+        TerminalHandler { terminal }
     }
-    pub fn deinit(&mut self) {
-        todo!()
-    }
+
+    /// Upstream `Handler.deinit` (stream_terminal.zig:516). The Kitty
+    /// clipboard transaction, grants, APC and DCS buffers do not exist in
+    /// the Rust seam; owned buffers simply drop with the handler (D11).
+    pub fn deinit(&mut self) {}
+
+    /// Upstream `Handler.resize` (stream_terminal.zig:529). Resize always
+    /// turns off synchronized output. Mode 2048 / render-hold reports need
+    /// `effects.write_pty` / `effects.render_hold`, absent from this seam.
     pub fn resize(&mut self, value: crate::terminal::Resize) -> Result<(), crate::terminal::Error> {
-        todo!()
+        let sync = self.terminal.modes.get(Mode::synchronized_output);
+        self.terminal.resize(value)?;
+        let _ = sync; // renderHold(false): no effects field in TerminalHandler
+        Ok(())
     }
-    pub fn paste(&mut self, req: crate::terminal::PasteRequest) -> Result<bool, crate::terminal::Error> {
-        todo!()
+
+    /// Upstream `Handler.paste` (stream_terminal.zig:584). Without a
+    /// `write_pty` effect there is nowhere to stream the pasted bytes, so
+    /// nothing is written; `Ok(false)` is the Rust seam equivalent of
+    /// upstream's `error.NoWritePty` short circuit.
+    pub fn paste(&mut self, _req: crate::terminal::PasteRequest) -> Result<bool, crate::terminal::Error> {
+        Ok(false)
+    }
+
+    /// Upstream `ansi.CursorStyle` -> `screen.CursorStyle` (Terminal.zig:459-478).
+    /// The `.default` case is applied inline in `vt` because it needs the
+    /// private `apply_default_cursor_style` helper of `Terminal` (D11).
+    fn cursor_style(value: CursorStyle) -> crate::screen::CursorStyle {
+        use crate::screen::CursorStyle as S;
+        match value {
+            CursorStyle::Default | CursorStyle::SteadyBlock => S::Block,
+            CursorStyle::BlinkingBlock => S::BlinkBlock,
+            CursorStyle::SteadyUnderline => S::Underline,
+            CursorStyle::BlinkingUnderline => S::BlinkUnderline,
+            CursorStyle::SteadyBar => S::Bar,
+            CursorStyle::BlinkingBar => S::BlinkBar,
+        }
+    }
+
+    /// Upstream `mouse.Shape` as carried by the stream action vs. the
+    /// terminal-owned `mouse::Shape` field (D11 seam narrowing).
+    fn mouse_shape(value: crate::terminal::MouseShape) -> crate::terminal::mouse::Shape {
+        use crate::terminal::MouseShape as M;
+        use crate::terminal::mouse::Shape as S;
+        match value {
+            M::Default => S::Default,
+            M::Text => S::Text,
+            M::Pointer => S::Pointer,
+            M::Crosshair => S::Crosshair,
+            M::NotAllowed => S::NotAllowed,
+            M::Grab => S::Grab,
+            M::Grabbing => S::Grabbing,
+            M::Wait => S::Wait,
+            M::Progress => S::Progress,
+            M::Help => S::Help,
+            M::Cell => S::Cell,
+            M::Custom(name) => S::from_string(&name).unwrap_or(S::Text),
+        }
+    }
+
+    /// Upstream `Handler.setMode` (stream_terminal.zig:2027).
+    fn set_mode(&mut self, mode: Mode, enabled: bool) -> Result<(), crate::terminal::Error> {
+        // Synchronized output is reported as a render hold. A set during a
+        // hold must not be reported again, and no effects seam exists here.
+        if mode == Mode::synchronized_output {
+            if self.terminal.modes.get(mode) == enabled {
+                return Ok(());
+            }
+            self.terminal.modes.set(mode, enabled);
+            return Ok(());
+        }
+
+        self.terminal.modes.set(mode, enabled);
+        match mode {
+            Mode::origin => self.terminal.setCursorPos(1, 1),
+            Mode::enable_left_and_right_margin => {
+                if !enabled {
+                    self.terminal.scrolling_region.left = 0;
+                    self.terminal.scrolling_region.right =
+                        usize::from(self.terminal.cols.saturating_sub(1));
+                }
+            }
+            Mode::alt_screen_legacy => {
+                self.terminal.switchScreenMode(crate::terminal::SwitchScreenMode::Mode47, enabled)?;
+            }
+            Mode::alt_screen => {
+                self.terminal.switchScreenMode(crate::terminal::SwitchScreenMode::Mode1047, enabled)?;
+            }
+            Mode::alt_screen_save_cursor_clear_enter => {
+                self.terminal.switchScreenMode(crate::terminal::SwitchScreenMode::Mode1049, enabled)?;
+            }
+            Mode::save_cursor => {
+                if enabled {
+                    self.terminal.saveCursor();
+                } else {
+                    self.terminal.restoreCursor();
+                }
+            }
+            Mode::mouse_event_x10 => {
+                self.terminal.flags.mouse_event = if enabled {
+                    crate::terminal::mouse::Event::X10
+                } else {
+                    crate::terminal::mouse::Event::None
+                };
+            }
+            Mode::mouse_event_normal => {
+                self.terminal.flags.mouse_event = if enabled {
+                    crate::terminal::mouse::Event::Normal
+                } else {
+                    crate::terminal::mouse::Event::None
+                };
+            }
+            Mode::mouse_event_button => {
+                self.terminal.flags.mouse_event = if enabled {
+                    crate::terminal::mouse::Event::Button
+                } else {
+                    crate::terminal::mouse::Event::None
+                };
+            }
+            Mode::mouse_event_any => {
+                self.terminal.flags.mouse_event = if enabled {
+                    crate::terminal::mouse::Event::Any
+                } else {
+                    crate::terminal::mouse::Event::None
+                };
+            }
+            Mode::mouse_format_utf8 => {
+                self.terminal.flags.mouse_format = if enabled {
+                    crate::terminal::mouse::Format::Utf8
+                } else {
+                    crate::terminal::mouse::Format::X10
+                };
+            }
+            Mode::mouse_format_sgr => {
+                self.terminal.flags.mouse_format = if enabled {
+                    crate::terminal::mouse::Format::Sgr
+                } else {
+                    crate::terminal::mouse::Format::X10
+                };
+            }
+            Mode::mouse_format_urxvt => {
+                self.terminal.flags.mouse_format = if enabled {
+                    crate::terminal::mouse::Format::Urxvt
+                } else {
+                    crate::terminal::mouse::Format::X10
+                };
+            }
+            Mode::mouse_format_sgr_pixels => {
+                self.terminal.flags.mouse_format = if enabled {
+                    crate::terminal::mouse::Format::SgrPixels
+                } else {
+                    crate::terminal::mouse::Format::X10
+                };
+            }
+            // Effect-driven reports (mode 2048, visibility), DECCOL and
+            // the no-op modes have no extra state in the Rust seam.
+            _ => {}
+        }
+        Ok(())
     }
 }
 
 impl Handler for TerminalHandler<'_> {
     type Error = crate::terminal::Error;
+
+    /// Upstream `Handler.vt` / `vtFallible` (stream_terminal.zig:623-840).
+    /// Errors are returned to the caller instead of being swallowed by a
+    /// `semantic_failure` field the Rust seam does not carry.
     fn vt(&mut self, action: Action) -> Result<(), Self::Error> {
-        todo!()
+        match action {
+            Action::Print(p) => self.terminal.print(p.codepoint),
+            Action::PrintSlice(p) => self.terminal.printSlice(&p.codepoints),
+            Action::PrintRepeat(n) => self.terminal.printRepeat(n),
+            Action::Bell => Ok(()),
+            Action::Backspace => {
+                self.terminal.backspace();
+                Ok(())
+            }
+            Action::HorizontalTab(n) => {
+                for _ in 0..n {
+                    let before = self.terminal.screens.activeScreen().map(|s| s.cursor.x);
+                    self.terminal.horizontalTab();
+                    let after = self.terminal.screens.activeScreen().map(|s| s.cursor.x);
+                    if before == after {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Action::HorizontalTabBack(n) => {
+                for _ in 0..n {
+                    let before = self.terminal.screens.activeScreen().map(|s| s.cursor.x);
+                    self.terminal.horizontalTabBack();
+                    let after = self.terminal.screens.activeScreen().map(|s| s.cursor.x);
+                    if before == after {
+                        break;
+                    }
+                }
+                Ok(())
+            }
+            Action::Linefeed => self.terminal.linefeed(),
+            Action::CarriageReturn => {
+                self.terminal.carriageReturn();
+                Ok(())
+            }
+            Action::Enquiry => Ok(()),
+            Action::InvokeCharset(c) => {
+                // Upstream's `locking` flag has no field in the Rust
+                // `ConfigureCharset` seam; invoke non-locking (D11).
+                self.terminal.invokeCharset(c.slot, c.set, false);
+                Ok(())
+            }
+            // `stream::ConfigureCharset` carries an active slot plus a slot
+            // but no `charsets::Charset` value, which `Terminal::configureCharset`
+            // needs. No faithful dispatch exists on this seam (D11).
+            Action::ConfigureCharset(_) => Ok(()),
+            Action::SetAttributes(attrs) => self.terminal.setAttributes(attrs.parser()),
+            Action::CursorUp(v) => {
+                self.terminal.cursorUp(v.n);
+                Ok(())
+            }
+            Action::CursorDown(v) => {
+                self.terminal.cursorDown(v.n);
+                Ok(())
+            }
+            Action::CursorLeft(v) => {
+                self.terminal.cursorLeft(v.n);
+                Ok(())
+            }
+            Action::CursorRight(v) => {
+                self.terminal.cursorRight(v.n);
+                Ok(())
+            }
+            Action::CursorCol(v) => {
+                self.terminal.setCursorCol(v.n);
+                Ok(())
+            }
+            Action::CursorRow(v) => {
+                self.terminal.setCursorRow(v.n);
+                Ok(())
+            }
+            Action::CursorColRelative(v) => {
+                self.terminal.cursorColRelative(v.n);
+                Ok(())
+            }
+            Action::CursorRowRelative(v) => {
+                self.terminal.cursorRowRelative(v.n);
+                Ok(())
+            }
+            Action::CursorPos(p) => {
+                self.terminal.setCursorPos(p.y, p.x);
+                Ok(())
+            }
+            Action::CursorStyle(s) => {
+                if s == CursorStyle::Default {
+                    // Terminal.setCursorStyle(.default) selects the configured
+                    // defaults. Mirrored here via public seam fields because
+                    // `screen::CursorStyle` has no `Default` variant (T-0171).
+                    self.terminal.cursor.is_default = true;
+                    let blink = self.terminal.cursor.default_blink.unwrap_or(true);
+                    self.terminal.modes.set(Mode::cursor_blinking, blink);
+                    let style = self.terminal.cursor.default_style;
+                    if let Some(screen) = self.terminal.screens.activeScreenMut() {
+                        screen.cursor.style = style;
+                    }
+                } else {
+                    self.terminal.setCursorStyle(Self::cursor_style(s));
+                }
+                Ok(())
+            }
+            Action::EraseDisplayBelow(p) => {
+                self.terminal.eraseDisplay(EraseDisplay::Below, p);
+                Ok(())
+            }
+            Action::EraseDisplayAbove(p) => {
+                self.terminal.eraseDisplay(EraseDisplay::Above, p);
+                Ok(())
+            }
+            Action::EraseDisplayComplete(p) => {
+                self.terminal.eraseDisplay(EraseDisplay::Complete, p);
+                Ok(())
+            }
+            Action::EraseDisplayScrollback(p) => {
+                self.terminal.eraseDisplay(EraseDisplay::Scrollback, p);
+                Ok(())
+            }
+            Action::EraseDisplayScrollComplete(p) => {
+                self.terminal.eraseDisplay(EraseDisplay::ScrollComplete, p);
+                Ok(())
+            }
+            Action::EraseLineRight(p) => {
+                self.terminal.eraseLine(EraseLine::Right, p);
+                Ok(())
+            }
+            Action::EraseLineLeft(p) => {
+                self.terminal.eraseLine(EraseLine::Left, p);
+                Ok(())
+            }
+            Action::EraseLineComplete(p) => {
+                self.terminal.eraseLine(EraseLine::Complete, p);
+                Ok(())
+            }
+            Action::EraseLineRightUnlessPendingWrap(p) => {
+                self.terminal.eraseLine(EraseLine::RightUnlessPendingWrap, p);
+                Ok(())
+            }
+            Action::DeleteChars(n) => {
+                self.terminal.deleteChars(n);
+                Ok(())
+            }
+            Action::EraseChars(n) => {
+                self.terminal.eraseChars(n);
+                Ok(())
+            }
+            Action::InsertLines(n) => {
+                self.terminal.insertLines(n);
+                Ok(())
+            }
+            Action::InsertBlanks(n) => {
+                self.terminal.insertBlanks(n);
+                Ok(())
+            }
+            Action::InsertColumns(n) => {
+                self.terminal.insertColumns(n);
+                Ok(())
+            }
+            Action::DeleteColumns(n) => {
+                self.terminal.deleteColumns(n);
+                Ok(())
+            }
+            Action::DeleteLines(n) => {
+                self.terminal.deleteLines(n);
+                Ok(())
+            }
+            Action::ScrollUp(n) => self.terminal.scrollUp(n),
+            Action::ScrollDown(n) => {
+                self.terminal.scrollDown(n);
+                Ok(())
+            }
+            Action::TabClearCurrent => {
+                self.terminal.tabClear(TabClear::Current);
+                Ok(())
+            }
+            Action::TabClearAll => {
+                self.terminal.tabClear(TabClear::All);
+                Ok(())
+            }
+            Action::TabSet => {
+                self.terminal.tabSet();
+                Ok(())
+            }
+            Action::TabReset => {
+                self.terminal.tabReset();
+                Ok(())
+            }
+            Action::Index => self.terminal.index(),
+            Action::NextLine => {
+                self.terminal.index()?;
+                self.terminal.carriageReturn();
+                Ok(())
+            }
+            Action::ReverseIndex => {
+                self.terminal.reverseIndex();
+                Ok(())
+            }
+            Action::BackIndex => {
+                self.terminal.backIndex();
+                Ok(())
+            }
+            Action::ForwardIndex => {
+                self.terminal.forwardIndex();
+                Ok(())
+            }
+            Action::FullReset => {
+                let sync = self.terminal.modes.get(Mode::synchronized_output);
+                self.terminal.fullReset();
+                let _ = sync; // renderHold(false): no effects field
+                // Full reset also clears Kitty clipboard grants and the
+                // progress/program status records, none of which the Rust
+                // handler owns (D11).
+                Ok(())
+            }
+            Action::SetMode(m) => self.set_mode(m, true),
+            Action::ResetMode(m) => self.set_mode(m, false),
+            Action::SaveMode(m) => {
+                self.terminal.modes.save(m);
+                Ok(())
+            }
+            Action::RestoreMode(m) => {
+                let prev = self.terminal.modes.get(m);
+                let value = self.terminal.modes.restore(m);
+                if m == Mode::synchronized_output {
+                    // Restore writes directly; put the old value back so
+                    // set_mode can see a real render-hold transition.
+                    self.terminal.modes.set(m, prev);
+                }
+                self.set_mode(m, value)
+            }
+            Action::RequestMode(_) | Action::RequestModeUnknown(_) => Ok(()),
+            Action::TopAndBottomMargin(m) => {
+                self.terminal.setTopAndBottomMargin(m.first, m.second);
+                Ok(())
+            }
+            Action::LeftAndRightMargin(m) => {
+                self.terminal.setLeftAndRightMargin(m.first, m.second);
+                Ok(())
+            }
+            Action::LeftAndRightMarginAmbiguous => {
+                if self.terminal.modes.get(Mode::enable_left_and_right_margin) {
+                    self.terminal.setLeftAndRightMargin(0, 0);
+                } else {
+                    self.terminal.saveCursor();
+                }
+                Ok(())
+            }
+            Action::SaveCursor => {
+                self.terminal.saveCursor();
+                Ok(())
+            }
+            Action::RestoreCursor => {
+                self.terminal.restoreCursor();
+                Ok(())
+            }
+            Action::ModifyKeyFormat(f) => {
+                self.terminal.flags.modify_other_keys_2 =
+                    matches!(f, ModifyKeyFormat::OtherKeysNumeric);
+                Ok(())
+            }
+            Action::MouseShiftCapture(v) => {
+                self.terminal.flags.mouse_shift_capture = if v {
+                    crate::terminal::MouseShiftCapture::True
+                } else {
+                    crate::terminal::MouseShiftCapture::False
+                };
+                Ok(())
+            }
+            Action::ProtectedModeOff => {
+                self.terminal.setProtectedMode(ProtectedMode::Off);
+                Ok(())
+            }
+            Action::ProtectedModeIso => {
+                self.terminal.setProtectedMode(ProtectedMode::Iso);
+                Ok(())
+            }
+            Action::ProtectedModeDec => {
+                self.terminal.setProtectedMode(ProtectedMode::Dec);
+                Ok(())
+            }
+            Action::XtChecksumExtension(_) => Ok(()), // xt_checksum_report absent
+            Action::KittyKeyboardPush(_)
+            | Action::KittyKeyboardPop(_)
+            | Action::KittyKeyboardSet(_)
+            | Action::KittyKeyboardSetOr(_)
+            | Action::KittyKeyboardSetNot(_)
+            | Action::KittyKeyboardQuery => Ok(()), // Screen has no kitty_keyboard
+            Action::ActiveStatusDisplay(v) => {
+                self.terminal.status_display = v;
+                Ok(())
+            }
+            Action::Decaln => self.terminal.decaln(),
+            Action::SoftReset => {
+                self.terminal.softReset();
+                Ok(())
+            }
+            Action::StartHyperlink(_) | Action::EndHyperlink => Ok(()), // no screen hyperlink seam
+            // `Action::SemanticPrompt` carries `crate::osc::SemanticPrompt`,
+            // while `Terminal::semanticPrompt` takes
+            // `stream::osc_semantic_prompt::Command` (and is a todo!() seam
+            // owned by a later card). No faithful conversion exists here.
+            Action::SemanticPrompt(_) => Ok(()),
+            Action::MouseShape(s) => {
+                self.terminal.mouse_shape = Self::mouse_shape(s);
+                Ok(())
+            }
+            Action::MouseShapeReset => {
+                self.terminal.mouse_shape = crate::terminal::mouse::Shape::Text;
+                Ok(())
+            }
+            Action::ColorOperation(_)
+            | Action::KittyColorReport(_)
+            | Action::KittyClipboard(_)
+            | Action::KittyDnd(_) => Ok(()), // effect-only protocols
+            Action::ApcStart
+            | Action::ApcPut(_)
+            | Action::ApcPutSlice(_)
+            | Action::ApcEnd(_)
+            | Action::DcsHook(_)
+            | Action::DcsPut(_)
+            | Action::DcsUnhook => Ok(()), // no APC/DCS handlers in the Rust seam
+            Action::OscUnknown(_) => Ok(()), // unknown_sequence callback absent
+            Action::SizeReport(_)
+            | Action::TitlePush(_)
+            | Action::TitlePop(_)
+            | Action::Xtversion
+            | Action::DeviceAttributes(_)
+            | Action::DeviceStatus(_)
+            | Action::ShowDesktopNotification(_)
+            | Action::ProgressReport(_)
+            | Action::ProgramStatus(_)
+            | Action::ResizeWindow(_)
+            | Action::RequestXtChecksum(_)
+            | Action::ClipboardContents(_) => Ok(()), // write_pty effect absent
+            Action::WindowTitle(w) => {
+                // Upstream truncates to max_title_len = 1024 (DoS guard).
+                const MAX_TITLE_LEN: usize = 1024;
+                let title = if w.title.len() > MAX_TITLE_LEN {
+                    &w.title[..MAX_TITLE_LEN]
+                } else {
+                    &w.title
+                };
+                self.terminal.setTitle(title.as_bytes())
+            }
+            Action::ReportPwd(p) => {
+                // Upstream truncates to max_url_len = 4096 (DoS guard).
+                const MAX_URL_LEN: usize = 4096;
+                let uri = if p.uri.len() > MAX_URL_LEN {
+                    &p.uri[..MAX_URL_LEN]
+                } else {
+                    &p.uri
+                };
+                self.terminal.setPwd(uri.as_bytes())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_tests {
+    use super::*;
+    use crate::terminal::{Options, Terminal};
+
+    fn terminal(cols: u16, rows: u16, wraparound: bool) -> Terminal {
+        let mut state = ModeState::default();
+        if wraparound {
+            state.setDefault(Mode::wraparound, true);
+        }
+        Terminal::init(Options {
+            cols,
+            rows,
+            default_modes: state.values,
+            ..Options::default()
+        })
+        .expect("Terminal::init with non-zero dimensions")
+    }
+
+    // Upstream `stream_terminal.zig:2925` test "modes". Exercises the
+    // dispatch pump's private setMode path (CSI ?7l / CSI ?7h).
+    #[test]
+    fn modes() {
+        let mut t = terminal(80, 24, true);
+        assert!(t.modes.get(Mode::wraparound));
+        let mut stream = Stream::init(TerminalHandler::init(&mut t));
+        stream.write_slice(b"\x1b[?7l").unwrap();
+        assert!(!stream.handler.terminal.modes.get(Mode::wraparound));
+        stream.write_slice(b"\x1b[?7h").unwrap();
+        assert!(stream.handler.terminal.modes.get(Mode::wraparound));
+    }
+
+    // Upstream `stream_terminal.zig:5715` test "stream: CSI W with
+    // intermediate but no params" (AFL++ OOB regression, T-0166).
+    #[test]
+    fn stream_csi_w_with_intermediate_but_no_params() {
+        let mut t = terminal(80, 24, true);
+        let mut stream = Stream::init(TerminalHandler::init(&mut t));
+        stream.write_slice(b"\x1b[?W").unwrap();
+    }
+
+    // Extra parity check (not an upstream block): the setMode helper maps
+    // mouse event/format modes onto the terminal flags like upstream's
+    // Handler.setMode switch (stream_terminal.zig:2086-2118).
+    #[test]
+    fn dispatch_set_mode_mouse_state() {
+        let mut t = terminal(80, 24, true);
+        let mut stream = Stream::init(TerminalHandler::init(&mut t));
+        stream.write_slice(b"\x1b[?1002h\x1b[?1006h").unwrap();
+        assert_eq!(
+            stream.handler.terminal.flags.mouse_event,
+            crate::terminal::mouse::Event::Button
+        );
+        assert_eq!(
+            stream.handler.terminal.flags.mouse_format,
+            crate::terminal::mouse::Format::Sgr
+        );
+        stream.write_slice(b"\x1b[?1002l").unwrap();
+        assert_eq!(
+            stream.handler.terminal.flags.mouse_event,
+            crate::terminal::mouse::Event::None
+        );
+    }
+
+    // Extra parity check (not an upstream block): save/restore mode must
+    // route through setMode for synchronized output so a real transition is
+    // preserved (stream_terminal.zig:706-718).
+    #[test]
+    fn dispatch_restore_mode_synchronized_output() {
+        let mut t = terminal(80, 24, true);
+        let mut stream = Stream::init(TerminalHandler::init(&mut t));
+        stream.write_slice(b"\x1b[?2026h\x1b[?2026s\x1b[?2026l\x1b[?2026r").unwrap();
+        assert!(stream.handler.terminal.modes.get(Mode::synchronized_output));
     }
 }

@@ -1267,11 +1267,15 @@ impl Terminal {
     }
 
 
+    /// Upstream `Terminal.vtStream` (Terminal.zig:420). A fresh stream with
+    /// fresh parser state; callers that need state across writes must keep
+    /// the returned stream (upstream documents the same).
     pub fn vtStream(&mut self) -> TerminalStream<'_> {
-        todo!()
+        TerminalStream::init(self.vtHandler())
     }
+    /// Upstream `Terminal.vtHandler` (Terminal.zig:428).
     pub fn vtHandler(&mut self) -> crate::stream::TerminalHandler<'_> {
-        todo!()
+        crate::stream::TerminalHandler::init(self)
     }
     pub fn print(&mut self, c: u32) -> Result<(), Error> {
         todo!()

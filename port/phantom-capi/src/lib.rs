@@ -2045,7 +2045,28 @@ pub extern "C" fn ghostty_terminal_set(a0: *mut std::ffi::c_void, a1: std::ffi::
 // upstream/include/ghostty/vt/terminal.h :: GHOSTTY_API void ghostty_terminal_vt_write(GhosttyTerminal terminal, const uint8_t* data, size_t len);
 #[no_mangle]
 pub extern "C" fn ghostty_terminal_vt_write(a0: *mut std::ffi::c_void, a1: *const u8, a2: usize) -> () {
-    todo!("DEFERRED: no backing Rust body in the T-0006 vt seam; see notes/abi/vt-symbols.md")
+    // Upstream src/terminal/c/terminal.zig:1066-1074: a NULL terminal or
+    // NULL data is a no-op; otherwise the bytes go to the wrapper's stream.
+    if a0.is_null() || a1.is_null() || a2 == 0 {
+        return;
+    }
+    unsafe {
+        let wrapper = &mut *(a0 as *mut GhosttyTerminalImpl);
+        let handler = phantom_vt::stream::TerminalHandler::init(&mut wrapper.terminal);
+        let mut stream = phantom_vt::stream::Stream::init(handler);
+        let bytes = std::slice::from_raw_parts(a1, a2);
+        // The C export returns void. The Rust handler propagates terminal
+        // errors rather than carrying upstream's `semantic_failure` flag;
+        // there is no diagnostic sink on this seam, so best-effort
+        // continue-on-error is applied here.
+        let _ = stream.write_slice(bytes);
+        // NOTE: upstream keeps one persistent stream in TerminalWrapper so
+        // parser state survives split writes. `TerminalHandler<'a>` borrows
+        // the terminal, so a self-referential stream cannot be stored in
+        // `GhosttyTerminalImpl`; each call builds a fresh stream. The pinned
+        // C examples send complete sequences per call. Persistent parser
+        // state needs an orchestrator seam card (see T-0172 coverage note).
+    }
 }
 
 // upstream/include/ghostty/vt/terminal.h :: GHOSTTY_API GhosttyResult ghostty_terminal_vt_write_until( GhosttyTerminal terminal, const uint8_t* data, size_t len, uint32_t boundaries, GhosttyTerminalWriteStop* out);
@@ -2162,6 +2183,46 @@ mod terminal_new_tests {
 
             // `ghostty_terminal_free` is a live-handle card; release here so
             // the test does not leak the custom-allocation block.
+            let raw = handle as *mut u8;
+            let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
+            ptr::drop_in_place(handle as *mut GhosttyTerminalImpl);
+            capi_free_layout(wrapper.allocator, raw, len, align_exp);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// T-0172: vt write pump wiring checks (not upstream Zig test blocks)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod terminal_vt_write_tests {
+    use super::*;
+
+    #[test]
+    fn vt_write_ignores_null_arguments() {
+        // Upstream `vt_write` returns immediately for NULL terminal/data.
+        ghostty_terminal_vt_write(ptr::null_mut(), ptr::null(), 0);
+        ghostty_terminal_vt_write(ptr::null_mut(), b"A".as_ptr(), 1);
+    }
+
+    #[test]
+    fn vt_write_feeds_real_handler_state() {
+        let mut handle: *mut c_void = ptr::null_mut();
+        assert_eq!(
+            result::SUCCESS,
+            ghostty_terminal_new(ptr::null(), &mut handle, 80, 24)
+        );
+        // CSI ?7h disables no state that needs the print/plainString seams;
+        // it goes through the real dispatch pump into ModeState.
+        let sequence = b"\x1b[?7h";
+        ghostty_terminal_vt_write(handle, sequence.as_ptr(), sequence.len());
+        unsafe {
+            let wrapper = &*(handle as *const GhosttyTerminalImpl);
+            assert!(wrapper
+                .terminal
+                .modes
+                .get(phantom_vt::stream::Mode::wraparound));
             let raw = handle as *mut u8;
             let (len, align_exp) = (wrapper.alloc_len, wrapper.align_exp);
             ptr::drop_in_place(handle as *mut GhosttyTerminalImpl);
