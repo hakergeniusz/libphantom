@@ -273,3 +273,182 @@ one-line waiver in the batch's coverage report.
 | `upstream/src/terminal/tmux/layout.zig` | 44 |
 | `upstream/src/terminal/tmux/output.zig` | 46 |
 
+## Backfill batch status (append-only row)
+
+| Card | Batch | File blocks | Already ported in W1 | Newly ported | Re-waived (fresh reasons) | Cumulative A1 | Cargo `cargo test -p phantom-vt` | Status |
+|---|---|---:|---:|---:|---:|---:|---|---|
+| `T-132` | screen | 457 | 0 | 4 | 453 | 273/3638 (7.50%) | 331 passed; 6 failed (all sibling `kitty/dnd_command.rs`); 2 ignored; exit 101 | done 2026-11-28 (`notes/coverage/T-132.md`) |
+| `T-130` | parser | 449 | 54 | 144 | 251 | 417/3638 (11.46%) incl. T-132's 4 parallel blocks (413/3638 = 11.35% without) | 490 passed; 2 failed (both in sibling `c/io.rs`, not edited here); 2 ignored; `stream::` filter 260 passed / 0 failed; exit 101 | done 2026-11-28 (`notes/coverage/T-130.md`) |
+
+
+
+## Split sub-batches (a 400-600 block batch did not fit one agent pass)
+Observed 2026-11-28: T-132 (457 blocks) landed 4; T-130 (449) landed 144.
+The following focused sub-batches are the authoritative ranges for the
+remaining backfill work. Totals still partition A1 exactly.
+
+### T-140 (sub-batch of T-131, parser) - 220 blocks
+
+| `upstream/src/terminal/osc/parsers/osc9.zig` | 62 |
+| `upstream/src/terminal/osc/parsers/kitty_desktop_notification.zig` | 58 |
+| `upstream/src/terminal/sgr.zig` | 31 |
+| `upstream/src/terminal/apc/glyph/request.zig` | 19 |
+| `upstream/src/terminal/kitty/clipboard_command.zig` | 19 |
+| `upstream/src/terminal/osc/parsers/iterm2.zig` | 19 |
+| `upstream/src/terminal/apc/glyph/execute.zig` | 12 |
+| `upstream/src/terminal/csi.zig` | 0 |
+
+### T-141 (sub-batch of T-131, parser) - 220 blocks
+
+| `upstream/src/terminal/c/paste.zig` | 17 |
+| `upstream/src/terminal/osc/parsers/program_status.zig` | 17 |
+| `upstream/src/terminal/kitty/clipboard_response.zig` | 15 |
+| `upstream/src/terminal/osc/parsers/color.zig` | 13 |
+| `upstream/src/terminal/osc/parsers/unknown.zig` | 13 |
+| `upstream/src/terminal/apc/glyph/response.zig` | 12 |
+| `upstream/src/terminal/xt_checksum.zig` | 12 |
+| `upstream/src/terminal/apc/glyph/Glossary.zig` | 11 |
+| `upstream/src/terminal/stream_continuation.zig` | 11 |
+| `upstream/src/terminal/dcs.zig` | 10 |
+| `upstream/src/terminal/osc/parsers/kitty_text_sizing.zig` | 9 |
+| `upstream/src/terminal/kitty/clipboard_grants.zig` | 8 |
+| `upstream/src/terminal/osc.zig` | 8 |
+| `upstream/src/terminal/osc/parsers/hyperlink.zig` | 8 |
+| `upstream/src/terminal/c/modes.zig` | 7 |
+| `upstream/src/terminal/device_attributes.zig` | 7 |
+| `upstream/src/terminal/osc/parsers/change_window_title.zig` | 7 |
+| `upstream/src/terminal/c/osc.zig` | 6 |
+| `upstream/src/terminal/osc/parsers/clipboard_operation.zig` | 5 |
+| `upstream/src/terminal/osc/parsers/kitty_color.zig` | 5 |
+| `upstream/src/terminal/osc/parsers/kitty_dnd_protocol.zig` | 5 |
+| `upstream/src/terminal/c/focus.zig` | 4 |
+| `upstream/src/terminal/device_status.zig` | 4 |
+| `upstream/src/terminal/parse_table.zig` | 4 |
+| `upstream/src/terminal/focus.zig` | 2 |
+| `upstream/src/terminal/snapshot/testdata/continuation-apc-v1.hex` | 0 |
+
+### T-142 (sub-batch of T-131, parser) - 12 blocks
+
+| `upstream/src/terminal/c/sgr.zig` | 3 |
+| `upstream/src/terminal/osc/parsers/report_pwd.zig` | 2 |
+| `upstream/src/terminal/charsets.zig` | 1 |
+| `upstream/src/terminal/clipboard.zig` | 1 |
+| `upstream/src/terminal/kitty/clipboard.zig` | 1 |
+| `upstream/src/terminal/osc/parsers/change_window_icon.zig` | 1 |
+| `upstream/src/terminal/osc/parsers/mouse_shape.zig` | 1 |
+| `upstream/src/terminal/osc/parsers/rxvt_extension.zig` | 1 |
+| `upstream/src/terminal/paste.zig` | 1 |
+| `upstream/src/terminal/snapshot/testdata/continuation-dcs-v1.hex` | 0 |
+
+### T-143 (sub-batch of T-133, screen) - 232 blocks
+
+| `upstream/src/terminal/Screen.zig` | 232 |
+| `upstream/src/terminal/hyperlink.zig` | 0 |
+| `upstream/src/terminal/snapshot/testdata/complete-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/history-header-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-loading-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/page-empty-record-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/style-v1.hex` | 0 |
+
+### T-144 (sub-batch of T-133, screen) - 180 blocks
+
+| `upstream/src/terminal/c/render.zig` | 63 |
+| `upstream/src/terminal/style.zig` | 41 |
+| `upstream/src/terminal/SelectionGesture.zig` | 36 |
+| `upstream/src/terminal/size_report.zig` | 6 |
+| `upstream/src/terminal/c/color_scheme.zig` | 5 |
+| `upstream/src/terminal/c/size_report.zig` | 5 |
+| `upstream/src/terminal/size.zig` | 5 |
+| `upstream/src/terminal/snapshot/checkpoint.zig` | 4 |
+| `upstream/src/terminal/StringMap.zig` | 3 |
+| `upstream/src/terminal/c/style.zig` | 3 |
+| `upstream/src/terminal/ScreenSet.zig` | 2 |
+| `upstream/src/terminal/kitty/color.zig` | 2 |
+| `upstream/src/terminal/x11_color.zig` | 2 |
+| `upstream/src/terminal/compress.zig` | 1 |
+| `upstream/src/terminal/fraction.zig` | 1 |
+| `upstream/src/terminal/search.zig` | 1 |
+| `upstream/src/terminal/kitty/graphics_render.zig` | 0 |
+| `upstream/src/terminal/snapshot/testdata/continuation-utf8-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-alternate-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-relative-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/record-page-header-v1.hex` | 0 |
+
+### T-145 (sub-batch of T-134, screen) - 220 blocks
+
+| `upstream/src/terminal/formatter.zig` | 127 |
+| `upstream/src/terminal/color.zig` | 29 |
+| `upstream/src/terminal/hash_map.zig` | 27 |
+| `upstream/src/terminal/bitmap_allocator.zig` | 25 |
+| `upstream/src/terminal/c/snapshot.zig` | 8 |
+| `upstream/src/terminal/mem.zig` | 4 |
+| `upstream/src/terminal/point.zig` | 0 |
+| `upstream/src/terminal/snapshot/testdata/continuation-esc-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/hyperlink-explicit-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-payload-in-history-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/page-header-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/terminal-header-v1.hex` | 0 |
+
+### T-146 (sub-batch of T-134, screen) - 151 blocks
+
+| `upstream/src/terminal/c/color.zig` | 23 |
+| `upstream/src/terminal/snapshot/page.zig` | 22 |
+| `upstream/src/terminal/snapshot/snapshot.zig` | 22 |
+| `upstream/src/terminal/Selection.zig` | 20 |
+| `upstream/src/terminal/c/search.zig` | 18 |
+| `upstream/src/terminal/c/formatter.zig` | 17 |
+| `upstream/src/terminal/snapshot/hyperlink.zig` | 8 |
+| `upstream/src/terminal/Tabstops.zig` | 7 |
+| `upstream/src/terminal/ref_counted_set.zig` | 7 |
+| `upstream/src/terminal/snapshot/style.zig` | 7 |
+| `upstream/src/terminal/snapshot/snapshot.ksy` | 0 |
+| `upstream/src/terminal/snapshot/testdata/envelope-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-animation-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/kitty-source-rect-v1.hex` | 0 |
+| `upstream/src/terminal/snapshot/testdata/screen-header-v1.hex` | 0 |
+
+### T-147 (sub-batch of T-136, terminal) - 511 blocks
+
+| `upstream/src/terminal/Terminal.zig` | 511 |
+| `upstream/src/terminal/c/abi/aarch64-macos.json` | 0 |
+| `upstream/src/terminal/c/result.zig` | 0 |
+| `upstream/src/terminal/kitty/dnd_embed.zig` | 0 |
+| `upstream/src/terminal/kitty/testdata/image-rgb-zlib_deflate-128x96-2147483647-raw.data` | 0 |
+
+### T-148 (sub-batch of T-136, terminal) - 13 blocks
+
+| `upstream/src/terminal/c/build_info.zig` | 13 |
+| `upstream/src/terminal/c/abi/x86_64-linux-gnu.json` | 0 |
+| `upstream/src/terminal/c/types-schema-verify.py` | 0 |
+| `upstream/src/terminal/kitty/testdata/image-png-none-50x76-2147483647-raw.data` | 0 |
+| `upstream/src/terminal/snapshot/AGENTS.md` | 0 |
+
+### T-149 (sub-batch of T-137, terminal) - 214 blocks
+
+| `upstream/src/terminal/c/terminal.zig` | 146 |
+| `upstream/src/terminal/kitty/graphics_exec.zig` | 68 |
+| `upstream/src/terminal/c/AGENTS.md` | 0 |
+| `upstream/src/terminal/compress/AGENTS.md` | 0 |
+| `upstream/src/terminal/res/glitch.txt` | 0 |
+
+### T-150 (sub-batch of T-137, terminal) - 213 blocks
+
+| `upstream/src/terminal/tmux/output.zig` | 46 |
+| `upstream/src/terminal/c/kitty_graphics.zig` | 45 |
+| `upstream/src/terminal/tmux/layout.zig` | 44 |
+| `upstream/src/terminal/kitty/graphics_image.zig` | 40 |
+| `upstream/src/terminal/kitty/graphics_command.zig` | 38 |
+| `upstream/src/terminal/c/abi/symbols.txt` | 0 |
+| `upstream/src/terminal/kitty/dnd_state.zig` | 0 |
+| `upstream/src/terminal/snapshot/fixture.zig` | 0 |
+
+### T-151 (sub-batch of T-137, terminal) - 140 blocks
+
+| `upstream/src/terminal/tmux/control.zig` | 33 |
+| `upstream/src/terminal/search/sliding_window.zig` | 26 |
+| `upstream/src/terminal/search/screen.zig` | 24 |
+| `upstream/src/terminal/snapshot/kitty.zig` | 23 |
+| `upstream/src/terminal/snapshot/screen.zig` | 23 |
+| `upstream/src/terminal/c/grid_ref.zig` | 11 |
+| `upstream/src/terminal/c/selection.zig` | 0 |
+| `upstream/src/terminal/kitty/testdata/image-png-zlib_deflate-50x76-2147483647-raw.data` | 0 |
