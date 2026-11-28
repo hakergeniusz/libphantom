@@ -148,6 +148,10 @@ pub mod dnd {
 pub mod graphics_command;
 /// Mirrors upstream `src/terminal/kitty/graphics_image.zig` (pure helpers).
 pub mod graphics_image;
+/// Mirrors upstream `src/terminal/kitty/graphics_storage.zig` (pure helpers).
+pub mod graphics_storage;
+/// Mirrors upstream `src/terminal/kitty/graphics_exec.zig` (pure helpers).
+pub mod graphics_exec;
 /// Mirrors upstream `src/terminal/kitty/dnd_command.zig`.
 pub mod dnd_command;
 /// Mirrors upstream `src/terminal/kitty/dnd_response.zig`.
@@ -185,11 +189,20 @@ pub mod graphics {
     }
 
     impl Storage {
+        /// Mirrors the empty-storage default of upstream `ImageStorage` with an
+        /// explicit byte limit (upstream stores the same value in `total_limit`).
         pub fn init(limit_bytes: usize) -> Storage {
-            todo!()
+            Storage {
+                images: Vec::new(),
+                limit_bytes,
+            }
         }
+
+        /// Upstream `ImageStorage.deinit` releases every placement pin and image.
+        /// This seam has no placements, and the owned `Vec<Image>` releases its
+        /// pixel buffers when `self` is consumed here.
         pub fn deinit(self) {
-            todo!()
+            drop(self.images);
         }
     }
 
@@ -197,6 +210,37 @@ pub mod graphics {
     pub struct LoadingImageLimits {
         pub direct: bool,
         pub file: bool,
+    }
+
+    #[cfg(test)]
+    mod storage_tests {
+        use super::*;
+
+        // Extra parity check for the filled T-0006 seam bodies (no upstream
+        // test block: upstream ImageStorage has no init(limit_bytes) method).
+        #[test]
+        fn storage_init_starts_empty_with_limit() {
+            let s = Storage::init(320 * 1000 * 1000);
+            assert!(s.images.is_empty());
+            assert_eq!(320 * 1000 * 1000, s.limit_bytes);
+            let s = Storage::init(0);
+            assert!(s.images.is_empty());
+            assert_eq!(0, s.limit_bytes);
+        }
+
+        // Extra parity check: consuming deinit drops all owned image data.
+        #[test]
+        fn storage_deinit_releases_images() {
+            let mut s = Storage::init(16);
+            s.images.push(Image {
+                id: 1,
+                width: 1,
+                height: 1,
+                data: vec![0xff; 4],
+            });
+            assert_eq!(1, s.images.len());
+            s.deinit();
+        }
     }
 }
 
