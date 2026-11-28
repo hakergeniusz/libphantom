@@ -23,6 +23,10 @@
 //! public vt root: upstream `src/lib_vt.zig`. `src/terminal.zig` does not exist
 //! at this pin.
 
+// T-0163e: self-contained Terminal state-machine bodies for the upstream
+// 14000-15999 test region (declaration seams stay untouched).
+pub mod region_body;
+
 // ---------------------------------------------------------------------------
 // build_options.zig
 // ---------------------------------------------------------------------------
