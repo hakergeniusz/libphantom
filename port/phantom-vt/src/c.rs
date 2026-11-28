@@ -13,6 +13,7 @@
 // Upstream: src/terminal/c/size_report.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/modes.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/color_scheme.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/terminal/c/color.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/focus.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/build_info.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/terminal/c/grid_ref.zig @ c4b980bff796ec248a395241593779c5bfa08a29
@@ -162,6 +163,8 @@ fn write_fixed(bytes: &[u8], out: Option<&mut [u8]>, written: &mut usize) -> Res
 pub mod io;
 /// Mirrors upstream `src/terminal/c/sys.zig`.
 pub mod sys;
+/// Mirrors upstream `src/terminal/c/color.zig` (colour C encoder seam).
+pub mod color;
 /// Mirrors upstream `src/terminal/c/terminal.zig` (NULL-check prefix).
 pub mod terminal;
 /// Mirrors upstream `src/terminal/c/grid_ref.zig` (NULL-check prefix).
