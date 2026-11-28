@@ -102,3 +102,4 @@
 {"id":"T-0193","type":"w4","area":"W4-B1","title":"B1 Screen/Page/snapshot residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0194","type":"w4","area":"W4-B1","title":"B1 kitty/C residual","status":"queued","deps":["T-0310"],"outputs":["port/phantom-vt"],"owner":null}
 {"id":"T-0195","type":"w4","area":"W4-B1","title":"B1 config/input/font/render residual","status":"queued","deps":["T-0310"],"outputs":["port/"],"owner":null}
+{"id":"T-0196","type":"interface","area":"W35","title":"DECBI/DECFI escape dispatch","status":"done","deps":["T-0190"],"outputs":["port/phantom-vt"],"owner":"orchestrator"}

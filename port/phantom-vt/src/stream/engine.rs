@@ -173,6 +173,8 @@ impl<H: Handler> Stream<H> {
         }
         if !esc.intermediates.is_empty() { return Ok(()); }
         let a = match esc.final_byte {
+            b'6' => Action::BackIndex,   // DECBI, upstream stream.zig:3227
+            b'9' => Action::ForwardIndex, // DECFI, upstream stream.zig:3238
             b'c' => Action::FullReset,
             b'D' => Action::Index,
             b'E' => Action::NextLine,
