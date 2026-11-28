@@ -9,4 +9,7 @@ phantom-util = { path = "../phantom-util" }
 
 [features]
 default = []
+# A14 (D10): default-off feature. The API surface is ported for both configurations;
+# the imgui-backed rendering bodies remain stubbed because imgui-glow-renderer 0.13.0
+# requires glow ^0.14 while D9 pins glow 0.18.0 (renderer pin unresolved).
 inspector = []

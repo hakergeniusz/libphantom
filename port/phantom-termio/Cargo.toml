@@ -10,3 +10,10 @@ phantom-vt = { path = "../phantom-vt" }
 phantom-core = { path = "../phantom-core" }
 phantom-os = { path = "../phantom-os" }
 phantom-render = { path = "../phantom-render" }
+
+# D1 (notes/decisions.md): tokio current-thread runtime behind the IoSeam
+# trait. mio/rustix stay available as the syscall fallback layer. Versions are
+# pinned by D1 and must not be drifted inside a W1 area card.
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros", "process"] }
+mio = { version = "1.2.5", features = ["os-poll", "os-ext"] }
+rustix = { version = "1.1.6", features = ["process", "termios", "pty", "fs"] }

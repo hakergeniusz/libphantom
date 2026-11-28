@@ -1,0 +1,15 @@
+[package]
+name = "phantom-corpus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phantom-vt = { path = "../phantom-vt" }
+
+[dev-dependencies]
+criterion = "0.5.1"
+
+[[bench]]
+name = "synthetic"
+harness = false

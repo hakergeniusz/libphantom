@@ -10,4 +10,8 @@ phantom-vt = { path = "../phantom-vt" }
 phantom-font = { path = "../phantom-font" }
 phantom-os = { path = "../phantom-os" }
 
+glow = "0.18.0"
+glutin = { version = "0.32.3", default-features = false, features = ["egl"] }
+raw-window-handle = "0.6.2"
+
 [build-dependencies]

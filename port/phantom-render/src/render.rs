@@ -10,177 +10,89 @@
 // Upstream: src/renderer/generic.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/renderer/cursor.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
-//! `src/renderer.zig` façade (A10). glow 0.18.0 / glutin 0.32.3 are added by W1.
+//! `src/renderer.zig` facade (A10). The OpenGL backend and the GLSL assets
+//! are ported under `opengl`; Metal remains deferred (PLAN.md section 2).
 
+pub mod backend;
+pub mod cell;
+pub mod cursor;
+pub mod generic;
+pub mod image;
+pub mod link;
+pub mod message;
+pub mod opengl;
+pub mod options;
+pub mod overlay;
+pub mod row;
+pub mod shadertoy;
+pub mod size;
+pub mod state;
+pub mod thread;
+
+pub use backend::Backend;
+pub use cursor::Style as CursorStyle;
+pub use message::Message;
+pub use options::{DerivedConfig as RendererDerivedConfig, Options};
+pub use size::{
+    CellSize, Coordinate, CoordinateTag, GridSize, GridUnit, Padding, PaddingBalance,
+    ScreenSize, Size,
+};
+pub use state::State;
+
+/// The app-scoped render device from which surface renderers are created.
+pub use opengl::Device;
+
+/// The health status of a renderer. Shared across all backends so embedders
+/// can use one enum (upstream `enum(c_int)` = GHOSTTY_RENDERER_HEALTH_*).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaddingBalance {
-    Left,
-    Center,
-    Right,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct CellSize {
-    pub width: f64,
-    pub height: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct ScreenSize {
-    pub width: f64,
-    pub height: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct GridSize {
-    pub cols: u16,
-    pub rows: u16,
-}
-
-pub type GridUnit = u16;
-
-#[derive(Debug, Clone, Copy)]
-pub struct Padding {
-    pub top: f64,
-    pub right: f64,
-    pub bottom: f64,
-    pub left: f64,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct Size {
-    pub screen: ScreenSize,
-    pub cell: CellSize,
-    pub grid: GridSize,
-    pub padding: Padding,
-}
-
-impl Size {
-    pub fn grid(&self) -> GridSize {
-        todo!()
-    }
-    pub fn terminal(&self) -> ScreenSize {
-        todo!()
-    }
-    pub fn balancePadding(&mut self, balance: PaddingBalance) {
-        todo!()
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub enum Coordinate {
-    Surface { x: f64, y: f64 },
-    Terminal { x: f64, y: f64 },
-    Grid { x: GridUnit, y: GridUnit },
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
+#[repr(i32)]
 pub enum Health {
-    Healthy,
-    Degraded,
-    Failed,
+    Healthy = 0,
+    Unhealthy = 1,
 }
 
+/// Renderer errors. Upstream uses Zig error sets; the port uses one enum with
+/// the same cases plus the deferred native-toolchain case for ShaderToy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorStyle {
-    Block,
-    BlinkBlock,
-    Underline,
-    BlinkUnderline,
-    Bar,
-    BlinkBar,
+pub enum Error {
+    OpenGLFailed,
+    ShaderCompileFailed,
+    FramebufferIncomplete,
+    UploadFailed,
+    OutOfMemory,
+    Invalid,
 }
 
-pub enum Backend {
-    OpenGL,
-    Metal,
-}
+/// The implementation to use for the renderer. Upstream chooses this at
+/// comptime; on Linux the port always uses the OpenGL backend.
+pub type GenericRenderer<G> = generic::Renderer<G>;
+pub type Renderer = generic::Renderer<opengl::OpenGL<'static>>;
 
-pub struct Device {
-    pub backend: Backend,
-}
+/// Mirror of upstream's module-level `cursorStyle`.
+pub const cursorStyle: cursor::Style = cursor::style_default;
 
-pub struct Options {
-    pub device: *mut Device,
-    pub config: RendererDerivedConfig,
-    pub font_grid: *mut phantom_font::SharedGrid,
-    pub size: Size,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-pub struct RendererDerivedConfig {
-    pub antialiasing: bool,
-}
-
-pub struct Renderer<G> {
-    pub options: Options,
-    pub graphics: std::marker::PhantomData<G>,
-}
-
-pub type GenericRenderer<G> = Renderer<G>;
-
-pub struct State {
-    pub terminal: *mut phantom_vt::Terminal,
-    pub inspector: Option<*mut std::ffi::c_void>,
-    pub demand: std::sync::atomic::AtomicU32,
-    pub handoff_gen: std::sync::atomic::AtomicU32,
-}
-
-impl State {
-    pub fn lockDemand(&mut self) {
-        todo!()
-    }
-    pub fn unlockDemand(&mut self) {
-        todo!()
-    }
-    pub fn yieldToDemand(&mut self) {
-        todo!()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    Crash,
-    Focus(bool),
-    Resize(Size),
-    Health(Health),
-    /// Upstream payload is `*const config::Config`; re-pointed via an
-    /// orchestrator card to avoid a phantom-core <-> phantom-render cycle.
-    ChangeConfig,
-    SearchMatches(Vec<String>),
-    FontGrid,
-}
-
-pub struct Thread {
-    pub mailbox: Vec<Message>,
-}
-
-pub struct Overlay {
-    pub visible: bool,
-}
-
-pub mod shadertoy {
-    pub fn compile(source: &str) -> Result<(), Error> {
-        todo!()
+    // upstream test: "ghostty.h Health". The C header check is an ABI wiring
+    // step (W2); the Rust mirror asserts the same discriminants that
+    // GHOSTTY_RENDERER_HEALTH_* declares.
+    #[test]
+    fn ghostty_h_health() {
+        assert_eq!(0, Health::Healthy as i32);
+        assert_eq!(1, Health::Unhealthy as i32);
     }
 
-    #[derive(Debug)]
-    pub enum Error {
-        Compile,
+    // upstream test: anonymous `test { ... }` (refAllDecls smoke).
+    #[test]
+    fn ref_all_decls() {
+        let _ = core::mem::size_of::<Size>();
+        let _ = core::mem::size_of::<Message>();
+        let _ = core::mem::size_of::<State>();
+        let _ = core::mem::size_of::<cell::Contents>();
+        let _ = core::mem::size_of::<opengl::shaders::Uniforms>();
+        let _ = core::mem::size_of::<shadertoy::Uniforms>();
+        let _ = cursorStyle;
     }
-}
-
-pub mod cursor {
-    pub use super::CursorStyle as Style;
-    pub const style: Style = Style::Block;
-}
-
-pub mod OpenGL {
-    pub struct Pipeline;
-    pub struct Frame;
-}
-
-/// Metal backend deferred on Linux (PLAN.md section 2).
-pub mod Metal {
-    pub struct Device;
 }

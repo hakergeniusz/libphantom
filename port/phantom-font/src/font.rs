@@ -15,6 +15,24 @@
 // Port date: 2026-11-28
 //! `src/font/` façade (A9). Font binaries/licenses ship verbatim in W1.
 
+pub mod be;
+pub mod embedded;
+pub mod opentype;
+pub mod atlas;
+pub mod metrics;
+pub mod discovery;
+pub mod face;
+pub mod shaper;
+pub mod shape;
+pub mod sprite;
+pub mod codepoint_map;
+pub mod codepoint_resolver;
+pub mod glyph;
+pub mod glyf_rasterize;
+pub mod shared_grid;
+pub mod shared_grid_set;
+pub mod nerd_font_attributes;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Style {
@@ -84,83 +102,6 @@ impl Atlas {
     }
 }
 
-pub mod discovery {
-    use super::*;
-
-    #[derive(Debug, Clone)]
-    pub struct Descriptor {
-        pub path: String,
-        pub family: String,
-        pub style: Style,
-        pub index: u32,
-    }
-
-    pub struct Discover {
-        pub descriptors: Vec<Descriptor>,
-    }
-
-    impl Discover {
-        pub fn init(alloc: phantom_util::Allocator) -> Result<Discover, Error> {
-            todo!()
-        }
-        pub fn deinit(self) {
-            todo!()
-        }
-        pub fn query(&mut self, family: &str) -> Vec<Descriptor> {
-            todo!()
-        }
-    }
-}
-
-pub mod face {
-    use super::*;
-
-    #[derive(Debug, Clone, Copy)]
-    pub struct DesiredSize {
-        pub points: f32,
-        pub dpi: u32,
-    }
-
-    pub struct Face {
-        pub descriptor: discovery::Descriptor,
-        pub size: DesiredSize,
-    }
-
-    impl Face {
-        pub fn init(desc: discovery::Descriptor, size: DesiredSize) -> Result<Face, Error> {
-            todo!()
-        }
-        pub fn deinit(self) {
-            todo!()
-        }
-    }
-}
-
-pub mod shaper {
-    use super::*;
-
-    #[derive(Debug, Clone)]
-    pub struct Run {
-        pub glyphs: Vec<u32>,
-        pub advances: Vec<f32>,
-    }
-
-    pub struct Shaper {
-        pub face: face::Face,
-    }
-
-    impl Shaper {
-        pub fn init(face: face::Face) -> Result<Shaper, Error> {
-            todo!()
-        }
-        pub fn shape(&mut self, text: &str) -> Result<Run, Error> {
-            todo!()
-        }
-    }
-
-    pub type ShaperCache = Vec<Run>;
-}
-
 pub struct Collection {
     pub faces: Vec<face::Face>,
 }
@@ -211,18 +152,24 @@ pub struct Library {
     pub descriptors: Vec<discovery::Descriptor>,
 }
 
-pub mod opentype {
+// upstream test { refAllDecls(@This()) } (src/font/main.zig:75)
+#[cfg(test)]
+mod tests {
     use super::*;
-
-    pub fn parse(data: &[u8]) -> Result<(), Error> {
-        todo!()
-    }
-}
-
-pub mod sprite {
-    use super::*;
-
-    pub fn draw(data: &mut [u8]) -> Result<(), Error> {
-        todo!()
+    #[test]
+    fn ref_all_decls() {
+        let _ = std::mem::size_of::<Atlas>();
+        let _ = std::mem::size_of::<Collection>();
+        let _ = std::mem::size_of::<Glyph>();
+        let _ = std::mem::size_of::<Metrics>();
+        let _ = std::mem::size_of::<SharedGrid>();
+        let _ = std::mem::size_of::<SharedGridSet>();
+        let _ = std::mem::size_of::<Sprite>();
+        let _ = std::mem::size_of::<opentype::SVG>();
+        let _ = std::mem::size_of::<opentype::OS2>();
+        let _ = std::mem::size_of::<opentype::Post>();
+        let _ = std::mem::size_of::<opentype::Hhea>();
+        let _ = std::mem::size_of::<opentype::Head>();
+        let _ = std::mem::size_of::<opentype::Glyf>();
     }
 }

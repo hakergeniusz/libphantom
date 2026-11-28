@@ -48,3 +48,14 @@ impl Viewer {
         todo!()
     }
 }
+
+#[cfg(test)]
+mod root_tests {
+    // upstream anonymous test in src/terminal/tmux.zig (@ pinned sha)
+    #[test]
+    fn tmux_ref_all_decls() {
+        let _ = super::ControlParser::init;
+        let _ = super::Layout { cells: Vec::new() };
+        let _ = super::output::Packet { bytes: Vec::new() };
+    }
+}

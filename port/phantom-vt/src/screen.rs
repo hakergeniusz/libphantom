@@ -11,6 +11,16 @@
 // Upstream: src/terminal/Tabstops.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Grid state, screen, selection, search, render snapshot (T-0101).
+//!
+//! Ported submodules (T-0101, A1b slice). Each carries its own provenance
+//! header naming the exact upstream file it mirrors.
+pub mod bitmap_allocator;
+pub mod color;
+pub mod compress_lz4;
+pub mod fraction;
+pub mod size;
+pub mod tabstops;
+pub mod x11_color;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgb(pub u32);
@@ -56,8 +66,9 @@ pub struct Style(pub u128);
 pub type StyleId = u16;
 pub const default_id: StyleId = 0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CursorStyle {
+    #[default]
     Block,
     BlinkBlock,
     Underline,

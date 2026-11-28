@@ -10,6 +10,7 @@ members = [
     "phantom-os",
     "phantom-cli",
     "phantom-inspector",
+    "phantom-corpus",
 ]
 
 [workspace.package]

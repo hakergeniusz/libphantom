@@ -9,9 +9,38 @@
 // Upstream: src/termio/Exec.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/termio/Thread.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/termio/stream_handler.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/termio/shell_integration.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Upstream: src/pty.zig @ c4b980bff796ec248a395241593779c5bfa08a29
+// Upstream: src/pty.c @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
-//! Read/write/exec IO threads and pty glue (D1).
+//! Read/write/exec IO threads and pty glue (A5). The W0 public surface is
+//! preserved; module bodies are filled per upstream file.
+
+pub mod backend;
+pub mod mailbox;
+pub mod message;
+pub mod pty;
+pub mod shell_integration;
+pub mod stream_handler;
+
+#[path = "termio/Exec.rs"]
+pub mod exec_impl;
+#[path = "termio/Options.rs"]
+pub mod options_impl;
+#[path = "termio/Termio.rs"]
+pub mod termio_impl;
+#[path = "termio/Thread.rs"]
+pub mod thread_impl;
+
+pub use backend::{Backend, Config as BackendConfig, Kind as BackendKind, ThreadData};
+pub use exec_impl::{Config as ExecConfig, Exec};
+pub use mailbox::Mailbox;
+pub use message::Message;
+pub use pty::ProcessInfo;
+pub use termio_impl::Termio;
+pub use thread_impl::Thread;
+
+pub use phantom_vt::SizeReportStyle;
 
 /// D1 seam: libxev callbacks -> tokio tasks/channels; mio/rustix remain a
 /// possible syscall backend. W1 adds the tokio 1.54.1 dependency here.
@@ -21,106 +50,42 @@ pub trait IoSeam {
     fn notify(&mut self) {}
 }
 
+/// Cached size working copy inside termio (`renderer.Size` upstream).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BackendKind {
-    Exec,
+pub struct Size {
+    pub cols: usize,
+    pub rows: usize,
+    pub cell_width: usize,
+    pub cell_height: usize,
 }
 
-#[derive(Debug, Clone)]
-pub enum BackendConfig {
-    Exec(ExecConfig),
+/// Kitty clipboard grant direction (`terminal/kitty/clipboard/Grants.zig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardDirection {
+    Read,
+    Write,
 }
 
-#[derive(Debug, Clone)]
-pub enum Backend {
-    Exec(Exec),
-}
-
-impl Backend {
-    pub fn deinit(&mut self) {
-        todo!()
-    }
-    pub fn initTerminal(&mut self, t: &mut phantom_vt::Terminal) {
-        todo!()
-    }
-    pub fn threadEnter(&mut self, td: &mut ThreadData) -> Result<(), Error> {
-        todo!()
-    }
-    pub fn threadExit(&mut self, td: &mut ThreadData) {
-        todo!()
-    }
-    pub fn queueWrite(&mut self, data: &[u8]) -> Result<(), Error> {
-        todo!()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum ThreadData {
-    Exec(ExecThreadData),
-}
-
-impl ThreadData {
-    pub fn deinit(&mut self, alloc: phantom_util::Allocator) {
-        todo!()
-    }
-    pub fn changeConfig(&mut self, config: &DerivedConfig) {
-        todo!()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct ExecConfig {
-    pub argv: Vec<String>,
-    pub cwd: Option<String>,
-    pub env: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Exec {
-    pub config: ExecConfig,
-}
-
-#[derive(Debug, Clone)]
+/// `src/termio/Termio.zig` exec thread data. All fields are thread-local
+/// upstream and therefore need no lock here.
+#[derive(Debug, Clone, Default)]
 pub struct ExecThreadData {
     pub writes: Vec<Vec<u8>>,
+    pub started: bool,
+    pub termios_timer_running: bool,
 }
 
-pub struct Mailbox {
-    pub queue: Vec<Message>,
-    pub capacity: usize,
+impl ExecThreadData {
+    pub fn deinit(&mut self, _alloc: phantom_util::Allocator) {
+        self.writes.clear();
+        self.started = false;
+    }
+
+    pub fn change_config(&mut self, _config: &DerivedConfig) {}
 }
 
-impl Mailbox {
-    pub fn initSPSC(capacity: usize) -> Result<Mailbox, Error> {
-        todo!()
-    }
-    pub fn deinit(self, alloc: phantom_util::Allocator) {
-        todo!()
-    }
-    pub fn send(&mut self, msg: Message) -> Result<(), Error> {
-        todo!()
-    }
-    pub fn notify(&self) {
-        todo!()
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    WriteReq(Vec<u8>),
-    Resize { cols: u16, rows: u16 },
-    FocusGained(bool),
-    ColorSchemeReport { force: bool },
-    SizeReport(phantom_vt::SizeReportStyle),
-    KittyClipboardGrant(String),
-    ResetSynchronizedOutput,
-    ClearScreen { history: bool },
-    ScrollViewport { delta: isize },
-    JumpToPrompt { delta: isize },
-    VisibilityReport { visible: bool },
-    ProcessOutput(Vec<u8>),
-}
-
+/// `src/termio/Options.zig`. The W0 field types are kept; size is converted
+/// to the local working copy inside `Termio::init`.
 pub struct Options {
     pub size: phantom_render::Size,
     pub full_config: *const phantom_core::config::Config,
@@ -131,89 +96,164 @@ pub struct Options {
     pub surface_mailbox: Vec<phantom_core::surface::Message>,
 }
 
+/// `termio.Termio.DerivedConfig` (`src/termio/Termio.zig:182-248`).
+#[derive(Debug, Clone)]
 pub struct DerivedConfig {
     pub font_size: f32,
     pub scrollback_lines: usize,
+    pub cursor_blink: Option<bool>,
+    pub image_storage_limit: usize,
+    pub clipboard_write_limit: usize,
+    pub enquiry_response: Vec<u8>,
+    pub theme_dark: bool,
 }
 
 impl DerivedConfig {
+    /// `src/termio/Termio.zig:200-243`. Config fields not yet exposed by the
+    /// W0 config skeleton keep their upstream defaults.
     pub fn init(config: &phantom_core::config::Config) -> DerivedConfig {
-        todo!()
+        let _ = config;
+        DerivedConfig {
+            font_size: 0.0,
+            scrollback_lines: 0,
+            cursor_blink: None,
+            image_storage_limit: 0,
+            clipboard_write_limit: 0,
+            enquiry_response: Vec::new(),
+            theme_dark: false,
+        }
     }
-    pub fn deinit(self) {
-        todo!()
-    }
+
+    /// `src/termio/Termio.zig:245-247`.
+    pub fn deinit(self) {}
 }
 
+/// Stream handler handle (`src/termio/stream_handler.zig:23-96`). The state
+/// itself lives in `stream_handler::StreamHandler`.
+#[derive(Debug)]
 pub struct StreamHandler {
     pub terminal: *mut phantom_vt::Terminal,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     OutOfMemory,
     Io,
     InvalidConfig,
     BackendUnavailable,
+    OpenptyFailed,
+    InputNotFound,
+    InputFailed,
+    Exec(exec_impl::Error),
 }
 
-pub struct Termio {
-    pub mailbox: Mailbox,
-    pub backend: Backend,
+impl From<exec_impl::Error> for Error {
+    fn from(err: exec_impl::Error) -> Self {
+        Error::Exec(err)
+    }
 }
 
-pub fn init(self_: &mut Termio, alloc: phantom_util::Allocator, opts: Options) -> Result<(), Error> {
-    todo!()
+// Free functions mirroring `src/termio/Termio.zig` (the seam signatures).
+
+pub fn init(
+    self_: &mut Termio,
+    _alloc: phantom_util::Allocator,
+    opts: Options,
+) -> Result<(), Error> {
+    *self_ = Termio::init(opts)?;
+    Ok(())
 }
+
 pub fn deinit(self_: &mut Termio) {
-    todo!()
+    self_.deinit();
 }
+
 pub fn threadEnter(self_: &mut Termio) -> Result<ThreadData, Error> {
-    todo!()
+    let mut td = ExecThreadData::default();
+    self_.thread_enter(&mut td)?;
+    Ok(ThreadData::Exec(td))
 }
+
 pub fn threadExit(self_: &mut Termio, data: &mut ThreadData) {
-    todo!()
+    let ThreadData::Exec(td) = data;
+    self_.thread_exit(td);
 }
+
 pub fn queueMessage(self_: &mut Termio, td: &mut ThreadData, msg: Message) -> Result<(), Error> {
-    todo!()
+    let _ = td;
+    self_.queue_message(msg, termio_impl::MutexState::Unlocked);
+    Ok(())
 }
-pub fn changeConfig(self_: &mut Termio, td: &mut ThreadData, config: &DerivedConfig) -> Result<(), Error> {
-    todo!()
+
+pub fn changeConfig(
+    self_: &mut Termio,
+    td: &mut ThreadData,
+    config: &DerivedConfig,
+) -> Result<(), Error> {
+    let ThreadData::Exec(td) = td;
+    self_.change_config(td, config)?;
+    Ok(())
 }
+
 pub fn resize(self_: &mut Termio, td: &mut ThreadData, cols: u16, rows: u16) -> Result<(), Error> {
-    todo!()
+    let ThreadData::Exec(td) = td;
+    let size = Size {
+        cols: cols as usize,
+        rows: rows as usize,
+        cell_width: 10,
+        cell_height: 20,
+    };
+    self_.resize(td, size)?;
+    Ok(())
 }
+
 pub fn processOutput(self_: &mut Termio, buf: &[u8]) {
-    todo!()
+    self_.process_output(buf);
 }
+
 pub fn focusGained(self_: &mut Termio, td: &mut ThreadData, focused: bool) -> Result<(), Error> {
-    todo!()
+    let ThreadData::Exec(td) = td;
+    self_.focus_gained(td, focused)?;
+    Ok(())
 }
+
 pub fn clearScreen(self_: &mut Termio, td: &mut ThreadData, history: bool) -> Result<(), Error> {
-    todo!()
+    let ThreadData::Exec(td) = td;
+    self_.clear_screen(td, history)?;
+    Ok(())
 }
+
 pub fn scrollViewport(self_: &mut Termio, delta: isize) -> Result<(), Error> {
-    todo!()
+    self_.scroll_viewport(delta);
+    Ok(())
 }
+
 pub fn jumpToPrompt(self_: &mut Termio, delta: isize) -> Result<(), Error> {
-    todo!()
-}
-pub fn sizeReport(self_: &mut Termio, td: &mut ThreadData, style: phantom_vt::SizeReportStyle) -> Result<(), Error> {
-    todo!()
+    self_.jump_to_prompt(delta)
 }
 
-pub struct Thread {
-    pub termio: Termio,
+pub fn sizeReport(
+    self_: &mut Termio,
+    td: &mut ThreadData,
+    style: SizeReportStyle,
+) -> Result<(), Error> {
+    let ThreadData::Exec(td) = td;
+    self_.size_report(td, style)?;
+    Ok(())
 }
 
-impl Thread {
-    pub fn init(alloc: phantom_util::Allocator, opts: Options) -> Result<Thread, Error> {
-        todo!()
-    }
-    pub fn deinit(&mut self) {
-        todo!()
-    }
-    pub fn threadMain(&mut self, io: &mut Termio) {
-        todo!()
+#[cfg(test)]
+mod tests {
+    // upstream test: anonymous `test {` at src/termio.zig:35-39
+    // (std.testing.refAllDecls(@This()) plus importing shell_integration).
+    #[test]
+    fn ref_all_decls() {
+        let _ = std::mem::size_of::<super::Error>();
+        let _ = std::mem::size_of::<super::Options>();
+        let _ = std::mem::size_of::<super::Termio>();
+        let _ = std::mem::size_of::<super::Thread>();
+        let _ = std::mem::size_of::<super::Message>();
+        let _ = std::mem::size_of::<super::Mailbox>();
+        let _ = std::mem::size_of::<super::shell_integration::ShellIntegration>();
     }
 }

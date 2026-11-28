@@ -1,131 +1,90 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2026 libphantom contributors (MIT)
 // Upstream: src/cli.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/args.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/action.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/ghostty.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/diagnostics.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/helpgen.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/show_config.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/validate_config.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/list_fonts.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/list_keybinds.zig @ c4b980bff796ec248a395241593779c5bfa08a29
-// Upstream: src/cli/list_actions.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
-//! CLI + actions (+show-config, +validate-config, +list-fonts, ...).
+//! CLI + actions (`src/cli.zig`, `src/cli/`, `src/helpgen.zig`).
 
-#[derive(Debug, Clone)]
-pub struct Location {
-    pub line: usize,
-    pub column: usize,
-}
+pub mod action;
+pub mod args;
+pub mod diagnostics;
+pub mod ghostty;
+pub mod help_strings;
+pub mod helpgen;
 
-#[derive(Debug, Clone)]
-pub struct Diagnostic {
-    pub message: String,
-    pub location: Option<Location>,
-}
+pub mod CommaSplitter;
+pub mod Pager;
 
-#[derive(Debug)]
-pub struct DiagnosticList {
-    pub diagnostics: Vec<Diagnostic>,
-}
+pub mod boo;
+pub mod crash_report;
+pub mod edit_config;
+pub mod explain_config;
+pub mod help;
+pub mod list_actions;
+pub mod list_colors;
+pub mod list_fonts;
+pub mod list_keybinds;
+pub mod list_themes;
+pub mod new_tab;
+pub mod new_window;
+pub mod show_config;
+pub mod show_face;
+pub mod ssh;
+pub mod ssh_cache;
+pub mod toggle_quick_terminal;
+pub mod tui;
+pub mod validate_config;
+pub mod version;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action {
-    ShowConfig,
-    ValidateConfig,
-    ListFonts,
-    ListKeybinds,
-    ListActions,
-    ListColors,
-    ListThemes,
-    Help,
-    Version,
-    NewWindow,
-    NewTab,
-    None,
-}
+pub use action::{DetectError, SpecialCase};
+pub use diagnostics::{Diagnostic, DiagnosticList, Location};
+pub use ghostty::Action;
 
-pub mod args {
-    use super::*;
+/// Mirrors upstream `cli.zig` re-exports of `compatibilityRenamed` and
+/// `CompatibilityHandler`.
+pub use args::compatibility_renamed;
 
-    #[derive(Debug)]
-    pub enum Error {
-        InvalidArgument,
-        MissingValue,
-        UnknownOption,
-    }
-
-    #[derive(Debug, Clone)]
-    pub struct Args {
-        pub values: Vec<String>,
-    }
-
-    pub fn parse(argv: &[String]) -> Result<Args, Error> {
-        todo!()
-    }
-
-    pub trait CompatibilityHandler<T> {
-        fn renamed(&self, old: &str, new: &str) -> Option<T>;
-    }
-
-    pub fn compatibilityRenamed<T>(old: &str, new: &str) -> Option<T> {
-        todo!()
-    }
-
-    pub fn parseBool(v: &str) -> Result<bool, Error> {
-        todo!()
-    }
-
-    pub struct LineIterator {
-        pub lines: Vec<String>,
-        pub idx: usize,
-    }
-
-    impl LineIterator {
-        pub fn init(text: &str) -> LineIterator {
-            todo!()
-        }
-        pub fn next(&mut self) -> Option<String> {
-            todo!()
-        }
+/// The CLI entry point: detect a `+` action and run it (upstream
+/// `ghostty::main` + action dispatch seam).
+pub fn main(argv: &[String]) -> Result<u8, ghostty::RunError> {
+    let detected = action::detect_args::<Action>(argv).map_err(|_| ghostty::RunError::Other)?;
+    match detected {
+        Some(action) => action.run(),
+        None => help::run(),
     }
 }
 
-pub mod action {
-    use super::*;
-
-    #[derive(Debug)]
-    pub enum DetectError {
-        UnknownAction,
-    }
-
-    pub fn detectArgs(argv: &[String]) -> Result<Option<Action>, DetectError> {
-        todo!()
-    }
-}
-
-pub mod ghostty {
-    use super::*;
-
-    pub fn main(argv: &[String]) -> Result<(), super::args::Error> {
-        todo!()
-    }
-}
-
+/// Skeleton façade helpers (kept as public seams for other crates).
 pub fn showConfig(config: &phantom_core::config::Config) -> String {
-    todo!()
+    show_config::show_config_from(config, false)
 }
 pub fn validateConfig(config: &phantom_core::config::Config) -> Vec<Diagnostic> {
-    todo!()
+    validate_config::validate_config(config)
 }
 pub fn listFonts() -> Vec<phantom_font::font::discovery::Descriptor> {
-    todo!()
+    list_fonts::list_fonts()
 }
 pub fn listKeybinds(config: &phantom_core::config::Config) -> String {
-    todo!()
+    list_keybinds::list_keybinds_text(&list_keybinds::Options::default(), Some(config))
 }
-pub fn listActions() -> Vec<Action> {
-    todo!()
+pub fn listActions() -> Vec<&'static str> {
+    help_strings::ACTION_NAMES.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    // upstream test: `test { std.testing.refAllDecls(@This()); }`
+    // Rust has no reflection equivalent; naming the public items keeps the
+    // same "all declarations compile" intent (D11 section 8).
+    #[test]
+    fn ref_all_decls() {
+        let _: Option<super::Action> = None;
+        let _: Option<super::Diagnostic> = None;
+        let _: Option<super::DiagnosticList> = None;
+        let _: Option<super::Location> = None;
+        let _: Option<super::DetectError> = None;
+        let _ = super::args::parse_bool as fn(&str) -> Result<bool, super::args::Error>;
+        let _ = super::action::detect_args::<super::Action>
+            as fn(&[String]) -> Result<Option<super::Action>, super::DetectError>;
+        let _ = super::helpgen::generate as fn(&str, &[(&str, &str)], &str) -> String;
+    }
 }

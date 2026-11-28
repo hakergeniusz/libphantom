@@ -18,317 +18,57 @@
 // Port date: 2026-11-28
 //! Byte-in/action-out parser seam (T-0100).
 
+pub mod parse_table;
+pub mod parser;
+pub mod osc_parser;
+pub mod utf8_decoder;
+pub mod charsets;
+pub mod modes;
+pub mod sgr;
+pub mod xt_checksum;
+pub mod device_attributes;
+pub mod device_status;
+pub mod focus;
+pub mod csi;
+pub mod ansi;
+pub mod dcs;
+pub mod apc;
+pub mod paste;
+pub mod clipboard;
+pub mod continuation;
+pub mod engine;
+
+pub use engine::Stream;
+
 // ---- Parser.zig ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParserState {
-    Ground, Escape, EscapeIntermediate, CsiEntry, CsiIntermediate, CsiParam, CsiIgnore,
-    DcsEntry, DcsParam, DcsIntermediate, DcsPassthrough, DcsIgnore, OscString, SosPmApcString,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TransitionAction {
-    None, Ignore, Print, Execute, Collect, Param, EscDispatch, CsiDispatch, Put, OscPut, ApcPut,
-}
-
-pub const MAX_INTERMEDIATE: usize = 4;
-pub const MAX_PARAMS: usize = 24;
-
-#[derive(Debug, Clone)]
-pub struct Csi {
-    pub intermediates: Vec<u8>,
-    pub params: Vec<u16>,
-    pub params_sep: Vec<Sep>,
-    pub final_byte: u8,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Sep {
-    Semicolon,
-    Colon,
-}
-
-#[derive(Debug, Clone)]
-pub struct Esc {
-    pub intermediates: Vec<u8>,
-    pub final_byte: u8,
-}
-
-#[derive(Debug, Clone)]
-pub struct Dcs {
-    pub intermediates: Vec<u8>,
-    pub params: Vec<u16>,
-    pub final_byte: u8,
-}
-
-/// `pub const Action = union(enum)` from Parser.zig.
-#[derive(Debug, Clone)]
-pub enum ParserAction {
-    Print(u32),
-    Execute(u8),
-    CsiDispatch(Csi),
-    EscDispatch(Esc),
-    OscDispatch(crate::osc::Command),
-    DcsHook(Dcs),
-    DcsPut(u8),
-    DcsUnhook,
-    ApcStart,
-    ApcPut(u8),
-    ApcEnd,
-}
-
-pub struct Parser {
-    pub state: ParserState,
-    pub intermediates: [u8; MAX_INTERMEDIATE],
-    pub intermediates_idx: u8,
-    pub params: [u16; MAX_PARAMS],
-    pub params_idx: u8,
-    pub param_acc: u16,
-    pub param_acc_idx: u8,
-    pub osc_parser: crate::osc::Parser,
-}
-
-impl Parser {
-    pub fn init() -> Parser {
-        todo!()
-    }
-    pub fn deinit(&mut self) {
-        todo!()
-    }
-    /// Up to three actions: state exit, transition, entry.
-    pub fn next(&mut self, c: u8) -> [Option<ParserAction>; 3] {
-        todo!()
-    }
-}
+pub use parser::{
+    Csi, Dcs, Esc, MAX_INTERMEDIATE, MAX_PARAMS, Parser, ParserAction, ParserState, Sep, SepList,
+    TransitionAction,
+};
 
 // ---- csi.zig / ansi.zig ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum EraseDisplay {
-    Below = 0,
-    Above = 1,
-    Complete = 2,
-    Scrollback = 3,
-    ScrollComplete = 4,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum EraseLine {
-    Right = 0,
-    Left = 1,
-    Complete = 2,
-    RightUnlessPendingWrap = 3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum TabClear {
-    Current = 0,
-    All = 3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SizeReportStyle {
-    Csi,
-    Xtwinops,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CursorStyle {
-    Default,
-    Block,
-    BlinkBlock,
-    Underline,
-    BlinkUnderline,
-    Bar,
-    BlinkBar,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ModifyKeyFormat {
-    Default,
-    CsiU,
-    Kitty,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectedMode {
-    Off,
-    Iso,
-    Dec,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusDisplay {
-    Auto,
-    Show,
-    Hide,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StatusLineType {
-    None,
-    Sync,
-    Partial,
-    Full,
-}
+pub use csi::{EraseDisplay, EraseLine, Op, SizeReportStyle, TabClear, TitlePushPop};
+pub use ansi::{C0, CursorStyle, ModifyKeyFormat, ProtectedMode, RenditionAspect, StatusDisplay, StatusLineType};
 
 // ---- charsets.zig ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Charset {
-    Ascii = 0,
-    Uk = 1,
-    DecSpecialGraphics = 2,
-    Utf8 = 3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CharsetSlot {
-    G0,
-    G1,
-    G2,
-    G3,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CharsetActiveSlot {
-    G0,
-    G1,
-}
-
-pub const charsetTable: [[u32; 128]; 4] = [[0; 128]; 4];
+pub use charsets::{
+    table as charsetTableFn, Charset, CharsetActiveSlot, CharsetSlot, ASCII_TABLE, BRITISH_TABLE,
+    DEC_SPECIAL_TABLE,
+};
 
 // ---- modes.zig ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-pub enum Mode {
-    ApplicationCursorKeys,
-    ApplicationKeypad,
-    Origin,
-    Autowrap,
-    Insert,
-    ReverseVideo,
-    VisibleCursor,
-    MouseClick,
-    MouseTracking,
-    MouseSgr,
-    AlternateScreen,
-    BracketedPaste,
-    FocusEvents,
-    SynchronizedOutput,
-    KittyKeyboard,
-    GraphemeClusters,
-    Unknown(u16),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModePacked(pub u64);
-
-#[derive(Debug, Clone, Copy)]
-pub struct ModeState {
-    pub values: ModePacked,
-    pub defaults: ModePacked,
-    pub saved: ModePacked,
-}
-
-impl ModeState {
-    pub fn reset(&mut self) {
-        todo!()
-    }
-    pub fn set(&mut self, mode: Mode, value: bool) {
-        todo!()
-    }
-    pub fn setDefault(&mut self, mode: Mode, value: bool) {
-        todo!()
-    }
-    pub fn get(&self, mode: Mode) -> bool {
-        todo!()
-    }
-    pub fn getDefault(&self, mode: Mode) -> bool {
-        todo!()
-    }
-    pub fn save(&mut self, mode: Mode) {
-        todo!()
-    }
-    pub fn restore(&mut self, mode: Mode) -> bool {
-        todo!()
-    }
-}
-
-pub fn modeFromInt(v: u16, ansi: bool) -> Option<Mode> {
-    todo!()
-}
-pub fn defaultConfigurable(mode: Mode) -> bool {
-    todo!()
-}
+pub use modes::{
+    default_configurable, mode_from_int, Mode, ModePacked, ModeState, Report, ReportState,
+    ReportTag,
+};
 
 // ---- sgr.zig ----
 
-#[derive(Debug, Clone)]
-pub struct UnknownAttribute {
-    pub params: Vec<u16>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Underline {
-    None,
-    Single,
-    Double,
-    Curly,
-    Dotted,
-    Dashed,
-}
-
-/// Upstream `pub const Underline = enum(u3)` nested in `Attribute`.
-#[derive(Debug, Clone)]
-pub enum Attribute {
-    Unset,
-    Unknown(UnknownAttribute),
-    Bold,
-    ResetBold,
-    Italic,
-    ResetItalic,
-    Faint,
-    Underline(Underline),
-    UnderlineColor(crate::screen::Rgb),
-    Underline256(u8),
-    ResetUnderlineColor,
-    Overline,
-    ResetOverline,
-    Blink,
-    ResetBlink,
-    Inverse,
-    ResetInverse,
-    Invisible,
-    ResetInvisible,
-    Strikethrough,
-    ResetStrikethrough,
-    DirectColorFg(crate::screen::Rgb),
-    DirectColorBg(crate::screen::Rgb),
-    Fg8(crate::screen::ColorName),
-    Bg8(crate::screen::ColorName),
-    ResetFg,
-    ResetBg,
-    BrightFg8(crate::screen::ColorName),
-    BrightBg8(crate::screen::ColorName),
-    Fg256(u8),
-    Bg256(u8),
-}
-
-pub struct SgrParser {
-    pub params: Vec<u16>,
-}
-
-impl SgrParser {
-    pub fn next(&mut self) -> Option<Attribute> {
-        todo!()
-    }
-}
+pub use sgr::{Attribute, ColorName, Rgb, SgrParser, Underline, UnknownAttribute};
 
 // ---- stream.zig payload structs and Action ----
 
@@ -343,7 +83,15 @@ pub struct PrintSlice {
 }
 #[derive(Debug, Clone)]
 pub struct SetAttributes {
-    pub attributes: Vec<Attribute>,
+    pub params: Vec<u16>,
+    pub params_sep: SepList,
+}
+
+impl SetAttributes {
+    /// Mirrors upstream `SetAttributes.parser()`.
+    pub fn parser(&self) -> SgrParser {
+        SgrParser { params: self.params.clone(), params_sep: self.params_sep, idx: 0 }
+    }
 }
 #[derive(Debug, Clone)]
 pub struct ApcPutSlice {
@@ -351,7 +99,7 @@ pub struct ApcPutSlice {
 }
 #[derive(Debug, Clone, Copy)]
 pub struct ApcEnd {
-    pub terminator: u8,
+    pub terminated: bool,
 }
 #[derive(Debug, Clone)]
 pub struct CursorMovement {
@@ -409,8 +157,8 @@ pub struct ClipboardContents {
 }
 #[derive(Debug, Clone)]
 pub struct ConfigureCharset {
-    pub slot: CharsetSlot,
-    pub set: Charset,
+    pub slot: CharsetActiveSlot,
+    pub set: CharsetSlot,
 }
 #[derive(Debug, Clone)]
 pub struct ColorOperation {
@@ -546,26 +294,6 @@ pub trait Handler {
     fn vt(&mut self, action: Action) -> Result<(), Self::Error>;
 }
 
-pub struct Stream<H> {
-    pub parser: Parser,
-    pub handler: H,
-}
-
-impl<H: Handler> Stream<H> {
-    pub fn init(handler: H) -> Self {
-        todo!()
-    }
-    pub fn deinit(&mut self) {
-        todo!()
-    }
-    pub fn write(&mut self, bytes: &[u8]) -> Result<usize, H::Error> {
-        todo!()
-    }
-    pub fn writeSlice(&mut self, bytes: &[u8]) -> Result<usize, H::Error> {
-        todo!()
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Boundary {
     Ground,
@@ -577,9 +305,19 @@ pub enum Boundary {
     OscEnd,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BoundarySet {
     pub boundaries: Vec<Boundary>,
+}
+
+impl BoundarySet {
+    pub fn empty() -> BoundarySet { BoundarySet { boundaries: Vec::new() } }
+    pub fn one(b: Boundary) -> BoundarySet { BoundarySet { boundaries: vec![b] } }
+    pub fn insert(&mut self, b: Boundary) {
+        if !self.reached(b) { self.boundaries.push(b); }
+    }
+    pub fn reached(&self, b: Boundary) -> bool { self.boundaries.contains(&b) }
+    pub fn is_empty(&self) -> bool { self.boundaries.is_empty() }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -614,44 +352,7 @@ pub struct Stop {
 
 // ---- stream_continuation.zig ----
 
-#[derive(Debug)]
-pub enum ValidateError {
-    InvalidUtf8,
-    IncompleteSequence,
-}
-
-pub fn validate(bytes: &[u8]) -> Result<(), ValidateError> {
-    todo!()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pending {
-    Vt,
-    Utf8,
-}
-
-pub struct Tracker {
-    pub pending: Pending,
-    pub max_bytes: usize,
-}
-
-impl Tracker {
-    pub fn init(max_bytes: usize) -> Tracker {
-        todo!()
-    }
-    pub fn deinit(self) {
-        todo!()
-    }
-    pub fn reset(&mut self) {
-        todo!()
-    }
-    pub fn append(&mut self, pending: Pending, input: &[u8]) {
-        todo!()
-    }
-    pub fn write(&mut self, input: &[u8]) -> Result<usize, ValidateError> {
-        todo!()
-    }
-}
+pub use continuation::{validate, Pending, Tracker, ValidateError};
 
 // ---- stream_terminal.zig ----
 
