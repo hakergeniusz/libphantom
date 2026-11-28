@@ -30,10 +30,15 @@ pub mod fraction;
 pub mod hash_map;
 pub mod ref_counted_set;
 pub mod size;
+pub mod snapshot_checkpoint;
 pub mod snapshot_envelope;
+pub mod snapshot_grid_wire;
+pub mod snapshot_history;
 pub mod snapshot_hyperlink;
 pub mod snapshot_page;
+pub mod snapshot_record;
 pub mod snapshot_style;
+pub mod snapshot_terminal;
 pub mod style;
 pub mod style_c;
 pub mod tabstops;
@@ -486,14 +491,17 @@ impl Screen {
         page.cells[idx] = cell;
     }
 
-    /// Upstream `Page.lookupHyperlink` as seen by Screen. The frozen seam
-    /// returns `&body::Hyperlink`, but the page stores
-    /// `snapshot_hyperlink::Hyperlink`; no safe borrow can bridge the two
-    /// distinct types. This is an orchestrator seam card (tracked in
-    /// `notes/coverage/T-0174.md`), so the body reports the missing entry
-    /// until that card lands.
-    pub fn lookupHyperlink(&self, _id: u32) -> Option<&body::Hyperlink> {
-        None
+    /// Upstream `Page.lookupHyperlink` as seen by Screen (B1 seam, T-0181).
+    /// The return type now names the type the page actually stores
+    /// (`snapshot_hyperlink::Hyperlink`) instead of the unrelated
+    /// `body::Hyperlink`, so a real borrow reaches the caller. IDs are
+    /// one-based (id 0 means no link), matching `Page::insertHyperlink`.
+    pub fn lookupHyperlink(&self, id: u32) -> Option<&snapshot_hyperlink::Hyperlink> {
+        if id == 0 {
+            return None;
+        }
+        let page = self.pages.pages.last()?;
+        page.hyperlink_set.items.get(id as usize - 1)
     }
 
     /// Upstream `Page.graphemeCount`: number of codepoints in the grapheme
@@ -540,16 +548,20 @@ pub enum Adjustment {
 
 pub struct Selection {
     pub bounds: SelectionBounds,
+    /// Upstream `Selection.rect` (Selection.zig): a rectangle selection
+    /// covers the Cartesian product of the two columns across every row in
+    /// the pin range. (B1 seam, T-0181.)
+    pub rect: bool,
 }
 
 impl Selection {
-    /// Upstream `Selection.init(start, end, _)`: the third upstream argument
-    /// (rectangle flag) has no field in the frozen `Selection` seam.
-    pub fn init(start: crate::page::Pin, end: crate::page::Pin) -> Selection {
-        Selection { bounds: SelectionBounds::Range { start, end } }
+    /// Upstream `Selection.init(start, end, rect)` (Selection.zig). The
+    /// rectangle flag is now a real field instead of being discarded.
+    pub fn init(start: crate::page::Pin, end: crate::page::Pin, rect: bool) -> Selection {
+        Selection { bounds: SelectionBounds::Range { start, end }, rect }
     }
     pub fn eql(self, other: Selection) -> bool {
-        self.bounds == other.bounds
+        self.bounds == other.bounds && self.rect == other.rect
     }
     pub fn start(self) -> crate::page::Pin {
         match self.bounds {
@@ -575,12 +587,18 @@ impl Selection {
         if key(start) <= key(end) { Order::Forward } else { Order::Reverse }
     }
     /// Upstream `Selection.contains`: inclusive range containment in screen
-    /// order, or exact-pin equality for a point selection.
+    /// order, or exact-pin equality for a point selection. A rectangle
+    /// selection (upstream `Selection.contains` rectangle short-circuit)
+    /// instead checks the row and column bounds independently.
     pub fn contains(self, _s: &Screen, pin: crate::page::Pin) -> bool {
         let key = |p: crate::page::Pin| (p.node, p.y, p.x);
         match self.bounds {
             SelectionBounds::Pin(p) => key(p) == key(pin),
             SelectionBounds::Range { start, end } => {
+                if self.rect {
+                    let (lo, hi) = if key(start) <= key(end) { (start, end) } else { (end, start) };
+                    return pin.y >= lo.y && pin.y <= hi.y && pin.x >= lo.x && pin.x <= hi.x;
+                }
                 let (lo, hi) = if key(start) <= key(end) { (start, end) } else { (end, start) };
                 key(lo) <= key(pin) && key(pin) <= key(hi)
             }
@@ -605,28 +623,43 @@ impl SelectionGesture {
 
 pub struct ScreenSearch {
     pub needle: Vec<u8>,
+    /// B1 seam (T-0181): the byte offset just past the previous match. Upstream
+    /// `ScreenSearch` keeps a selected-match cursor; the frozen seam can only
+    /// express a byte cursor over the dumped text, which is enough to make
+    /// successive `next()` calls advance instead of restarting.
+    pub cursor: usize,
 }
 
 impl ScreenSearch {
     pub fn init(needle: &[u8]) -> ScreenSearch {
-        ScreenSearch { needle: needle.to_vec() }
+        ScreenSearch { needle: needle.to_vec(), cursor: 0 }
+    }
+    /// Restart a search from the beginning of the screen.
+    pub fn reset(&mut self) {
+        self.cursor = 0;
     }
     /// Upstream `ScreenSearch.next`: find the next byte-substring match in the
-    /// screen text and return a pin range. Rust owns the search buffer, so the
-    /// frozen seam carries only `needle: Vec<u8>`, so each call restarts from
-    /// the first match; a stateful cursor needs an orchestrator seam card.
-    /// Full grapheme-aware search lives with the search-body card; this
-    /// implements the byte search the frozen seam can express.
+    /// screen text and return a pin range. The B1 stateful cursor advances
+    /// past each returned match; when the end is reached the cursor wraps to
+    /// zero so the next call finds the first match again. Full grapheme-aware
+    /// search (highlights, tracked pins, active/history state machine) stays
+    /// in the search-body card; this is the byte search the frozen seam can
+    /// express.
     pub fn next(&mut self, screen: &Screen) -> Option<Selection> {
         if self.needle.is_empty() {
             return None;
         }
         let text = screen.dump(false);
         let bytes = text.as_bytes();
-        let found = bytes
+        let start = self.cursor.min(bytes.len());
+        let found = bytes[start..]
             .windows(self.needle.len())
             .position(|w| w == self.needle.as_slice())?;
-        let start_offset = found;
+        let start_offset = start + found;
+        self.cursor = (start_offset + self.needle.len()).min(bytes.len());
+        if self.cursor >= bytes.len() {
+            self.cursor = 0;
+        }
         // Resolve the two offsets to stable pins on the active page.
         let cols = screen.pages.opts.cols.max(1) as usize;
         let to_pin = |offset: usize| crate::page::Pin {
@@ -639,6 +672,7 @@ impl ScreenSearch {
         Some(Selection::init(
             to_pin(start_offset),
             to_pin(start_offset + self.needle.len().min(u16::MAX as usize)),
+            false,
         ))
     }
 }
@@ -661,36 +695,70 @@ pub struct RenderState {
     pub cols: crate::page::CellCountInt,
     pub colors: RenderColors,
     pub cursor: RenderCursor,
+    /// B1 seam (T-0181): upstream `RenderState` caches one word per visible
+    /// row so it can detect which rows changed between redraws. The frozen
+    /// seam had no row cache; this Vec is the portable stand-in.
+    pub row_cache: Vec<u64>,
+    /// B1 seam (T-0181): the viewport's first visible row, captured from the
+    /// PageList scrollbar during `update` so `viewportStart` can answer
+    /// without a retained screen borrow.
+    pub viewport_offset: usize,
+    /// Whether a redraw is currently in progress (`beginUpdate`/`endUpdate`).
+    pub updating: bool,
+}
+
+impl Default for RenderState {
+    fn default() -> Self {
+        RenderState {
+            rows: 0,
+            cols: 0,
+            colors: RenderColors { palette: [Rgb(0); 256] },
+            cursor: RenderCursor { x: 0, y: 0 },
+            row_cache: Vec::new(),
+            viewport_offset: 0,
+            updating: false,
+        }
+    }
 }
 
 impl RenderState {
-    /// Upstream `RenderState.deinit`: Rust owns the row storage, so there is
-    /// nothing to release explicitly (D11).
-    pub fn deinit(&mut self) {}
-    /// Upstream `RenderState.update`: adopt the current screen geometry and
-    /// cursor. The frozen `RenderState` seam has no row cache, so this records
-    /// the dimensions that `viewportStart` needs.
+    /// Upstream `RenderState.deinit`: Rust owns the row storage, so dropping
+    /// the cache is enough (D11).
+    pub fn deinit(&mut self) {
+        self.row_cache.clear();
+    }
+    /// Upstream `RenderState.update`: adopt the current screen geometry,
+    /// cursor, scrollbar offset, and row-dirty cache.
     pub fn update(&mut self, screen: &Screen) -> Result<(), crate::page::AllocError> {
         self.rows = screen.pages.opts.rows;
         self.cols = screen.pages.opts.cols;
         self.cursor.x = screen.cursor.x;
         self.cursor.y = screen.cursor.y as u16;
+        self.viewport_offset = screen.pages.scrollbar().offset;
+        self.row_cache.clear();
+        for page in &screen.pages.pages {
+            for row in &page.rows {
+                self.row_cache.push(row.0);
+            }
+        }
         Ok(())
     }
-    /// Upstream `beginUpdate`: mark the start of a redraw. No-op without a
-    /// row cache in the frozen seam.
-    pub fn beginUpdate(&mut self) {}
-    /// Upstream `endUpdate`: commit the redraw. No-op without a row cache.
-    pub fn endUpdate(&mut self) {}
-    /// Upstream `clean`: drop cached rows. No-op without a row cache.
-    pub fn clean(&mut self) {}
-    /// Upstream `viewportStart`: first visible screen row, derived from the
-    /// PageList scrollbar offset.
+    /// Upstream `beginUpdate`: mark the start of a redraw.
+    pub fn beginUpdate(&mut self) {
+        self.updating = true;
+    }
+    /// Upstream `endUpdate`: commit the redraw.
+    pub fn endUpdate(&mut self) {
+        self.updating = false;
+    }
+    /// Upstream `clean`: drop cached rows.
+    pub fn clean(&mut self) {
+        self.row_cache.clear();
+    }
+    /// Upstream `viewportStart`: first visible screen row, captured by the
+    /// most recent `update` from the PageList scrollbar offset.
     pub fn viewportStart(&self) -> usize {
-        // RenderState has no screen reference; the last `update` recorded the
-        // geometry, so the caller's viewport always starts at row zero here.
-        // A cached screen handle is an orchestrator seam card.
-        0
+        self.viewport_offset
     }
 }
 
@@ -728,9 +796,9 @@ mod tests {
     fn Screen_select_untracked() {
         let a = pin(0, 0, 0);
         let b = pin(0, 0, 3);
-        assert_eq!(a, Selection::init(a, b).start());
-        assert_eq!(b, Selection::init(a, b).end());
-        assert!(Selection::init(a, b).eql(Selection::init(a, b)));
+        assert_eq!(a, Selection::init(a, b, false).start());
+        assert_eq!(b, Selection::init(a, b, false).end());
+        assert!(Selection::init(a, b, false).eql(Selection::init(a, b, false)));
     }
 
     // Upstream test: "Screen: reselecting tracked selection preserves its pins"
@@ -740,11 +808,11 @@ mod tests {
         let screen = Screen::init(ScreenOptions { cols: 10, rows: 2, ..ScreenOptions::default }).unwrap();
         let a = pin(0, 0, 1);
         let b = pin(0, 0, 3);
-        assert_eq!(a, Selection::init(a, b).start());
-        assert_eq!(b, Selection::init(a, b).end());
-        assert_eq!(Order::Forward, Selection::init(a, b).order(&screen));
-        assert!(Selection::init(a, b).contains(&screen, pin(0, 0, 2)));
-        assert!(!Selection::init(a, b).contains(&screen, pin(0, 0, 4)));
+        assert_eq!(a, Selection::init(a, b, false).start());
+        assert_eq!(b, Selection::init(a, b, false).end());
+        assert_eq!(Order::Forward, Selection::init(a, b, false).order(&screen));
+        assert!(Selection::init(a, b, false).contains(&screen, pin(0, 0, 2)));
+        assert!(!Selection::init(a, b, false).contains(&screen, pin(0, 0, 4)));
     }
 
     // Upstream test: "DynamicPalette: set" (color.zig:1065).
@@ -775,5 +843,68 @@ mod tests {
         p.set(10, Rgb(0x00ff_0000));
         p.resetAll();
         assert_eq!(color::DEFAULT.map(palette_word), p.palette);
+    }
+
+    // ---- B1 seam parity checks (T-0181), not upstream blocks ----
+
+    #[test]
+    fn Selection_rect_flag_participates_in_equality_and_containment() {
+        let screen = Screen::init(ScreenOptions { cols: 8, rows: 2, ..ScreenOptions::default }).unwrap();
+        let a = pin(0, 0, 1);
+        let b = pin(0, 1, 4);
+        assert!(!Selection::init(a, b, false).eql(Selection::init(a, b, true)));
+        assert!(Selection::init(a, b, true).eql(Selection::init(a, b, true)));
+        // Rectangle: x bounds apply on every row in the range.
+        assert!(Selection::init(a, b, true).contains(&screen, pin(0, 1, 1)));
+        assert!(Selection::init(a, b, true).contains(&screen, pin(0, 0, 4)));
+        assert!(!Selection::init(a, b, true).contains(&screen, pin(0, 1, 5)));
+        // Plain range: middle rows ignore x bounds.
+        assert!(Selection::init(a, b, false).contains(&screen, pin(0, 0, 5)));
+    }
+
+    #[test]
+    fn ScreenSearch_next_advances_stateful_cursor() {
+        let mut screen = Screen::init(ScreenOptions { cols: 8, rows: 1, ..ScreenOptions::default }).unwrap();
+        screen.pages.pages[0].cells = vec![crate::page::Cell(0); 8];
+        for (i, cp) in b"ababab".iter().enumerate() {
+            screen.pages.pages[0].cells[i] =
+                crate::page::Cell(crate::page::cell::Cell::init(*cp as u32).0);
+        }
+        let mut search = ScreenSearch::init(b"ab");
+        let first = search.next(&screen).unwrap();
+        assert_eq!(0, first.start().x);
+        let second = search.next(&screen).unwrap();
+        assert_eq!(2, second.start().x);
+        assert!(search.next(&screen).is_some());
+        search.reset();
+        assert_eq!(0, search.next(&screen).unwrap().start().x);
+    }
+
+    #[test]
+    fn RenderState_captures_row_cache_and_viewport() {
+        let screen = Screen::init(ScreenOptions { cols: 4, rows: 3, ..ScreenOptions::default }).unwrap();
+        let mut state = RenderState::default();
+        state.beginUpdate();
+        state.update(&screen).unwrap();
+        state.endUpdate();
+        assert_eq!(3, state.row_cache.len());
+        assert_eq!(0, state.viewportStart());
+        assert_eq!(screen.cursor.x, state.cursor.x);
+        state.clean();
+        assert!(state.row_cache.is_empty());
+    }
+
+    #[test]
+    fn lookupHyperlink_returns_interned_link() {
+        let mut screen = Screen::init(ScreenOptions { cols: 4, rows: 1, ..ScreenOptions::default }).unwrap();
+        screen.pages.pages[0].cells = vec![crate::page::Cell(0); 4];
+        assert!(screen.lookupHyperlink(0).is_none());
+        let link = body::Hyperlink {
+            uri: "https://example.com".to_string(),
+            id: body::HyperlinkId::Implicit(1),
+        };
+        screen.startHyperlink(Some(link)).unwrap();
+        let found = screen.lookupHyperlink(1).expect("link 1 was interned");
+        assert_eq!(b"https://example.com", found.uri.as_slice());
     }
 }
