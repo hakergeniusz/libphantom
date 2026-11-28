@@ -114,3 +114,12 @@ dependency order (denominator stays 4,828; 90% gate stays 4,346):
 B3 escalation proposals from B1: **0**. Every B1 block is portable with modest
 seam work by definition; none needs structural-deviation approval. W4 will
 execute T-0192..T-0195 toward the 90% gate after W3.5 closes.
+
+## W3.5 update (2026-11-28)
+
+Seam cards T-0186..T-0191 plus T-0196/T-0197 closed six fuzz blockers with
+32 new upstream test blocks (T-0187 11, T-0188 2, T-0189 4, T-0190 13,
+T-0191 2; T-0186 added a pinning test, no new upstream block). B1 closed in W3.5:
+32 -> remaining 2,220. B2 remains 208; B3 remains 18 APPROVED.
+Ported on the 4,828 approved denominator: 2,223 + 145 (W3) + 32 (W3.5) =
+2,400 / 4,828 = 49.7%. The 90% gate (4,346) still requires the W4 B1 cards.
