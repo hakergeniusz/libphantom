@@ -57,6 +57,8 @@ def reason_codes(diff: str) -> list[str]:
             codes.add("STYLE_RUNS")
         elif body.startswith("W "):
             codes.add("WIDTH_RECORDS")
+        elif body.startswith("K "):
+            codes.add("KITTY")
         elif body.startswith("input_sha256 ") or body.startswith("size ") or body.startswith("libphantom-"):
             codes.add("HEADER")
         else:

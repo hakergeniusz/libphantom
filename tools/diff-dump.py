@@ -95,8 +95,10 @@ def validate(dump: bytes, expected_hash: str, rows: int, cols: int) -> str:
     if not text.endswith("\n"):
         raise ValueError("dump has no trailing LF")
     lines = text.split("\n")[:-1]
-    if not lines or lines[0] != "libphantom-screen-dump v1":
-        raise ValueError("missing v1 header")
+    # W3.5: v2 adds a K (Kitty) record after scrollback_len. Both versions use
+    # the same byte-for-byte comparator; accepting v2 adds observability only.
+    if not lines or lines[0] not in ("libphantom-screen-dump v1", "libphantom-screen-dump v2"):
+        raise ValueError("missing v1/v2 header")
     if len(lines) < 6 or lines[-1] != "END":
         raise ValueError("missing END record")
     if lines[1] != f"input_sha256 {expected_hash}":
