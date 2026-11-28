@@ -183,8 +183,10 @@ impl Terminal {
             let Some(s) = self.screens.activeScreenMut() else {
                 return Ok(());
             };
-            s.cursor.x = self.scrolling_region.left as crate::page::CellCountInt;
-            (self.scrolling_region.left, s.cursor.y as usize)
+            // Upstream Terminal.zig:2467 uses the origin-aware helper rather
+            // than assigning the raw left margin.
+            s.cursorHorizontalAbsolute(self.scrolling_region.left as crate::page::CellCountInt);
+            (s.cursor.x as usize, s.cursor.y as usize)
         };
         let _ = left;
         if mark_wrap {
@@ -210,7 +212,7 @@ impl Terminal {
             return Ok(());
         }
         let cols = self.cols as usize;
-        let right_limit = if self
+        let mut right_limit = if self
             .screens
             .activeScreen()
             .map_or(0, |s| s.cursor.x as usize)
@@ -222,11 +224,9 @@ impl Terminal {
         };
 
         // Upstream applies grapheme clustering (mode 2027) before the width
-        // lookup. The full cluster state machine is already ported for the
-        // self-contained model in `terminal/region_body.rs`; on this thin
-        // seam the per-cell grapheme vector is reachable only through
-        // `page::Page::grapheme_map`, so only the break/no-break decision is
-        // reproduced here (VS15/VS16 width effects are freshly waived).
+        // lookup (Terminal.zig:1926-2126). The cluster state machine, including
+        // the VS15/VS16 width transition, is ported in `fc_try_grapheme_attach`
+        // using the per-cell vector in `page::Page::grapheme_map`.
         if c > 255 && self.modes.get(Mode::grapheme_cluster) {
             if crate::unicode::codepointWidth(c) == 0 {
                 // A combining mark consumes the pending single shift even
@@ -256,14 +256,18 @@ impl Terminal {
                 Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
                 None => return Ok(()),
             };
-            let left = usize::from(
-                self.modes.get(Mode::wraparound)
-                    && x > 0
-                    && self
-                        .screens
-                        .activeScreen()
-                        .is_some_and(|s| s.cursor.pending_wrap),
-            );
+            // Upstream Terminal.zig:2151: with wraparound and a pending wrap
+            // the character being attached is still under the cursor (left 0);
+            // otherwise it is the cell to the left (left 1).
+            let pending_wrap = self
+                .screens
+                .activeScreen()
+                .is_some_and(|s| s.cursor.pending_wrap);
+            let left = if self.modes.get(Mode::wraparound) && pending_wrap {
+                0usize
+            } else {
+                1usize
+            };
             if x == 0 && left == 1 {
                 return Ok(());
             }
@@ -294,6 +298,9 @@ impl Terminal {
         {
             if self.modes.get(Mode::wraparound) {
                 self.fc_print_wrap()?;
+                // Upstream Terminal.zig:2192 refreshes the effective right
+                // limit after wrapping before deciding cell placement.
+                right_limit = self.scrolling_region.right + 1;
             } else if let Some(s) = self.screens.activeScreenMut() {
                 s.cursor.pending_wrap = false;
             }
@@ -339,6 +346,8 @@ impl Terminal {
                     },
                 );
                 self.fc_print_wrap()?;
+                // Upstream Terminal.zig:2243 refreshes the limit here; the
+                // shared trailing recompute below yields the same value.
             }
             self.fc_write_cell(c, CellWide::Wide);
             if let Some(s) = self.screens.activeScreenMut() {
@@ -354,7 +363,7 @@ impl Terminal {
             .screens
             .activeScreen()
             .map_or(0, |s| s.cursor.x as usize);
-        let right_limit = if x > self.scrolling_region.right {
+        right_limit = if x > self.scrolling_region.right {
             cols
         } else {
             self.scrolling_region.right + 1
@@ -386,6 +395,11 @@ impl Terminal {
         }
     }
 
+    /// Upstream `Screen.appendGrapheme`: append to the grapheme vector keyed by
+    /// the cell's offset in the page. The Rust `Page::appendGrapheme` derives
+    /// its key from the cell's address, which is not stable for the copied
+    /// `Cell` this seam owns; write the index-keyed entry directly so the
+    /// dumpers (and `Page.graphemeCount`) resolve the same cell.
     fn append_grapheme(&mut self, x: usize, y: usize, cp: u32) {
         let Some(page) = self
             .screens
@@ -398,51 +412,219 @@ impl Terminal {
         let Some(i) = cell_offset(page, x, y) else {
             return;
         };
-        let mut row = page.rows[y];
-        let mut cell = page.cells[i];
-        if page.appendGrapheme(&mut row, &mut cell, cp).is_ok() {
-            page.rows[y] = row;
-            page.cells[i] = cell;
+        if let Some((_, cps)) = page.grapheme_map.entries.iter_mut().find(|(k, _)| *k == i) {
+            cps.push(cp);
+        } else {
+            page.grapheme_map.entries.push((i, vec![cp]));
+        }
+        page.grapheme_alloc.bytes.extend_from_slice(&cp.to_le_bytes());
+        // Upstream `Cell.setGrapheme` only changes the content tag; the
+        // `page::Cell::setGrapheme` stand-in replaces the codepoint and drops
+        // the wide bits. Restore the base cell and flip just the tag bit.
+        let base_cp = page.cells[i].codepoint();
+        let preserved = page.cells[i].0 & !((0x1f_ffffu64) << 2);
+        page.cells[i] = crate::page::Cell(
+            preserved | ((base_cp as u64 & 0x1f_ffff) << 2) | 1,
+        );
+        if let Some(row) = page.rows.get_mut(y) {
+            row.0 |= 1 << 34; // upstream `Row.grapheme`
+        }
+    }
+
+    /// Grapheme data stored on a cell, keyed by its page offset. Mirrors
+    /// upstream `cursor.page_pin.grapheme(cell)`.
+    fn grapheme_data(&self, x: usize, y: usize) -> Vec<u32> {
+        let Some(page) = self.screens.activeScreen().and_then(|s| s.pages.pages.last()) else {
+            return Vec::new();
+        };
+        if !self.cell_has_text(x, y) {
+            return Vec::new();
+        }
+        let Some(i) = cell_offset(page, x, y) else {
+            return Vec::new();
+        };
+        page.grapheme_map
+            .entries
+            .iter()
+            .find(|(k, _)| *k == i)
+            .map_or_else(Vec::new, |(_, cps)| cps.clone())
+    }
+
+    fn cell_has_text(&self, x: usize, y: usize) -> bool {
+        let Some(page) = self.screens.activeScreen().and_then(|s| s.pages.pages.last()) else {
+            return false;
+        };
+        cell_offset(page, x, y).is_some_and(|i| page.cells[i].codepoint() != 0)
+    }
+
+    fn set_cell_wide(&mut self, x: usize, y: usize, wide: CellWide) {
+        let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        else {
+            return;
+        };
+        ensure_grid(page);
+        if let Some(i) = cell_offset(page, x, y) {
+            page.cells[i].setWide(wide);
+            mark_row_written(page, y);
         }
     }
 
     /// Mode-2027 clustering: return `true` when `c` was consumed as a
-    /// continuation of the previous cell. Width-changing VS effects need the
-    /// absent per-cursor style/pin state and are freshly waived.
-    fn fc_try_grapheme_attach(&mut self, c: u32, _right_limit: usize) -> Result<bool, Error> {
+    /// continuation of the previous cell. 1:1 with upstream
+    /// `Terminal.print` (Terminal.zig:1926-2125), including the VS15 narrow
+    /// and VS16/emoji-modifier wide transitions.
+    fn fc_try_grapheme_attach(&mut self, c: u32, right_limit: usize) -> Result<bool, Error> {
         let (x, y) = match self.screens.activeScreen() {
-            Some(s) if s.cursor.x > 0 && !s.cursor.pending_wrap => {
-                (s.cursor.x as usize, s.cursor.y as usize)
-            }
+            Some(s) if s.cursor.x > 0 => (s.cursor.x as usize, s.cursor.y as usize),
             _ => return Ok(false),
         };
+        let pending_wrap = self
+            .screens
+            .activeScreen()
+            .is_some_and(|s| s.cursor.pending_wrap);
+
+        // Terminal.zig:1941-1954: choose the cell to attach to.
+        let left: usize = if self.modes.get(Mode::wraparound) {
+            usize::from(!pending_wrap)
+        } else if x != right_limit.saturating_sub(1) {
+            1
+        } else {
+            usize::from(!self.cell_has_text(x, y))
+        };
+        let immediate = x.saturating_sub(left);
         let prev_x = self
-            .spacer_base(x.saturating_sub(1), y)
-            .unwrap_or(x.saturating_sub(1));
-        let prev_cp = match self.cell_codepoint(prev_x, y) {
+            .spacer_base(immediate, y)
+            .unwrap_or(immediate)
+            .min(self.cols.saturating_sub(1) as usize);
+        // Terminal.zig:1960-1966: a spacer tail means the real cell is one
+        // further left, and the cursor distance grows with it.
+        let prev_left = left + usize::from(prev_x != immediate);
+        let mut prev_cp = match self.cell_codepoint(prev_x, y) {
             Some(cp) if cp != 0 => cp,
             _ => return Ok(false),
         };
+
+        // Terminal.zig:1974-2001: feed already-stored graphemes into the
+        // break state so a late-enabled mode 2027 sees the same boundary.
         let mut state = crate::unicode::grapheme::BreakState::DEFAULT;
-        let break_result = crate::unicode::graphemeBreak(
+        for cp2 in self.grapheme_data(prev_x, y) {
+            let _ = crate::unicode::graphemeBreak(
+                crate::unicode::table.get(prev_cp).grapheme_break(),
+                crate::unicode::table.get(cp2).grapheme_break(),
+                &mut state,
+            );
+            prev_cp = cp2;
+        }
+        if crate::unicode::graphemeBreak(
             crate::unicode::table.get(prev_cp).grapheme_break(),
             crate::unicode::table.get(c).grapheme_break(),
             &mut state,
-        );
-        if break_result {
+        ) {
             return Ok(false);
         }
+
+        // Terminal.zig:2006-2115: width effect on the existing cluster.
+        let mut attach_x = prev_x;
+        let mut attach_y = y;
         match crate::unicode::graphemeWidthEffect(prev_cp, c) {
             crate::unicode::GraphemeWidthEffect::Ignore => return Ok(true),
-            crate::unicode::GraphemeWidthEffect::Narrow
-            | crate::unicode::GraphemeWidthEffect::NoChange => {
-                self.append_grapheme(prev_x, y, c);
-                return Ok(true);
+            crate::unicode::GraphemeWidthEffect::Wide => {
+                let already_wide = self.cell_wide(attach_x, attach_y) == Some(CellWide::Wide);
+                if !already_wide {
+                    self.cursorLeft(prev_left);
+                    let at_edge = self
+                        .screens
+                        .activeScreen()
+                        .is_some_and(|s| s.cursor.x as usize == right_limit.saturating_sub(1));
+                    if at_edge {
+                        if !self.modes.get(Mode::wraparound) {
+                            return Ok(true);
+                        }
+                        let row_wrap = right_limit == self.cols as usize;
+                        if row_wrap {
+                            if let Some(page) = self
+                                .screens
+                                .activeScreenMut()
+                                .and_then(|s| s.pages.pages.last_mut())
+                            {
+                                if let Some(row) = page.rows.get_mut(attach_y) {
+                                    row.setWrap(true);
+                                }
+                            }
+                        }
+                        let saved_graphemes = self.grapheme_data(attach_x, attach_y);
+                        self.fc_write_cell(0, if row_wrap { CellWide::SpacerHead } else { CellWide::Narrow });
+                        self.fc_print_wrap()?;
+                        attach_y = self
+                            .screens
+                            .activeScreen()
+                            .map_or(attach_y, |s| s.cursor.y as usize);
+                        attach_x = self
+                            .screens
+                            .activeScreen()
+                            .map_or(attach_x, |s| s.cursor.x as usize);
+                        self.fc_write_cell(prev_cp, CellWide::Wide);
+                        for cp2 in saved_graphemes {
+                            self.append_grapheme(attach_x, attach_y, cp2);
+                        }
+                    } else {
+                        self.set_cell_wide(attach_x, attach_y, CellWide::Wide);
+                    }
+                    self.cursorRight(1);
+                    self.fc_write_cell(0, CellWide::SpacerTail);
+                    let pending = self
+                        .screens
+                        .activeScreen()
+                        .is_some_and(|s| s.cursor.x as usize == right_limit.saturating_sub(1));
+                    if pending {
+                        if let Some(s) = self.screens.activeScreenMut() {
+                            s.cursor.pending_wrap = true;
+                        }
+                    } else {
+                        self.cursorRight(1);
+                    }
+                }
             }
-            // Widening needs the page-pin/semantic state the seam lacks;
-            // report a waiver rather than inventing a partial write.
-            crate::unicode::GraphemeWidthEffect::Wide => return Ok(false),
+            crate::unicode::GraphemeWidthEffect::Narrow => {
+                let is_wide = self.cell_wide(attach_x, attach_y) == Some(CellWide::Wide);
+                if is_wide {
+                    self.set_cell_wide(attach_x, attach_y, CellWide::Narrow);
+                    let base_x = self
+                        .screens
+                        .activeScreen()
+                        .map_or(attach_x, |s| s.cursor.x as usize)
+                        .saturating_sub(prev_left);
+                    if base_x < self.cols.saturating_sub(1) as usize {
+                        self.set_cell_wide(base_x + 1, attach_y, CellWide::Narrow);
+                    }
+                    if let Some(s) = self.screens.activeScreenMut() {
+                        s.cursor.pending_wrap = false;
+                    }
+                    let target = base_x.saturating_add(1).min(right_limit.saturating_sub(1));
+                    if let Some(s) = self.screens.activeScreenMut() {
+                        s.cursorHorizontalAbsolute(target as crate::page::CellCountInt);
+                    }
+                }
+            }
+            crate::unicode::GraphemeWidthEffect::NoChange => {}
         }
+
+        // Terminal.zig:2122-2124: append and mark dirty.
+        self.append_grapheme(attach_x, attach_y, c);
+        self.mark_row_written_for(attach_y);
+        Ok(true)
+    }
+
+    fn cell_wide(&self, x: usize, y: usize) -> Option<CellWide> {
+        let page = self.screens.activeScreen()?.pages.pages.last()?;
+        cell_offset(page, x, y).map(|i| page.cells[i].wide())
+    }
+
+    fn mark_row_written_for(&mut self, y: usize) {
+        mark_terminal_row(self, y);
     }
 
     // ---- print family ------------------------------------------------------
@@ -658,19 +840,64 @@ impl Terminal {
                 .activeScreen()
                 .is_some_and(|s| !s.no_scrollback());
         if keep_history {
-            let snapshot = self
-                .screens
-                .activeScreen()
-                .and_then(|s| s.pages.pages.last())
-                .cloned();
-            if let Some(snapshot) = snapshot {
-                if let Some(s) = self.screens.activeScreenMut() {
-                    let idx = s.pages.pages.len().saturating_sub(1);
-                    s.pages.pages.insert(idx, snapshot);
-                    // `PageList::setMaxBytes` runs the same prune-to-limits
-                    // path as an explicit scrollback limit change.
-                    let max = s.pages.opts.max_size;
-                    s.pages.setMaxBytes(max);
+            // Upstream `Screen.cursorScrollAbove`/`cursorDownScroll` grow the
+            // page list by ONE row per scrolled line; the displaced top rows
+            // become scrollback. A whole-page snapshot would add `rows`
+            // history lines per scroll and break the v1 dump contract.
+            // Translation of `src/terminal/Screen.zig` @ c4b980b,
+            // port date 2026-11-28.
+            let saved: Vec<(usize, crate::page::Row, Vec<crate::page::Cell>)> = {
+                let Some(page) = self
+                    .screens
+                    .activeScreen()
+                    .and_then(|s| s.pages.pages.last())
+                else {
+                    return;
+                };
+                let page_cols = page.size.cols as usize;
+                (top..top.saturating_add(n))
+                    .filter(|&y| y < page.rows.len())
+                    .map(|y| {
+                        let start = y * page_cols;
+                        let end = start.saturating_add(page_cols).min(page.cells.len());
+                        (start, page.rows[y], page.cells[start..end].to_vec())
+                    })
+                    .collect()
+            };
+            let metadata = self.screens.activeScreen().and_then(|s| s.pages.pages.last()).map(|p| {
+                (
+                    p.capacity,
+                    p.styles.clone(),
+                    p.hyperlink_set.clone(),
+                    p.grapheme_map.clone(),
+                    p.grapheme_alloc.clone(),
+                    p.string_alloc.clone(),
+                )
+            });
+            if let Some((capacity, styles, hyperlink_set, grapheme_map, grapheme_alloc, string_alloc)) = metadata {
+                let s = self.screens.activeScreenMut().expect("active screen");
+                for (start, row, cells) in saved {
+                    let cells_len = cells.len();
+                    let mut history = crate::page::Page {
+                        size: crate::page::Size { rows: 1, cols: capacity.cols },
+                        capacity: crate::page::Capacity { rows: 1, ..capacity },
+                        rows: vec![row],
+                        cells,
+                        styles: styles.clone(),
+                        hyperlink_set: hyperlink_set.clone(),
+                        grapheme_alloc: grapheme_alloc.clone(),
+                        string_alloc: string_alloc.clone(),
+                        grapheme_map: Default::default(),
+                        ..Default::default()
+                    };
+                    // Rekey grapheme runs from the source row offset to the
+                    // new one-row page (D2: stable indices replace pointers).
+                    for (key, cps) in &grapheme_map.entries {
+                        if key >= &start && key - start < cells_len {
+                            history.grapheme_map.entries.push((key - start, cps.clone()));
+                        }
+                    }
+                    s.pages.push_history_page(history);
                 }
             }
         }
@@ -691,8 +918,15 @@ impl Terminal {
             let row_copy = page.rows.get(src).copied().unwrap_or(crate::page::Row(0));
             page.rows[y] = row_copy;
             for x in left..=right {
-                if let (Some(s), Some(d)) = (cell_offset(page, x, y), cell_offset(page, x, src)) {
-                    page.cells[d] = page.cells[s];
+                // Upstream `Screen.cursorScrollRegionUp`* rotates rows UP:
+                // the source is `y + n`, the destination is `y`. T-0173's
+                // field names were inverted, which left the grid unscrolled
+                // (fuzz blocker B3); fixed here 1:1 from Screen.zig @ c4b980b.
+                let copied = cell_offset(page, x, src)
+                    .map(|i| page.cells[i])
+                    .unwrap_or(crate::page::Cell(0));
+                if let Some(d) = cell_offset(page, x, y) {
+                    page.cells[d] = copied;
                 }
             }
         }

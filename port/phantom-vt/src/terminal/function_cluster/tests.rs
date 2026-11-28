@@ -361,3 +361,313 @@ fn Terminal_insertLines_zero() {
     terminal.setCursorPos(1, 1);
     terminal.insertLines(0);
 }
+
+// ---- T-0190: zero-width attachment + VS15/VS16 width seam -----------------
+
+/// Upstream `list_cell.node.page().lookupGrapheme(cell)`. The Rust page keys
+/// grapheme vectors by cell offset, which is what the dumpers read too.
+fn graphemes(terminal: &Terminal, x: usize, y: usize) -> Vec<u32> {
+    let page = terminal
+        .screens
+        .activeScreen()
+        .unwrap()
+        .pages
+        .pages
+        .last()
+        .unwrap();
+    let i = y * page.size.cols as usize + x;
+    page.grapheme_map
+        .entries
+        .iter()
+        .find(|(k, _)| *k == i)
+        .map_or_else(Vec::new, |(_, cps)| cps.clone())
+}
+
+fn cursor(terminal: &Terminal) -> (usize, usize) {
+    let s = terminal.screens.activeScreen().unwrap();
+    (s.cursor.y as usize, s.cursor.x as usize)
+}
+
+// upstream test: "Terminal: zero-width character at start" (6244)
+#[test]
+fn Terminal_zero_width_character_at_start() {
+    let mut terminal = t(80, 80);
+    terminal.print(0x200D).unwrap();
+    assert_eq!(cursor(&terminal), (0, 0));
+    assert!(!dirty(&terminal, 0, 0));
+}
+
+// upstream test: "Terminal: zero-width character attaches to pending wrap cell" (6260)
+#[test]
+fn Terminal_zero_width_character_attaches_to_pending_wrap_cell() {
+    let mut terminal = t(2, 2);
+    terminal.modes.set(Mode::grapheme_cluster, false);
+    terminal.print('x' as u32).unwrap();
+    terminal.print('\u{E5}' as u32).unwrap();
+    terminal.print(0x0332).unwrap();
+    // Upstream asserts plainString "xå̲"; the thin Rust dump omits grapheme
+    // data, so assert the stored grapheme on the pending-wrap cell instead.
+    assert_eq!(graphemes(&terminal, 1, 0), vec![0x0332]);
+}
+
+// upstream test: "Terminal: VS16 doesn't make character with 2027 disabled" (6678)
+#[test]
+fn Terminal_VS16_doesnt_make_character_with_2027_disabled() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, false);
+    terminal.print(0x2764).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x2764);
+    assert!(cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Narrow);
+    assert_eq!(graphemes(&terminal, 0, 0), vec![0xFE0F]);
+}
+
+// upstream test: "Terminal: print invalid VS16 non-grapheme" (6720)
+#[test]
+fn Terminal_print_invalid_VS16_non_grapheme() {
+    let mut terminal = t(80, 80);
+    terminal.print('x' as u32).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    assert_eq!(cursor(&terminal), (0, 1));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 'x' as u32);
+    assert!(!cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Narrow);
+    assert_eq!(cell(&terminal, 1, 0).codepoint(), 0);
+}
+
+// upstream test: "Terminal: variation selectors apply to preceding codepoint" (6764)
+#[test]
+fn Terminal_variation_selectors_apply_to_preceding_codepoint() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x1F3F4).unwrap();
+    terminal.print(0x200D).unwrap();
+    terminal.print(0x2620).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x1F3F4);
+    assert!(cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(graphemes(&terminal, 0, 0), vec![0x200D, 0x2620, 0xFE0F]);
+}
+
+// upstream test: "Terminal: print multicodepoint grapheme, mode 2027" (6784)
+#[test]
+fn Terminal_print_multicodepoint_grapheme_mode_2027() {
+    let mut terminal = t(80, 80);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x1F468).unwrap();
+    terminal.print(0x200D).unwrap();
+    terminal.print(0x1F469).unwrap();
+    terminal.print(0x200D).unwrap();
+    terminal.print(0x1F467).unwrap();
+    assert_eq!(cursor(&terminal), (0, 2));
+    assert!(dirty(&terminal, 0, 0));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x1F468);
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Wide);
+    assert_eq!(graphemes(&terminal, 0, 0).len(), 4);
+    assert_eq!(cell(&terminal, 1, 0).codepoint(), 0);
+    assert_eq!(cell(&terminal, 1, 0).wide(), Wide::SpacerTail);
+}
+
+// upstream test: "Terminal: VS15 to make narrow character" (7076)
+#[test]
+fn Terminal_VS15_to_make_narrow_character() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x2614).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    assert_eq!(cursor(&terminal), (0, 2));
+    terminal.print(0xFE0E).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    assert_eq!(cursor(&terminal), (0, 1));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x2614);
+    assert!(cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Narrow);
+    assert_eq!(graphemes(&terminal, 0, 0), vec![0xFE0E]);
+}
+
+// upstream test: "Terminal: VS15 on already narrow emoji" (7116)
+#[test]
+fn Terminal_VS15_on_already_narrow_emoji() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x26C8).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    terminal.print(0xFE0E).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    assert_eq!(cursor(&terminal), (0, 1));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x26C8);
+    assert!(cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Narrow);
+}
+
+// upstream test: "Terminal: print invalid VS15 following emoji is wide" (7151)
+#[test]
+fn Terminal_print_invalid_VS15_following_emoji_is_wide() {
+    let mut terminal = t(80, 80);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x1F9E0).unwrap();
+    terminal.print(0xFE0E).unwrap();
+    assert_eq!(cursor(&terminal), (0, 2));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x1F9E0);
+    assert!(!cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Wide);
+    assert_eq!(cell(&terminal, 1, 0).codepoint(), 0);
+    assert_eq!(cell(&terminal, 1, 0).wide(), Wide::SpacerTail);
+}
+
+// upstream test: "Terminal: VS16 to make wide character with mode 2027" (7673)
+#[test]
+fn Terminal_VS16_to_make_wide_character_with_mode_2027() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x2764).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    terminal.print(0xFE0F).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    terminal.clearDirty();
+    assert_eq!(cursor(&terminal), (0, 2));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x2764);
+    assert!(cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Wide);
+    assert_eq!(graphemes(&terminal, 0, 0), vec![0xFE0F]);
+    assert_eq!(cell(&terminal, 1, 0).wide(), Wide::SpacerTail);
+}
+
+// upstream test: "Terminal: VS16 repeated with mode 2027" (7704)
+#[test]
+fn Terminal_VS16_repeated_with_mode_2027() {
+    let mut terminal = t(5, 5);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x2764).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    terminal.print(0x2764).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    assert!(dirty(&terminal, 0, 0));
+    for x in [0, 2] {
+        assert_eq!(cell(&terminal, x, 0).codepoint(), 0x2764);
+        assert!(cell(&terminal, x, 0).hasGrapheme());
+        assert_eq!(cell(&terminal, x, 0).wide(), Wide::Wide);
+        assert_eq!(graphemes(&terminal, x, 0), vec![0xFE0F]);
+    }
+}
+
+// upstream test: "Terminal: print invalid VS16 grapheme" (7744)
+#[test]
+fn Terminal_print_invalid_VS16_grapheme() {
+    let mut terminal = t(80, 80);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print('x' as u32).unwrap();
+    terminal.print(0xFE0F).unwrap();
+    assert_eq!(cursor(&terminal), (0, 1));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 'x' as u32);
+    assert!(!cell(&terminal, 0, 0).hasGrapheme());
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Narrow);
+    assert_eq!(cell(&terminal, 1, 0).codepoint(), 0);
+}
+
+// upstream test: "Terminal: Fitzpatrick skin tone widens a narrow base like VS16" (6913)
+#[test]
+fn Terminal_Fitzpatrick_skin_tone_widens_a_narrow_base_like_VS16() {
+    let mut terminal = t(80, 80);
+    terminal.modes.set(Mode::grapheme_cluster, true);
+    terminal.print(0x261D).unwrap(); // narrow base
+    terminal.print(0x1F3FF).unwrap(); // emoji modifier
+    assert_eq!(cursor(&terminal), (0, 2));
+    assert_eq!(cell(&terminal, 0, 0).codepoint(), 0x261D);
+    assert_eq!(cell(&terminal, 0, 0).wide(), Wide::Wide);
+    assert_eq!(cell(&terminal, 1, 0).wide(), Wide::SpacerTail);
+}
+
+// Row-granular scrollback helpers. The v1 dump contract counts one history
+// line per row; `page::PageList` stores each retained row as a one-row page.
+fn history_rows(terminal: &Terminal) -> Vec<String> {
+    let pages = &terminal.screens.activeScreen().unwrap().pages.pages;
+    pages[..pages.len() - 1]
+        .iter()
+        .map(|page| {
+            let cols = page.size.cols as usize;
+            page.cells[..cols]
+                .iter()
+                .filter(|c| c.codepoint() != 0)
+                .map(|c| char::from_u32(c.codepoint()).unwrap_or('\u{fffd}'))
+                .collect::<String>()
+        })
+        .collect()
+}
+
+fn dump_active(terminal: &Terminal) -> String {
+    let page = terminal
+        .screens
+        .activeScreen()
+        .unwrap()
+        .pages
+        .pages
+        .last()
+        .unwrap();
+    let cols = page.size.cols as usize;
+    let mut out = String::new();
+    for row in 0..page.size.rows as usize {
+        let start = row * cols;
+        let cells = &page.cells[start..start + cols];
+        let last = cells.iter().rposition(|c| c.codepoint() != 0).map_or(0, |p| p + 1);
+        if last == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        for c in &cells[..last] {
+            out.push(char::from_u32(c.codepoint()).unwrap_or('\u{fffd}'));
+        }
+    }
+    out
+}
+
+// upstream test: "Terminal: index bottom of scroll region creates scrollback" (12156)
+#[test]
+fn Terminal_index_bottom_of_scroll_region_creates_scrollback() {
+    let mut terminal = t(5, 5);
+    terminal.setTopAndBottomMargin(1, 3);
+    terminal.printString("1\n2\n3").unwrap();
+    terminal.setCursorPos(4, 1);
+    terminal.print('X' as u32).unwrap();
+    terminal.setCursorPos(3, 1);
+    terminal.index().unwrap();
+    terminal.print('Y' as u32).unwrap();
+
+    assert_eq!(dump_active(&terminal), "2\n3\nY\nX");
+    assert_eq!(terminal.plainString().unwrap(), "1\n2\n3\nY\nX");
+    // Upstream pushes exactly one row per index(), not a whole-page snapshot.
+    assert_eq!(history_rows(&terminal), vec!["1".to_string()]);
+}
+
+// upstream test: "Terminal: index bottom of scroll region no scrollback" (12182)
+#[test]
+fn Terminal_index_bottom_of_scroll_region_no_scrollback() {
+    let mut terminal = Terminal::init(Options {
+        cols: 5,
+        rows: 5,
+        max_scrollback_bytes: Some(0),
+        ..Options::default()
+    })
+    .unwrap();
+    terminal.modes.set(Mode::wraparound, true);
+    terminal.setTopAndBottomMargin(1, 3);
+    terminal.setCursorPos(4, 1);
+    terminal.print('B' as u32).unwrap();
+    terminal.setCursorPos(3, 1);
+    terminal.print('A' as u32).unwrap();
+    terminal.clearDirty();
+    terminal.index().unwrap();
+    terminal.print('X' as u32).unwrap();
+
+    assert!(history_rows(&terminal).is_empty());
+    assert_eq!(cell(&terminal, 0, 3).codepoint(), 'B' as u32);
+    assert_eq!(cell(&terminal, 1, 2).codepoint(), 'X' as u32);
+}
