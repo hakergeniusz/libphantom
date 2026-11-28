@@ -90,3 +90,11 @@
 {"id":"T-0183","type":"w3","area":"W3","title":"W3-5 B1: residual config/input/font/render waivers","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0184","type":"w3","area":"W3","title":"W3-5 B2: fault injection + semantic_failure + DECRQSS decisions","status":"queued","deps":[],"outputs":[],"owner":null}
 {"id":"T-0185","type":"w3","area":"W3","title":"close all-action CLI byte diffs","status":"queued","deps":["T-0306"],"outputs":["port/phantom-cli"],"owner":null}
+{"id":"T-0186","type":"w35","area":"W3.5","title":"T-0186","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0187","type":"w35","area":"W3.5","title":"T-0187","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0188","type":"w35","area":"W3.5","title":"T-0188","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0189","type":"w35","area":"W3.5","title":"T-0189","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0190","type":"w35","area":"W3.5","title":"T-0190","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0191","type":"w35","area":"W3.5","title":"T-0191","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0310","type":"w35","area":"W3.5","title":"T-0310","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0311","type":"w35","area":"W3.5","title":"T-0311","status":"queued","deps":[],"outputs":[],"owner":null}
