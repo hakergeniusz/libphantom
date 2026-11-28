@@ -80,3 +80,12 @@
 {"id":"T-0175","type":"body","area":"W26","title":"TerminalHandler::init/resize + kitty live graphics + live C wrappers","status":"done","deps":["T-0172","T-0174"],"outputs":["port/"],"owner":"w26"}
 {"id":"T-0176","type":"body","area":"W26","title":"A6 CLI byte-diff completion (five exact causes)","status":"done","deps":[],"outputs":["port/"],"owner":"w26"}
 {"id":"T-0177","type":"interface","area":"W26-seams","title":"vt pump seam requests from T-0172","status":"blocked","deps":["T-0172"],"outputs":["port/phantom-vt","port/phantom-capi"],"owner":"orchestrator","note":"not executed: parser-state persistence and semantic/charset seam upgrades are beyond example acceptability; examples now exit 0 without them"}
+{"id":"T-0305","type":"w3","area":"W3","title":"W3-1 full-core differential screen-state fuzz","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0306","type":"w3","area":"W3","title":"W3-2 all-action CLI byte-diffs","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0307","type":"w3","area":"W3","title":"W3-3 full benchmark comparison","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0308","type":"w3","area":"W3","title":"W3-4 GL pixel parity","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0180","type":"w3","area":"W3","title":"W3-5 B1: vt effects/semantic/saved-cursor/charset seams","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0181","type":"w3","area":"W3","title":"W3-5 B1: Screen/Page/snapshot seam types","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0182","type":"w3","area":"W3","title":"W3-5 B1: kitty/C structs + tracked pins","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0183","type":"w3","area":"W3","title":"W3-5 B1: residual config/input/font/render waivers","status":"queued","deps":[],"outputs":[],"owner":null}
+{"id":"T-0184","type":"w3","area":"W3","title":"W3-5 B2: fault injection + semantic_failure + DECRQSS decisions","status":"queued","deps":[],"outputs":[],"owner":null}
