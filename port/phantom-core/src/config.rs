@@ -901,9 +901,50 @@ pub fn shallowClone(config: &Config, _alloc: phantom_util::Allocator) -> Config 
     config.clone()
 }
 
+/// Base directory for XDG user configuration (upstream
+/// `src/os/xdg.zig:config`: use `$XDG_CONFIG_HOME` verbatim when non-empty,
+/// otherwise `$HOME/.config`).
+fn xdg_config_home() -> String {
+    match std::env::var("XDG_CONFIG_HOME") {
+        Ok(value) if !value.is_empty() => value.trim_end_matches('/').to_string(),
+        _ => {
+            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+            format!("{}/.config", home.trim_end_matches('/'))
+        }
+    }
+}
+
+/// Upstream `file_load.defaultXdgPath`: `<config-home>/ghostty/config.ghostty`.
+fn default_xdg_path() -> String {
+    format!("{}/ghostty/config.ghostty", xdg_config_home())
+}
+
+/// Upstream `file_load.legacyDefaultXdgPath`: `<config-home>/ghostty/config`.
+fn legacy_xdg_path() -> String {
+    format!("{}/ghostty/config", xdg_config_home())
+}
+
+/// Upstream `file_load.open`: a path is usable only if it is a non-empty file.
+fn is_nonempty_file(path: &str) -> bool {
+    match std::fs::metadata(path) {
+        Ok(meta) => meta.is_file() && meta.len() > 0,
+        Err(_) => false,
+    }
+}
+
+/// Upstream `file_load.preferredXdgPath` / `preferredDefaultFilePath` (Linux):
+/// prefer the new `config.ghostty` file if it exists and is non-empty, then
+/// the legacy `config` file, otherwise return the new path.
 pub fn preferredDefaultFilePath() -> String {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    format!("{}/.config/ghostty/config.ghostty", home.trim_end_matches('/'))
+    let preferred = default_xdg_path();
+    if is_nonempty_file(&preferred) {
+        return preferred;
+    }
+    let legacy = legacy_xdg_path();
+    if is_nonempty_file(&legacy) {
+        return legacy;
+    }
+    preferred
 }
 
 pub fn loadFile(
@@ -931,8 +972,10 @@ pub fn loadDefaultFiles(
     config: &mut Config,
     alloc: phantom_util::Allocator,
 ) -> std::result::Result<(), Error> {
-    let legacy = format!("{}/.config/ghostty/config", std::env::var("HOME").unwrap_or_default());
-    let preferred = preferredDefaultFilePath();
+    // Upstream `Config.loadDefaultFiles`: load the legacy XDG path first,
+    // then the new `config.ghostty` path, both under `$XDG_CONFIG_HOME`.
+    let legacy = legacy_xdg_path();
+    let preferred = default_xdg_path();
     let _ = loadOptionalFile(config, alloc, &legacy)?;
     let _ = loadOptionalFile(config, alloc, &preferred)?;
     Ok(())
