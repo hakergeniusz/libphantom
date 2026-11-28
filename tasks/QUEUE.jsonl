@@ -70,3 +70,4 @@
 {"id":"T-0303","type":"parity","area":"W3-subset","title":"Criterion benchmarks (numbers recorded)","status":"queued","deps":[],"outputs":["notes/parity/bench.md"],"owner":null}
 {"id":"T-0304","type":"parity","area":"W3-subset","title":"Offscreen EGL/llvmpipe GL smoke","status":"queued","deps":[],"outputs":["notes/parity/gl-smoke.md"],"owner":null}
 {"id":"T-0168","type":"interface","area":"W25-seams","title":"widen Terminal struct/method seams","status":"queued","deps":["T-0167","T-0161"],"outputs":["port/phantom-vt"],"owner":"orchestrator"}
+{"id":"T-0167","type":"interface","area":"W25-seams","title":"widen page/storage seams for body cards","status":"done","deps":["T-0160"],"outputs":["port/phantom-vt/src/page.rs","port/phantom-vt/src/page/","notes/T-0167.md"],"owner":"orchestrator"}

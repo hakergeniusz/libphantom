@@ -21,6 +21,7 @@
 //! Ported submodules (T-0101, A1b slice). Each carries its own provenance
 //! header naming the exact upstream file it mirrors.
 pub mod bitmap_allocator;
+pub mod body;
 pub mod color;
 pub mod compress_lz4;
 pub mod fraction;
@@ -154,8 +155,9 @@ impl Screen {
     pub fn init(opts: ScreenOptions) -> Result<Screen, crate::page::AllocError> {
         let page = crate::page::Page {
             size: crate::page::Size { rows: opts.rows, cols: opts.cols },
-            capacity: crate::page::Capacity { rows: opts.rows, cols: opts.cols },
+            capacity: crate::page::Capacity { cols: opts.cols, rows: opts.rows, ..Default::default() },
             rows: vec![crate::page::Row(0); opts.rows as usize],
+            ..Default::default()
         };
         let pages = crate::page::PageList {
             pages: vec![page],
@@ -166,6 +168,7 @@ impl Screen {
                 max_lines: opts.max_scrollback_lines,
             },
             pins: Vec::new(),
+            ..Default::default()
         };
         Ok(Screen {
             pages,
@@ -180,32 +183,71 @@ impl Screen {
     pub fn no_scrollback(&self) -> bool {
         self.pages.opts.max_size == Some(0)
     }
+    /// Upstream `Screen.assertIntegrity` (Screen.zig:373). The thin seam
+    /// carries only page geometry, so this checks page sizes against their
+    /// capacities and keeps the cursor inside the active viewport.
     pub fn assertIntegrity(&self) {
-        todo!()
+        assert!(!self.pages.pages.is_empty());
+        for page in &self.pages.pages {
+            assert!(page.size.cols <= page.capacity.cols);
+            assert!(page.size.rows <= page.capacity.rows);
+            assert_eq!(page.size.rows as usize, page.rows.len());
+        }
+        let active = self.pages.pages.last().unwrap();
+        assert!((self.cursor.x as u32) < active.size.cols as u32 || active.size.cols == 0);
+        assert!(self.cursor.y < active.size.rows as u32 || active.size.rows == 0);
     }
+    /// Upstream `Screen.memoryUsage` (Screen.zig:420): bytes of every page's
+    /// backing store. Sub-allocator counters live in `page::layout`, which
+    /// `Page::usage` already delegates to.
     pub fn memoryUsage(&self) -> MemoryUsage {
-        todo!()
+        let bytes = self.pages.pages.iter().map(|p| p.usage().bytes).sum();
+        MemoryUsage { bytes }
     }
+    /// Upstream `Screen.reset` (Screen.zig:441): rebuild one viewport page and
+    /// zero the cursor (PageList::reset already drops pins and history).
     pub fn reset(&mut self) {
-        todo!()
+        self.pages.reset();
+        self.cursor.x = 0;
+        self.cursor.y = 0;
+        self.cursor.style = CursorStyle::Block;
     }
+    /// Upstream `Screen.clone` (Screen.zig:525) over the thin seam: deep-copy
+    /// the page list and cursor. Style/hyperlink/history tables arrive with
+    /// the T-0167 widening.
     pub fn clone(&self) -> Result<Screen, crate::page::AllocError> {
-        todo!()
+        Ok(Screen {
+            pages: crate::page::PageList {
+                pages: self.pages.pages.clone(),
+                opts: self.pages.opts,
+                pins: self.pages.pins.clone(),
+                ..Default::default()
+            },
+            cursor: self.cursor,
+        })
     }
+    /// Upstream `Screen.cursorRight` (Screen.zig:840), narrow-cell path.
     pub fn cursorRight(&mut self, n: crate::page::CellCountInt) {
-        todo!()
+        let cols = self.pages.opts.cols;
+        self.cursor.x = self.cursor.x.saturating_add(n).min(cols.saturating_sub(1));
     }
+    /// Upstream `Screen.cursorLeft` (Screen.zig:851).
     pub fn cursorLeft(&mut self, n: crate::page::CellCountInt) {
-        todo!()
+        self.cursor.x = self.cursor.x.saturating_sub(n);
     }
+    /// Upstream `Screen.cursorUp` (Screen.zig:864).
     pub fn cursorUp(&mut self, n: crate::page::CellCountInt) {
-        todo!()
+        self.cursor.y = self.cursor.y.saturating_sub(n as u32);
     }
+    /// Upstream `Screen.cursorDown` (Screen.zig:887).
     pub fn cursorDown(&mut self, n: crate::page::CellCountInt) {
-        todo!()
+        let rows = self.pages.opts.rows;
+        self.cursor.y = self.cursor.y.saturating_add(n as u32).min(rows.saturating_sub(1) as u32);
     }
+    /// Upstream `Screen.cursorAbsolute` (Screen.zig:913).
     pub fn cursorAbsolute(&mut self, x: crate::page::CellCountInt, y: crate::page::CellCountInt) {
-        todo!()
+        self.cursor.x = x.min(self.pages.opts.cols.saturating_sub(1));
+        self.cursor.y = (y as u32).min(self.pages.opts.rows.saturating_sub(1) as u32);
     }
     pub fn setAttribute(&mut self, attr: crate::stream::Attribute) {
         todo!()

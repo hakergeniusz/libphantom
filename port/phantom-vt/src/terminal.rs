@@ -1135,6 +1135,7 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
                 max_lines: opts.max_scrollback_lines,
             },
             pins: Vec::new(),
+            ..Default::default()
         },
         cursor: crate::screen::Cursor {
             x: 0,

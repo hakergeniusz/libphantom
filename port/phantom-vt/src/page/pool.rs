@@ -6,11 +6,12 @@
 //! the `Pin` cell/row movement algorithms (`PageList.zig` lines 56-96,
 //! 401-431, 7970-8388).
 //!
-//! The thin public `page::Pin` seam only carries `node_index` and `row`;
-//! upstream's Pin also carries `x`, `garbage` and a node pointer plus the
-//! serial/epoch validity pair. This internal model preserves all of that
-//! semantics so the seven self-contained Pin test blocks can be ported 1:1
-//! without changing the frozen public seam (D2: serial+epoch pins).
+//! T-0167 widens the public `page::Pin`/`PageList`/`Page` seams to expose this
+//! model directly; upstream's Pin carries `x`, `garbage` and a node reference
+//! plus the serial/epoch validity pair (D2: serial+epoch pins). The types below
+//! are the safe-Rust stand-ins for the upstream page metadata tables and the
+//! PageList compression/growth state. Their bodies stay empty on purpose: this
+//! card widens declarations only, body cards fill behavior.
 
 use crate::page::CellCountInt;
 
@@ -23,7 +24,8 @@ pub struct Node {
 }
 
 /// A pin plus the serial it was captured with (PageList.zig:7984 and 6548).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Re-exported as `page::Pin` so the public seam carries the serial+epoch pair.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Pin {
     pub node: usize,
     pub y: CellCountInt,
@@ -31,6 +33,74 @@ pub struct Pin {
     pub serial: u64,
     pub garbage: bool,
 }
+
+/// Upstream `StyleSet` (page.zig:216): unique styles in use on a page.
+#[derive(Debug, Clone, Default)]
+pub struct StyleSet {
+    pub items: Vec<crate::screen::Style>,
+}
+
+/// Upstream `StringAlloc` (page.zig:200, 116): shared UTF-8 string table.
+#[derive(Debug, Clone, Default)]
+pub struct StringAlloc {
+    pub bytes: Vec<u8>,
+}
+
+/// Upstream `GraphemeAlloc` (page.zig:206, 93): multi-codepoint grapheme data.
+#[derive(Debug, Clone, Default)]
+pub struct GraphemeAlloc {
+    pub bytes: Vec<u8>,
+}
+
+/// Upstream `GraphemeMap` (page.zig:213, 96): cell offset to grapheme data.
+#[derive(Debug, Clone, Default)]
+pub struct GraphemeMap {
+    pub entries: Vec<(usize, Vec<u32>)>,
+}
+
+/// Upstream `hyperlink.Map` (page.zig:222): cell offset to hyperlink ID.
+#[derive(Debug, Clone, Default)]
+pub struct HyperlinkMap {
+    pub entries: Vec<(usize, u16)>,
+}
+
+/// Upstream `hyperlink.Set` (page.zig:223): ref-counted unique hyperlinks.
+#[derive(Debug, Clone, Default)]
+pub struct HyperlinkSet {
+    pub items: Vec<crate::screen::snapshot_hyperlink::Hyperlink>,
+}
+
+/// Upstream `IncrementalCompressionState` (PageList.zig:5471). `u48` maps to
+/// `u64` because stable Rust has no 48-bit integer; wrapping is preserved by
+/// the body card when it ports `markActivity`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct IncrementalCompressionState {
+    pub did_compress: bool,
+    pub verifying: bool,
+    pub activity_serial: u64,
+    pub last_serial: Option<u64>,
+    pub next_serial: u64,
+}
+
+/// Upstream `GrowHint.Used` (PageList.zig:4557): one flag per Capacity dimension.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrowHintUsed {
+    pub styles: bool,
+    pub grapheme_bytes: bool,
+    pub string_bytes: bool,
+    pub hyperlink_bytes: bool,
+    pub hyperlink_cells: bool,
+}
+
+/// Upstream `GrowHint` (PageList.zig:4551): what a remembered page needed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GrowHint {
+    pub need: crate::page::Capacity,
+    pub used: GrowHintUsed,
+}
+
+/// Upstream `grow_hint_pages` (PageList.zig:4548).
+pub const GROW_HINT_PAGES: usize = 3;
 
 /// Upstream `Pin.downOverflow`/`upOverflow` result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

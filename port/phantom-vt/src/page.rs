@@ -68,16 +68,42 @@ impl Coordinate {
 
 // ---- page.zig ----
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Size {
     pub rows: CellCountInt,
     pub cols: CellCountInt,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Upstream `Capacity` (page.zig:2116). Field order, names and types mirror
+/// the Zig struct: `cols`/`rows` first, then the five metadata capacities.
+/// The card's "graphemes/strings/hyperlinks/hyperlink_ids" are upstream's
+/// `grapheme_bytes`/`string_bytes`/`hyperlink_bytes`/`hyperlink_cells`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capacity {
-    pub rows: CellCountInt,
     pub cols: CellCountInt,
+    pub rows: CellCountInt,
+    pub styles: StyleCountInt,
+    pub hyperlink_bytes: HyperlinkCountInt,
+    pub hyperlink_cells: HyperlinkCountInt,
+    pub grapheme_bytes: GraphemeBytesInt,
+    pub string_bytes: StringBytesInt,
+}
+
+impl Default for Capacity {
+    /// Upstream field defaults (page.zig:2122-2140, non-test build): 16 styles,
+    /// 4 hyperlink set items * 48-byte item, 4 * 16 linked cells, 64 chunks of
+    /// 16 grapheme bytes and 64 chunks of 32 string bytes.
+    fn default() -> Self {
+        Capacity {
+            cols: 0,
+            rows: 0,
+            styles: 16,
+            hyperlink_bytes: 192,
+            hyperlink_cells: 64,
+            grapheme_bytes: 1024,
+            string_bytes: 2048,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,11 +112,11 @@ pub struct Adjustment {
     pub cols: Option<CellCountInt>,
 }
 
-/// The thin `Capacity` seam carries only `rows`/`cols`; upstream also carries
-/// five metadata capacities. Until an orchestrator card widens the seam, the
-/// bodies below use upstream's `std_capacity` metadata, which is the common
-/// case for viewport-sized pages. The exact arithmetic lives in `layout`,
-/// where it is translated 1:1 and covered by the ported upstream tests.
+/// The widened `Capacity` now carries its own metadata, but the arithmetic is
+/// unchanged: geometry helpers still delegate to `layout` with upstream's
+/// test-mode `std_capacity` metadata so the ported layout tests keep their
+/// exact oracle numbers. Body cards may opt into per-page metadata later in
+/// their own cards (T-0167 is a seam widening, not a redesign).
 fn full_capacity(cap: Capacity) -> layout::Capacity {
     layout::Capacity {
         cols: cap.cols,
@@ -104,7 +130,15 @@ fn full_capacity(cap: Capacity) -> layout::Capacity {
 }
 
 fn thin_capacity(cap: layout::Capacity) -> Capacity {
-    Capacity { rows: cap.rows, cols: cap.cols }
+    Capacity {
+        cols: cap.cols,
+        rows: cap.rows,
+        styles: cap.styles,
+        hyperlink_bytes: cap.hyperlink_bytes,
+        hyperlink_cells: cap.hyperlink_cells,
+        grapheme_bytes: cap.grapheme_bytes,
+        string_bytes: cap.string_bytes,
+    }
 }
 
 impl Capacity {
@@ -125,10 +159,10 @@ impl Capacity {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Row(pub u64);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Cell(pub u64);
 
 #[derive(Debug)]
@@ -154,10 +188,23 @@ pub enum IntegrityError {
     InvalidOffset,
 }
 
+/// Upstream `Page` (page.zig:162). Field order mirrors the Zig struct; the
+/// page-aligned backing slice is modeled with Rust ownership (`Vec<u8>`) per
+/// D2, and the metadata tables are safe-Rust stand-ins from `page/pool.rs`.
+#[derive(Debug, Clone, Default)]
 pub struct Page {
+    pub memory: Vec<u8>,
+    pub rows: Vec<Row>,
+    pub cells: Vec<Cell>,
+    pub dirty: bool,
+    pub string_alloc: pool::StringAlloc,
+    pub grapheme_alloc: pool::GraphemeAlloc,
+    pub grapheme_map: pool::GraphemeMap,
+    pub styles: pool::StyleSet,
+    pub hyperlink_map: pool::HyperlinkMap,
+    pub hyperlink_set: pool::HyperlinkSet,
     pub size: Size,
     pub capacity: Capacity,
-    pub rows: Vec<Row>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -197,7 +244,7 @@ impl Page {
     /// takes `(cols, rows)` directly; with no cells present the style,
     /// grapheme and hyperlink capacities are all zero.
     pub fn exactRowCapacity(cols: CellCountInt, rows: CellCountInt) -> Capacity {
-        Capacity { rows, cols }
+        Capacity { cols, rows, ..Default::default() }
     }
 
     /// Upstream `Page.usage`: byte footprint of the page backing store and the
@@ -247,11 +294,10 @@ pub enum Storage {
     Compressed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Pin {
-    pub node_index: usize,
-    pub row: u16,
-}
+/// Upstream `Pin` (PageList.zig:7984), re-exported from `page/pool.rs` so the
+/// public seam carries `node`/`y`/`x`/`garbage` plus the captured serial used
+/// by `nodeIsValid`. The upstream node pointer is a stable index in safe Rust.
+pub use pool::Pin;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Scrollbar {
@@ -260,10 +306,21 @@ pub struct Scrollbar {
     pub size: usize,
 }
 
+/// The existing screen-coordinate range; renamed from `Viewport` so the
+/// upstream PageList `Viewport` tag enum can keep its name (T-0167).
 #[derive(Debug, Clone, Copy)]
-pub struct Viewport {
+pub struct ViewportRange {
     pub top: usize,
     pub bottom: usize,
+}
+
+/// Upstream `PageList.Viewport` (PageList.zig:519).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Viewport {
+    #[default]
+    Active,
+    Top,
+    Pin,
 }
 
 #[derive(Debug)]
@@ -271,7 +328,7 @@ pub enum Scroll {
     Up(usize),
     Down(usize),
     To(Pin),
-    ToViewport(Viewport),
+    ToViewport(ViewportRange),
 }
 
 #[derive(Debug)]
@@ -285,10 +342,50 @@ pub enum IncreaseCapacityError {
     OutOfMemory,
 }
 
+/// Upstream `PageList` (PageList.zig:402-511) with the existing seam fields
+/// (`pages`, `opts`, `pins`) kept first for source compatibility. The added
+/// fields expose the serial+epoch pair, viewport pin and growth/compression
+/// state that `page/pool.rs` previously held privately (T-0167, D2).
 pub struct PageList {
     pub pages: Vec<Page>,
     pub opts: PageListOptions,
     pub pins: Vec<Pin>,
+    pub pool: pool::PageListModel,
+    pub page_serial: u64,
+    pub page_serial_epoch: u64,
+    pub page_size: usize,
+    pub page_compression: pool::IncrementalCompressionState,
+    pub recycle_node: Option<usize>,
+    pub grow_hints: [Option<pool::GrowHint>; pool::GROW_HINT_PAGES],
+    pub grow_hint_next: usize,
+    pub limits: limits::Limits,
+    pub total_rows: usize,
+    pub viewport: Viewport,
+    pub viewport_pin: Pin,
+    pub viewport_pin_row_offset: Option<usize>,
+}
+
+impl Default for PageList {
+    fn default() -> Self {
+        PageList {
+            pages: Vec::new(),
+            opts: PageListOptions::default(),
+            pins: Vec::new(),
+            pool: pool::PageListModel::init(0, 0),
+            page_serial: 1,
+            page_serial_epoch: 0,
+            page_size: 0,
+            page_compression: pool::IncrementalCompressionState::default(),
+            recycle_node: None,
+            grow_hints: [None; pool::GROW_HINT_PAGES],
+            grow_hint_next: 0,
+            limits: limits::Limits::from_explicit(None, None),
+            total_rows: 0,
+            viewport: Viewport::Active,
+            viewport_pin: Pin::default(),
+            viewport_pin_row_offset: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -297,6 +394,12 @@ pub struct PageListOptions {
     pub rows: CellCountInt,
     pub max_size: Option<usize>,
     pub max_lines: Option<usize>,
+}
+
+impl Default for PageListOptions {
+    fn default() -> Self {
+        PageListOptions { cols: 0, rows: 0, max_size: None, max_lines: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -312,12 +415,26 @@ impl PageList {
         if opts.cols as usize > CellCountInt::MAX as usize || opts.rows as usize > CellCountInt::MAX as usize {
             return Err(AllocError::OutOfMemory);
         }
+        let capacity = Capacity { cols: opts.cols, rows: opts.rows, ..Default::default() };
+        let page_size = layout::layout(full_capacity(capacity)).total_size;
         let page = Page {
             size: Size { rows: opts.rows, cols: opts.cols },
-            capacity: Capacity { rows: opts.rows, cols: opts.cols },
+            capacity,
             rows: vec![Row(0); opts.rows as usize],
+            ..Default::default()
         };
-        Ok(PageList { pages: vec![page], opts, pins: Vec::new() })
+        Ok(PageList {
+            pages: vec![page],
+            opts,
+            pins: Vec::new(),
+            pool: pool::PageListModel::init(opts.cols, opts.rows),
+            page_serial: 1,
+            page_serial_epoch: 0,
+            page_size,
+            viewport_pin: Pin { node: 0, y: 0, x: 0, serial: 1, garbage: false },
+            limits: limits::Limits::from_explicit(opts.max_size, opts.max_lines),
+            ..Default::default()
+        })
     }
 
     /// Rust owns every allocation; there is no Zig-style arena to release.
@@ -326,12 +443,21 @@ impl PageList {
     /// Upstream `PageList.reset` (PageList.zig:997): start a new validity epoch
     /// and rebuild one viewport page, dropping all tracked pins.
     pub fn reset(&mut self) {
+        // Upstream starts a new whole-list validity epoch before rebuilding.
+        self.page_serial_epoch = self.page_serial;
+        self.pool.reset(self.opts.cols, self.opts.rows);
+        self.page_serial = self.pool.page_serial;
         self.pages.clear();
         self.pins.clear();
+        self.grow_hints = [None; pool::GROW_HINT_PAGES];
+        self.grow_hint_next = 0;
+        self.viewport = Viewport::Active;
+        self.viewport_pin = Pin { node: 0, y: 0, x: 0, serial: self.pool.nodes[0].serial, garbage: false };
         self.pages.push(Page {
             size: Size { rows: self.opts.rows, cols: self.opts.cols },
-            capacity: Capacity { rows: self.opts.rows, cols: self.opts.cols },
+            capacity: Capacity { cols: self.opts.cols, rows: self.opts.rows, ..Default::default() },
             rows: vec![Row(0); self.opts.rows as usize],
+            ..Default::default()
         });
     }
 
@@ -341,9 +467,14 @@ impl PageList {
     pub fn resize(&mut self, opts: Resize) -> Result<(), AllocError> {
         self.opts.cols = opts.cols;
         self.opts.rows = opts.rows;
+        self.pool.cols = opts.cols;
+        if let Some(node) = self.pool.nodes.last_mut() {
+            node.cols = opts.cols;
+            node.rows = opts.rows;
+        }
         if let Some(page) = self.pages.last_mut() {
             page.size = Size { rows: opts.rows, cols: opts.cols };
-            page.capacity = Capacity { rows: opts.rows, cols: opts.cols };
+            page.capacity = Capacity { cols: opts.cols, rows: opts.rows, ..Default::default() };
             page.rows.resize(opts.rows as usize, Row(0));
         }
         Ok(())
@@ -356,6 +487,8 @@ impl PageList {
             Scroll::Up(n) => -(n as isize),
             Scroll::Down(n) => n as isize,
             Scroll::To(p) => {
+                self.viewport = Viewport::Pin;
+                self.viewport_pin = p;
                 if let Some(first) = self.pins.first_mut() {
                     *first = p;
                 }
@@ -364,8 +497,8 @@ impl PageList {
             Scroll::ToViewport(_) => return,
         };
         for pin in self.pins.iter_mut() {
-            let y = pin.row as isize + delta;
-            pin.row = y.max(0) as u16;
+            let y = pin.y as isize + delta;
+            pin.y = y.max(0) as CellCountInt;
         }
     }
 
@@ -375,7 +508,7 @@ impl PageList {
     pub fn scrollbar(&self) -> Scrollbar {
         let total: usize = self.pages.iter().map(|p| p.size.rows as usize).sum();
         let size = self.opts.rows as usize;
-        let offset = self.pins.first().map_or(0, |p| p.row as usize).min(total);
+        let offset = self.pins.first().map_or(0, |p| p.y as usize).min(total);
         Scrollbar { total, offset, size }
     }
 
@@ -393,13 +526,20 @@ impl PageList {
             remaining -= rows;
             node_index = i + 1;
         }
-        let pin = Pin { node_index, row: remaining.min(u16::MAX as usize) as u16 };
+        let serial = self.pool.nodes.get(node_index).map_or(0, |n| n.serial);
+        let pin = Pin {
+            node: node_index,
+            y: remaining.min(CellCountInt::MAX as usize) as CellCountInt,
+            x: point.x,
+            serial,
+            garbage: false,
+        };
         self.pins.push(pin);
         Ok(pin)
     }
 
     pub fn untrackPin(&mut self, pin: &Pin) {
-        if let Some(i) = self.pins.iter().position(|p| p.node_index == pin.node_index && p.row == pin.row) {
+        if let Some(i) = self.pins.iter().position(|p| p.node == pin.node && p.y == pin.y && p.x == pin.x) {
             self.pins.remove(i);
         }
     }
