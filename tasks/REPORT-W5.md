@@ -32,13 +32,33 @@ diff inputs, 31 now identical and 1,797 still diff; KITTY reasons fell
 807 -> 767. The sweep used the approved parallel driver and is evidence only;
 the phase-end gate must use the untouched sequential harness.
 
+### Wave 2 (committed `cf749ee`)
+
+| Batch | Cards | Blocks closed | Notes |
+|---|---|---:|---|
+| core/util/cli | T-0322, T-0195 | 22 | 3 new 1:1 bodies (2 DiskCache fail points, key-mods translation) + 19 re-verified existing bodies; 8 escalated |
+| kitty/C | T-0194, T-0326 | 30 | 20 parser + 10 kitty rows; 69/69 `c::terminal` tests pass |
+| vt | T-0192, T-0325 | 17 | STYLE_RUNS root cause: `fc_write_cell` read overwritten cell's style and `commit_pending_style` stamped the cursor cell; 12 + 5 blocks |
+
+Wave-2 parity (approved parallel sweeps, rebuilt dumper): 1,797 -> 1,585 then
+1,574 residual diff rows; STYLE_RUNS reasons 1,194 -> 955. All 28 approved
+second-ledger rows stayed untouched; no waivers added.
+
 All closed blocks carry 1:1 upstream tests; no `#[ignore]`, no comparator or
 dump-contract change, no waiver. Precise escalations for every remaining block
 are in the per-card notes.
 
 ## 3. Coverage on the 4,828 denominator
 
-_PENDING final wave and authoritative gate._
+| Layer | Entry W5 | Closed in W5 | After W5 | Percent |
+|---|---:|---:|---:|---:|
+| All in-scope | 2,515 | +158 (89 wave 1 + 69 wave 2) | 2,673 / 4,828 | 55.4% |
+
+90% gate is 4,346, so **1,673 blocks remain**. This is not met. Every residual
+block is precisely queued with a fresh one-line reason citing the exact Rust
+structure in the per-card coverage notes; none is waived. The 28 approved
+second-ledger rows are structural deviations, are not counted as ported, and
+do not change the denominator.
 
 ## 4. Redefined-gate table
 
@@ -52,13 +72,21 @@ _PENDING authoritative sequential harness run._
 | B | 2,610 / 0 / 49 | 251/251 | 35/35 | exit 0 |
 | C | 2,632 / 0 / 49 | 251/251 | 35/35 | exit 0 |
 | D | 2,610 / 0 / 49 | 251/251 | 35/35 | exit 0 |
+| Wave 2 core | 2,679 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 vt | 2,680 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 kitty | 2,685 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Final combined state | 2,685 / 0 / 46 | 251/251 | 35/35 | exit 0 (all `CMP_*=0`) |
 
 All guards used snapshot + global lock + `nice -n 19 ionice -c 3` + fallback
 CARGO target dir; zcache-fs mount stayed MISSING and was never touched.
 
 ## 6. New deviation requests
 
-_PENDING. Any new request is PROPOSAL ONLY and is never self-approved._
+**None proposed.** All remaining blocks are queued with fresh precise
+escalations (cross-crate seams, host-gated CoreText/Metal/Oniguruma/native
+PNG/shm, metadata-node and command-table seams) rather than new structural
+deviation requests. The only approved structural deviations remain the 28
+second-ledger rows approved by the user 2026-11-29. No request is self-approved.
 
 ## 7. Verdict / explicitly open
 
