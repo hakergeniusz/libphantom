@@ -19,7 +19,26 @@ into `tasks/REPORT-W7.md` commit `55c9219`: T-0192 remainder 486
 
 ## 2. S1 native-binding / Cargo.lock seam
 
-_PENDING S1 result and exact lock diff._
+Landed in commit `7416a9c`. Exact diff:
+
+- `port/phantom-font/Cargo.toml`: +2 lines,
+  `freetype-sys = "0.20.1"`, `yeslogic-fontconfig-sys = "6.0.1"`.
+- `port/Cargo.lock`: 1,058 -> 1,119 lines (+61, -0), 7 new packages, no
+  removals or upgrades: `cc 1.12.0`, `dlib 0.5.3`, `find-msvc-tools 0.1.16`,
+  `freetype-sys 0.20.1`, `pkg-config 0.3.34`, `shlex 2.0.1`,
+  `yeslogic-fontconfig-sys 6.0.1`. Full checksums in `notes/coverage/T-0195.md`
+  section 15.1. `libc`/`once_cell`/`libloading` were already present.
+
+Rows closed: **11** (8 FreeType face/render/bitmap bodies, 3 fontconfig
+discovery/codepoint/DeferredFace). Guards green at 2,932 passed / 0 failed /
+46 ignored, T-0300 251/251, T-0302 35/35 (without pinned env), examples exit 0.
+Infeasible 12th row: `face/freetype.zig:1161 color emoji` - pinned FreeType
+2.13.2 is built `--with-png=no`, so CBDT/PNG glyphs return
+`Unimplemented_Feature`; rebuilding the native prefix is outside S1 and is
+escalated, not waived.
+
+Operational note: T-0302 must run WITHOUT the pinned-libs env; pinned HarfBuzz
+11 breaks the Zig oracle's GTK symbol and causes 35 artificial FAILs.
 
 ## 3. S2 sequential batch leasing
 
@@ -44,7 +63,8 @@ NOT counted as closed, NOT closed by this phase, and NOT self-approved.
 | T-0195 | Metal shaders | 1 | Metal backend deferred on Linux; no Metal toolchain / Apple SDK |
 | T-0194 | Kitty PNG / shm / file loads | 28 | `LoadingImage::complete` rejects PNG/zlib; Windows/UNC cases are `SkipZigTest` off Windows; needs real `shm_open`/`ftruncate`/`mmap` |
 | T-0322 | renderer/link | 1 | Oniguruma excluded by D6 plus missing live `RenderState`/cell map |
-| **Total** | | **81** | class request, no counting effect |
+| T-0195 | color emoji (native PNG prefix) | 1 | pinned FreeType 2.13.2 built `--with-png=no`; CBDT/PNG glyphs return `Unimplemented_Feature`; rebuilding the native prefix is outside W8 |
+| **Total** | | **82** | class request, no counting effect |
 
 ## 6. Coverage with counting basis per card
 
