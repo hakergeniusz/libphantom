@@ -95,7 +95,54 @@ number. Final coverage is filled after wave 3.
 
 ## 4. Redefined-gate table
 
-_PENDING authoritative parallel gate into fresh w7-final* dirs._
+Filled from the authoritative parallel runs into **fresh**
+`/var/cache/zstd5/w7-final*` dirs with
+`tools/full-core-fuzz-parallel.py --workers 4 --no-resume --timeout 600`.
+No comparator, dump record, reason bucket or tolerance was changed.
+
+| Metric | W6 authoritative | W7 authoritative (`w7-final`) | Delta |
+|---|---:|---:|---:|
+| Rows | 4,034 | 4,034 | 0 |
+| Identical | 2,590 | 2,590 | 0 |
+| Diff | 1,444 | 1,444 | 0 |
+| Diff rows (unique sha256) | 1,444 (1,443) | **1,444 (1,443)** | 0 (0) |
+| Harness errors / timeouts | 0 | 0 | 0 |
+| Rust `todo!()` panics | 0 | 0 | 0 |
+| Regressions from identical (sha-based) | - | 0 | - |
+| New diff rows vs W6 | - | 0 | - |
+| Unexplained diffs | 0 | 0 | 0 |
+
+Reason histogram: CURSOR 917; GRID_CELLS 1,244; KITTY 768; SCROLLBACK_LEN
+552; STYLE_RUNS 910; WIDTH_RECORDS 125. Attribution is on **1,443 unique
+sha256 values**: T-0322 852 + T-0324 423 + T-0323 163 + oracle-limited 5 =
+1,443, accounting for **1,444 diff rows**. The extra row is the duplicate-sha
+input `38783e44f2b157f68f562256d639f0973aca6333d81f3d7cfabd57d12f29d6fd`,
+occurring as both `osc-cmin/04-osc52-large-payload` and
+`osc-initial/04-osc52-large-payload`. The regression check is sha-based, so
+duplicate-path bookkeeping cannot affect it: 0 regressions, 0 closures against
+W6.
+
+The parity numbers are unchanged because W7's 166 blocks are codec, config,
+effect and body ports whose upstream tests are not exercised by this
+screen-state differential; no result was suppressed or reclassified.
+
+### Standing audit: self-consistency, lineage, rows/shas
+
+| Results dir | Snapshot (UTC) | HEAD at snapshot (`git rev-parse --short`) | `phantom-full-dump` mtime (CET) | Summary |
+|---|---|---|---|---|
+| `w7-final` | 20261129T162204Z | `7929b04` | 2026-11-29 17:22:04.579371442 | 2,590 / 1,444 |
+| `w7-final-verify` | 20261129T163334Z | `0178924` | 2026-11-29 17:22:04.579371442 | 2,590 / 1,444 |
+
+Both dirs used the same rebuilt binary; the second is a fresh full-corpus
+`--no-resume` run. Citation shas were re-verified with `git rev-parse --short`
+at citation time: HEAD `0178924`, W6 countersigned `7817dfe`, W7 prompt
+`cb26ac6`, wave 1 `8d9ea19`, wave 2 `548c3ea`, wave 3 `7929b04`. A later
+documentation commit moves HEAD; re-read `git rev-parse --short HEAD` at
+countersign time.
+
+**Self-consistency:** `w7-final` vs `w7-final-verify` agree on all 4,034 rows;
+0 classification changes by `(sha, path)` and 0 by sha256. Both report 1,444
+diff rows / 1,443 unique shas and 0 unattributed diffs.
 
 ## 5. Guards
 
@@ -126,4 +173,20 @@ None proposed by this report; any structural item is a REQUEST only.
 
 ## 7. Verdict / feasibility
 
-_PENDING. STOP for supervisor countersignature._
+**Redefined parity gate: PASS.** Zero unexplained diffs, zero sha-based
+regressions, zero newly introduced divergence, zero harness/todo errors; all
+residual diffs are attributed to queued cards or the oracle-limited class.
+
+**Supervisor 300-block target: NOT MET.** W7 closed 166 unique blocks, 55% of
+target. Three waves with four lanes ran; lane C produced no wave-3 work. The
+remaining rows are structurally blocked by other lanes' exclusive files,
+named allocator fault points, continuation/C-wrapper seams, or are host-gated
+(CoreText/Metal/Oniguruma/native PNG/shm). Lane D's remaining 126 owned rows
+need cross-crate seams or a shared `Cargo.lock` native-binding change. No
+blocks were padded, waived or self-approved.
+
+**90% coverage gate: NOT MET.** Coverage is 2,910 / 4,828 = 60.3%, 1,436
+blocks short of 4,346. Nothing was pushed, no new deviation was proposed, and
+no W8 work was started.
+
+STOP: awaiting supervisor countersignature before W7 is declared done.
