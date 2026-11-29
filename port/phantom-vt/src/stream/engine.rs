@@ -157,6 +157,12 @@ impl<H: Handler> Stream<H> {
                 b')' => super::CharsetSlot::G1,
                 b'*' => super::CharsetSlot::G2,
                 b'+' => super::CharsetSlot::G3,
+                b'#' => {
+                    // DECALN - Fill Screen with E is ESC # 8, NEVER ESC \\.
+                    // Upstream stream.zig:3206-3212 (T-0192 parity fix).
+                    if esc.final_byte == b'8' { return self.handler.vt(Action::Decaln); }
+                    return Ok(());
+                }
                 _ => return Ok(()),
             };
             let charset = match esc.final_byte {
@@ -181,8 +187,15 @@ impl<H: Handler> Stream<H> {
             b'M' => Action::ReverseIndex,
             b'7' => Action::SaveCursor,
             b'8' => Action::RestoreCursor,
-            b'Z' => Action::Xtversion,
-            b'\\' => Action::Decaln,
+            // DECID is primary device attributes (upstream stream.zig:3330).
+            b'Z' => Action::DeviceAttributes(crate::terminal::DeviceAttributeReq::Primary),
+            // ESC \ is the String Terminator ST: a no-op upstream (3432-3436).
+            // Dispatching DECALN here was a parity bug (T-0192).
+            b'H' => Action::TabSet,           // HTS, upstream 3260
+            b'V' => Action::ProtectedModeIso, // SPA, upstream 3317
+            b'W' => Action::ProtectedModeOff, // EPA, upstream 3324
+            b'=' => Action::SetMode(super::Mode::keypad_keys),   // upstream 3405
+            b'>' => Action::ResetMode(super::Mode::keypad_keys), // upstream 3414
             _ => return Ok(()),
         };
         self.handler.vt(a)

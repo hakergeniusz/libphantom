@@ -789,3 +789,43 @@ fn device_attribute_reports() {
     s.write_slice(b"\x1B[>c").unwrap();
     assert_eq!("\x1b[>41;100;0c", written_string());
 }
+
+
+// ---------------------------------------------------------------------------
+// T-0192: ESC dispatch parity blocks (upstream stream_terminal.zig)
+// ---------------------------------------------------------------------------
+
+// upstream test: "DECALN screen alignment" (stream_terminal.zig:3351)
+#[test]
+fn decaln_screen_alignment() {
+    let mut t = terminal(10, 3);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1B#8").unwrap();
+    }
+    assert_eq!("EEEEEEEEEE\nEEEEEEEEEE\nEEEEEEEEEE", t.plainString().unwrap());
+    let cur = t.screens.activeScreen().unwrap().cursor;
+    assert_eq!(0, cur.x);
+    assert_eq!(0, cur.y);
+}
+
+// T-0192 parity guard: ESC \ is the String Terminator ST, a no-op.
+// Upstream stream.zig:3432-3436. It is NEVER DECALN (which is ESC # 8).
+#[test]
+fn string_terminator_is_not_decaln() {
+    // An OSC ended by ST must not fill the grid with 'E'.
+    let mut t = terminal(10, 2);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1B]0;hi\x1B\\").unwrap();
+    }
+    let dump = t.plainString().unwrap();
+    assert!(!dump.contains('E'), "ST must not trigger DECALN: {:?}", dump);
+    // A bare ESC \ is likewise a no-op, not a screen alignment.
+    let mut t2 = terminal(4, 1);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t2));
+        s.write_slice(b"\x1B\\").unwrap();
+    }
+    assert!(!t2.plainString().unwrap().contains('E'));
+}

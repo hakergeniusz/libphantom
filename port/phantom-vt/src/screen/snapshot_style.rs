@@ -64,6 +64,17 @@ impl<'a> Reader<'a> {
     pub fn position(&self) -> usize {
         self.pos
     }
+
+    /// Remaining unread bytes, for codecs that hand a sub-slice to another
+    /// decoder (T-0193 SCREEN cursor-hyperlink path). Additive only.
+    pub fn remaining_bytes(&self) -> &'a [u8] {
+        &self.bytes[self.pos..]
+    }
+
+    /// Consume every remaining byte after a nested decoder has read them.
+    pub fn consume_all(&mut self) {
+        self.pos = self.bytes.len();
+    }
 }
 
 /// Encode one terminal style into a fixed-size snapshot style entry.

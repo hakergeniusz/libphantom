@@ -1515,6 +1515,40 @@ impl Terminal {
         self.cursor.default_blink = blink;
         self.apply_default_cursor_style();
     }
+    /// Upstream Terminal.kittyGraphics (Terminal.zig:4724). Dispatches the
+    /// APC command against the active Screen.kitty_images. The cursor pin is
+    /// tracked here because upstream creates it inside display.
+    pub fn kittyGraphics(
+        &mut self,
+        cmd: &crate::kitty::graphics_command::Command,
+    ) -> Option<crate::kitty::graphics_command::Response> {
+        use crate::kitty::graphics_storage::Geometry;
+        let geometry = Geometry {
+            cols: self.cols as u32,
+            rows: self.rows as u32,
+            width_px: self.width_px,
+            height_px: self.height_px,
+        };
+        let Some(screen) = self.screens.activeScreenMut() else {
+            return None;
+        };
+        let pin = screen
+            .pages
+            .trackPin(crate::page::Coordinate {
+                x: screen.cursor.x,
+                y: screen.cursor.y as u32,
+            })
+            .ok();
+        let limits = screen.kitty_images.image_limits.clone();
+        crate::kitty::graphics_exec::execute_with_pin(
+            &mut screen.kitty_images,
+            &limits,
+            cmd,
+            geometry,
+            pin,
+        )
+    }
+
     /// Upstream `Terminal.gpa`: the terminal's general allocator seam.
     /// Upstream `Terminal.gpa`. Rust owns every buffer, so the allocator is a
     /// zero-sized stand-in (D11); kept so body ports can mirror call sites.

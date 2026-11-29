@@ -37,6 +37,7 @@ pub mod snapshot_history;
 pub mod snapshot_hyperlink;
 pub mod snapshot_page;
 pub mod snapshot_record;
+pub mod snapshot_screen;
 pub mod snapshot_style;
 pub mod snapshot_terminal;
 pub mod style;
@@ -250,6 +251,14 @@ impl Screen {
     /// triggers it; `null` (unlimited) does not.
     pub fn no_scrollback(&self) -> bool {
         self.pages.opts.max_size == Some(0)
+    }
+    /// Upstream `kitty_images.markDirty()` call sites (Screen.zig:479, 989,
+    /// 1699, 1775, 1805, 1818, 2223; Terminal.zig:534, 549, 3074, 3455,
+    /// 3748, 3934). The Rust scroll/resize bodies live in
+    /// `terminal::function_cluster`, so they forward through this thin
+    /// helper. Translation only: no new image protocol behavior.
+    pub fn mark_kitty_dirty(&mut self) {
+        self.kitty_images.mark_dirty();
     }
     /// Upstream `Screen.assertIntegrity` (Screen.zig:373). The thin seam
     /// carries only page geometry, so this checks page sizes against their
@@ -1257,5 +1266,37 @@ mod tests {
         assert_eq!(0, s.kitty_images.placements.len());
         assert_eq!(0, s.kitty_images.dirty);
         assert_eq!(0, s.kitty_images.generation);
+    }
+
+    // T-0327: pin the v2 `K` record for a fresh Screen byte-for-byte. The
+    // field order is the locked dump contract in tools/README.md; the values
+    // are the upstream ImageStorage defaults after Screen.init installs the
+    // lib artifact's 10 MB limit (graphics_storage.zig:91-145 and
+    // graphics_image.zig:79-106, Screen.zig:348-356).
+    #[test]
+    fn Screen_initial_k_record_matches_upstream_defaults() {
+        let s = Screen::init(ScreenOptions::default).unwrap();
+        let k = &s.kitty_images;
+        let temp_enabled = matches!(
+            k.image_limits.temporary_file,
+            crate::kitty::graphics_image::TemporaryFileLimit::Enabled { .. }
+        );
+        let record = format!(
+            "K {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            u8::from(k.enabled()),
+            k.total_bytes,
+            k.total_limit,
+            k.images.len(),
+            k.placements.len(),
+            u8::from(k.loading.is_some()),
+            k.dirty,
+            k.generation,
+            k.next_image_id,
+            k.next_internal_placement_id,
+            u8::from(k.image_limits.file),
+            u8::from(k.image_limits.shared_memory),
+            u8::from(temp_enabled),
+        );
+        assert_eq!("K 1 0 10000000 0 0 0 0 0 2147483647 0 0 0 0", record);
     }
 }

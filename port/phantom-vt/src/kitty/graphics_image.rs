@@ -446,11 +446,16 @@ impl LoadingImage {
     /// medium: copy the transmission metadata, reject an unknown format and a
     /// medium disallowed by `limits`, then append the first chunk.
     pub fn init(cmd: &Command, limits: &Limits) -> Result<LoadingImage, ImageError> {
+        // Upstream cmd.transmission().? accepts every action carrying a
+        // transmission: query, transmit, transmit-and-display and animation
+        // frame. Restricting this to transmit made graphics_exec::query
+        // fail with UnsupportedMedium before it could validate any data.
         let (transmission, display) = match &cmd.control {
-            Control::Transmit(t) => (t.clone(), None),
+            Control::Query(t) | Control::Transmit(t) => (t.clone(), None),
             Control::TransmitAndDisplay { transmission, display } => {
                 (transmission.clone(), Some(display.clone()))
             }
+            Control::TransmitAnimationFrame(f) => (f.transmission.clone(), None),
             _ => return Err(ImageError::UnsupportedMedium),
         };
         Self::init_transmission(&transmission, display, cmd, limits)
@@ -529,6 +534,9 @@ impl LoadingImage {
     /// to uncompressed raw direct loads. Decoded PNG and zlib data need the
     /// vendored Wuffs/zlib hooks and are rejected here, not silently bypassed.
     pub fn complete(self) -> Result<Image, ImageError> {
+        // Upstream distinguishes frame loads from image loads in the length
+        // check below; capture the tag before the struct is partly moved.
+        let loading_frame = self.frame.is_some();
         let mut image = self.image;
         // Upstream's raw validation happens in `direct`: dimensions and an
         // exact byte count are required before the image can be stored.
@@ -559,8 +567,15 @@ impl LoadingImage {
             Some(bytes) => bytes.to_vec(),
             None => return Err(ImageError::InvalidData),
         };
-        if bytes.len() < expected {
-            return Err(ImageError::InsufficientData);
+        // Upstream graphics_image.zig:581-599: a non-frame image must have
+        // EXACTLY the expected byte count; any mismatch is InvalidData.
+        // Only animation frames may be long and are truncated here.
+        if loading_frame {
+            if bytes.len() < expected {
+                return Err(ImageError::InsufficientData);
+            }
+        } else if bytes.len() != expected {
+            return Err(ImageError::InvalidData);
         }
         image.data = ImageData::Complete(bytes[..expected].to_vec());
         image.format = Format::Rgba;

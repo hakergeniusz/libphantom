@@ -774,6 +774,11 @@ impl Terminal {
             && x >= self.scrolling_region.left
             && x <= self.scrolling_region.right
         {
+            // Upstream Terminal.index marks kitty geometry dirty here
+            // (Terminal.zig:3074) before cursorScrollAbove.
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.mark_kitty_dirty();
+            }
             let top = self.scrolling_region.top;
             let bottom = self.scrolling_region.bottom;
             let left = self.scrolling_region.left;
@@ -839,6 +844,17 @@ impl Terminal {
                 .screens
                 .activeScreen()
                 .is_some_and(|s| !s.no_scrollback());
+        // Upstream Screen.cursorDownScroll stamps dirty once per scrolled
+        // row (Screen.zig:989); it runs for the full-region scrollback path
+        // even when scrollback is disabled and rows are only shifted.
+        // Delete-lines passes history=false and must not add these stamps.
+        if history && top == 0 && left == 0 && right + 1 == cols {
+            for _ in 0..n {
+                if let Some(s) = self.screens.activeScreenMut() {
+                    s.mark_kitty_dirty();
+                }
+            }
+        }
         if keep_history {
             // Upstream `Screen.cursorScrollAbove`/`cursorDownScroll` grow the
             // page list by ONE row per scrolled line; the displaced top rows
@@ -1005,6 +1021,20 @@ impl Terminal {
         let bottom = self.scrolling_region.bottom;
         let left = self.scrolling_region.left;
         let right = self.scrolling_region.right;
+        // Upstream Terminal.scrollUp marks once (Terminal.zig:3455) in the
+        // full-region path; its fallback calls deleteLines, which marks once
+        // (Terminal.zig:3934) when the cursor is inside the region.
+        let full = top == 0 && left == 0 && right + 1 == self.cols as usize;
+        let in_region = self.screens.activeScreen().is_some_and(|s| {
+            let y = s.cursor.y as usize;
+            let x = s.cursor.x as usize;
+            y >= top && y <= bottom && x >= left && x <= right
+        });
+        if count != 0 && (full || in_region) {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.mark_kitty_dirty();
+            }
+        }
         self.fc_scroll_region_up(top, bottom, left, right, count, true);
     }
 
@@ -1022,6 +1052,8 @@ impl Terminal {
         let Some(screen) = pages.activeScreenMut() else {
             return;
         };
+        // Upstream Screen.scroll (Screen.zig:1699).
+        screen.mark_kitty_dirty();
         match behavior {
             ScrollViewport::Top => screen.pages.scroll(crate::page::Scroll::ToViewport(
                 crate::page::ViewportRange {
@@ -1073,6 +1105,10 @@ impl Terminal {
         if y < top || y > bottom {
             return;
         }
+        // Upstream Terminal.insertLines (Terminal.zig:3748).
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.mark_kitty_dirty();
+        }
         self.fc_scroll_region_down(y, bottom, left, right, count);
     }
 
@@ -1090,6 +1126,10 @@ impl Terminal {
         let y = y_of(self);
         if y < top || y > bottom {
             return;
+        }
+        // Upstream Terminal.deleteLines (Terminal.zig:3934).
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.mark_kitty_dirty();
         }
         self.fc_scroll_region_up(y, bottom, left, right, count, false);
     }
@@ -1406,10 +1446,18 @@ impl Terminal {
             crate::stream::csi::EraseDisplay::Scrollback => {
                 // Upstream erases retained history only; the thin
                 // `PageList::scroll` seam has no history-only erase (waiver).
+                // The kitty dirty stamp (Screen.zig:1805) is translated.
+                if let Some(s) = self.screens.activeScreenMut() {
+                    s.mark_kitty_dirty();
+                }
             }
             crate::stream::csi::EraseDisplay::ScrollComplete => {
                 for row in 0..rows {
                     clear_span(page, row, 0, cols);
+                }
+                // Upstream Screen.scrollClear (Screen.zig:1775).
+                if let Some(s) = self.screens.activeScreenMut() {
+                    s.mark_kitty_dirty();
                 }
             }
         }
@@ -1481,6 +1529,8 @@ impl Terminal {
         for screen in self.screens.screens.iter_mut().flatten() {
             let old_page_cols = screen.pages.opts.cols as usize;
             let old_page_rows = screen.pages.opts.rows as usize;
+            // Upstream Screen.resize (Screen.zig:2223).
+            screen.mark_kitty_dirty();
             screen
                 .pages
                 .resize(crate::page::Resize {
@@ -1587,14 +1637,30 @@ impl Terminal {
         key: ScreenKey,
     ) -> Result<Option<&mut crate::screen::Screen>, Error> {
         if key == ScreenKey::Alternate && self.screens.get(ScreenKey::Alternate).is_none() {
+            // Upstream Terminal.zig:5750-5768 inherits the primary screen's
+            // Kitty storage limit and loading limits when the alternate
+            // screen is first initialized. The thin seam had hardcoded zero,
+            // which disabled Kitty (K enabled=0, total_limit=0) on the alt
+            // screen. Translation only; no interface change.
+            let (kitty_limit, kitty_limits) = self
+                .screens
+                .get(ScreenKey::Primary)
+                .map(|s| {
+                    (
+                        s.kitty_images.total_limit,
+                        s.kitty_images.image_limits.clone(),
+                    )
+                })
+                .unwrap_or((0, crate::kitty::graphics_image::Limits::direct()));
             let opts = crate::screen::ScreenOptions {
                 cols: self.cols,
                 rows: self.rows,
                 max_scrollback_bytes: Some(0),
                 max_scrollback_lines: None,
-                kitty_image_storage_limit: self.screens.activeScreen().map_or(0, |_| 0),
+                kitty_image_storage_limit: kitty_limit,
             };
-            self.screens.getInit(opts, ScreenKey::Alternate);
+            let alternate = self.screens.getInit(opts, ScreenKey::Alternate);
+            alternate.kitty_images.image_limits = kitty_limits;
         }
         self.screens.switchTo(key);
         Ok(self.screens.activeScreenMut())
@@ -1674,6 +1740,8 @@ impl Terminal {
             let _ = primary;
         }
         if let Some(s) = self.screens.screens[0].as_mut() {
+            // Upstream Terminal.setScrollbackMaxBytes (Terminal.zig:534).
+            s.mark_kitty_dirty();
             s.pages.setMaxBytes(max);
             if max == Some(0) {
                 // Upstream erases retained history when scrollback is disabled.
@@ -1685,6 +1753,8 @@ impl Terminal {
 
     pub(crate) fn fc_set_scrollback_max_lines(&mut self, max: Option<usize>) {
         if let Some(s) = self.screens.screens[0].as_mut() {
+            // Upstream Terminal.setScrollbackMaxLines (Terminal.zig:549).
+            s.mark_kitty_dirty();
             s.pages.setMaxLines(max);
         }
     }

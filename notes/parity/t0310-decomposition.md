@@ -32,3 +32,12 @@ Oracle-limited re-run: the 8 original timeouts are being re-run once with a
 (`tools/oracle-dump/src/dump.zig`); outcomes will be appended here when the
 re-run finishes. Even if the oracle still cannot finish, these 8 are recorded
 as ORACLE-LIMITED (not gate-fatal, never silently skipped).
+
+## Oracle-limited re-run result (completed)
+
+All 8 original 60 s timeouts were re-run once with a 600 s budget using the
+pinned oracle dumper under `nice -n 19 ionice -c 3`: all 8 exited **0**
+(`rc=0`). They are therefore classified as harness-budget artifacts, not
+oracle failures and not gate-fatal; the T-0310 harness default timeout should
+be raised for the final re-gate so these inputs count normally. No input was
+silently skipped.

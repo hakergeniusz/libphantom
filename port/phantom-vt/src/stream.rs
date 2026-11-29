@@ -535,6 +535,11 @@ pub struct TerminalHandler<'a> {
     pub effects: Effects,
     pub title_report: bool,
     pub xt_checksum_report: bool,
+    /// Upstream stream_terminal.Handler.apc_handler. Only the kitty graphics
+    /// branch is ported; glyph/unknown APC payloads are discarded like the
+    /// readonly seam's unknown-sequence callback (D11).
+    pub apc_active: bool,
+    pub apc_buf: Vec<u8>,
     /// Test-only fault point at the central `vtFallible` boundary (T-0184).
     /// Stands in for upstream forcing an allocation failure with
     /// `testing.FailingAllocator` while handling a terminal-owned update.
@@ -551,12 +556,62 @@ impl<'a> TerminalHandler<'a> {
             effects: Effects::readonly(),
             title_report: false,
             xt_checksum_report: false,
+            apc_active: false,
+            apc_buf: Vec::new(),
             fail_next_vt: false,
         }
     }
 
     /// Upstream `Handler.writePty` trampoline. Bytes are only valid for the
     /// duration of the callback; the Rust callback takes a borrow (D11).
+    /// Upstream apc.Handler start/feed/end for the kitty graphics branch.
+    /// The capture bound is Protocol.defaultMaxBytes(.kitty) from apc.zig.
+    fn apc_start(&mut self) {
+        self.apc_active = true;
+        self.apc_buf.clear();
+    }
+
+    fn apc_put(&mut self, byte: u8) {
+        if self.apc_active && self.apc_buf.len() < 65 * 1024 * 1024 {
+            self.apc_buf.push(byte);
+        }
+    }
+
+    fn apc_put_slice(&mut self, bytes: &[u8]) {
+        if !self.apc_active {
+            return;
+        }
+        let room = 65 * 1024 * 1024 - self.apc_buf.len();
+        self.apc_buf.extend_from_slice(&bytes[..bytes.len().min(room)]);
+    }
+
+    /// Upstream Handler.apcEnd (stream_terminal.zig:2309). A cancelled or
+    /// aborted string is discarded; a leading G dispatches kitty graphics.
+    fn apc_end(&mut self, terminated: bool) {
+        if !self.apc_active {
+            return;
+        }
+        self.apc_active = false;
+        let buf = std::mem::take(&mut self.apc_buf);
+        if !terminated || buf.first() != Some(&b'G') {
+            return;
+        }
+        let mut parser = crate::kitty::graphics_command::Parser::init(65 * 1024 * 1024);
+        let cmd = match parser.feed_slice(&buf[1..]).and_then(|_| parser.complete()) {
+            Ok(cmd) => cmd,
+            Err(_) => return,
+        };
+        if let Some(response) = self.terminal.kittyGraphics(&cmd) {
+            // Upstream encodes only when the write_pty effect exists; the
+            // readonly seam has none, so terminal state is the only effect.
+            if self.effects.write_pty.is_some() {
+                let mut bytes = response.encode().into_bytes();
+                bytes.push(0);
+                self.write_pty(&bytes[..bytes.len() - 1]);
+            }
+        }
+    }
+
     fn write_pty(&mut self, bytes: &[u8]) {
         if let Some(cb) = self.effects.write_pty { cb(self, bytes); }
     }
@@ -1272,13 +1327,26 @@ impl Handler for TerminalHandler<'_> {
             | Action::KittyClipboard(_)
             | Action::KittyDnd(_)
             | Action::ClipboardContents(_) => Ok(()), // handled below where encoders exist
-            Action::ApcStart
-            | Action::ApcPut(_)
-            | Action::ApcPutSlice(_)
-            | Action::ApcEnd(_)
-            | Action::DcsHook(_)
-            | Action::DcsPut(_)
-            | Action::DcsUnhook => Ok(()), // no APC/DCS handlers in the Rust seam
+            // T-0194: kitty graphics APC is dispatched through
+            // Terminal.kittyGraphics against Screen.kitty_images. Other APC
+            // and all DCS protocols have no Rust owner on this seam.
+            Action::ApcStart => {
+                self.apc_start();
+                Ok(())
+            }
+            Action::ApcPut(byte) => {
+                self.apc_put(byte);
+                Ok(())
+            }
+            Action::ApcPutSlice(slice) => {
+                self.apc_put_slice(&slice.bytes);
+                Ok(())
+            }
+            Action::ApcEnd(end) => {
+                self.apc_end(end.terminated);
+                Ok(())
+            }
+            Action::DcsHook(_) | Action::DcsPut(_) | Action::DcsUnhook => Ok(()),
             Action::OscUnknown(_) => Ok(()), // unknown_sequence callback absent
             Action::SizeReport(_)
             | Action::TitlePush(_)
