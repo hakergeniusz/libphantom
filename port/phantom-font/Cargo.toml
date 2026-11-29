@@ -7,3 +7,5 @@ license.workspace = true
 [dependencies]
 phantom-util = { path = "../phantom-util" }
 phantom-os = { path = "../phantom-os" }
+freetype-sys = "0.20.1"
+yeslogic-fontconfig-sys = "6.0.1"
