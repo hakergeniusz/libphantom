@@ -53,12 +53,31 @@ OSC unknown truncation propagated; event-path `semanticPrompt` now sets cursor
 semantic content. Workspace 2,957 / 0 / 46, T-0300 251/251, CLI 35/35, examples
 exit 0.
 
-**S2b:** reciprocal lease on `terminal*`/`stream*` to lane B for T-0193
-cursor/selection seams, lane A idle. _PENDING result._
+**S2b (committed `a845c0a`):** reciprocal lease on `terminal*`/`stream*` to
+lane B. 8 new T-0193 blocks (selection, `countTrackedPins`, inclusive
+`eraseActive`, single-page `cursorScrollRegionUp`, dump blank-row preservation);
+T-0193 552 remain. Guards green at 2,965 / 0 / 46.
+
+**Secondary wave (committed `b50b01a`):** four lanes, unblocked rows only.
+
+| Lane | Cards | New blocks | Note |
+|---|---|---:|---|
+| A | T-0192 | 56 | cursor motion 26, index/reverseIndex 9, tabs/margins 15, erase/insert cells 6; live `fc_cursor_left` body |
+| B | T-0193 | 9 | `setSemanticContent`, prompt-click move + OSC 133 counting |
+| C | T-0194 | 5 | C cursor-at-prompt, viewport/resize/grid-ref bodies; 5 failed 1:1 trials reverted |
+| D | T-0195 | 4 | `Collection` getIndex/completeStyles/hasCodepoint, resolver disabled style |
+| D | T-0322 | 0 | 3 rows still cross-crate/native bound |
+| **Total secondary** | | **74** | |
+
+**W8 total: 117 unique blocks** (S1 11 + S2a 24 + S2b 8 + secondary 74).
+The 200-block target was not met (58.5%); no padding or waivers were used.
 
 ## 4. Secondary unblocked rows
 
-_PENDING counts._
+Covered in section 3. Remaining rows need seams in other lanes' files,
+allocator fault points, cross-page scroll regions and full snapshot records;
+every such row has a fresh one-line structure-citing reason in the per-card
+notes. Failed 1:1 trials were reverted, not weakened.
 
 ## 5. Host-gated class - REQUEST for user re-scope ruling
 
@@ -80,7 +99,22 @@ NOT counted as closed, NOT closed by this phase, and NOT self-approved.
 
 ## 6. Coverage with counting basis per card
 
-_PENDING final counts._
+| Layer | Entry W8 | Closed in W8 | After W8 | Percent |
+|---|---:|---:|---:|---:|
+| All in-scope | 2,910 | +117 | 3,027 / 4,828 | 62.7% |
+
+| Card | W8 added | Counting basis |
+|---|---:|---|
+| T-0192 | 58 | W7 books, 486 entry; 56 named cursor tests + 2 S2a prompt tests |
+| T-0193 | 38 | W7 books, 581 entry; 21 S2a + 8 S2b + 9 secondary |
+| T-0194 | 5 | C/kitty ledger, 166 entry |
+| T-0195 | 15 | full 680-row ledger, 572 entry; 11 S1 native + 4 secondary |
+| T-0322 | 0 | 3 rows remain, cross-crate/native bound |
+| T-0323/0324/0325 | 0 | 36/10/20 rows remain |
+| T-0326 | 1 | S2a unknown_sequence callback; 24 rows remain |
+
+Gate is 4,346; shortfall is **1,319 blocks**. The host-gated class in section 5
+is excluded from counting.
 
 ## 7. Guards
 
@@ -88,8 +122,10 @@ _PENDING final counts._
 |---|---|---|---|---|
 | S1 native seam | 2,932 / 0 / 46 | 251/251 | 35/35 (no pinned env) | exit 0 |
 | S2a leased screen/page | 2,957 / 0 / 46 | 251/251 | 35/35 (no pinned env) | exit 0 |
-| S2b leased terminal/stream | _pending_ | _pending_ | _pending_ | _pending_ |
-| Secondary | _pending_ | _pending_ | _pending_ | _pending_ |
+| S2b leased terminal/stream | 2,965 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Secondary A | 3,039 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Secondary B/C/D | 2,998 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Final combined (central) | 3,039 / 0 / 46 | 251/251 | 35/35 | exit 0 |
 
 All guards use snapshot + global lock + /usr/bin/nice + /usr/bin/ionice +
 fallback CARGO target dir; zcache-fs never probed.
