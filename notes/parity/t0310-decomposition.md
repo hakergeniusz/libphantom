@@ -41,3 +41,7 @@ pinned oracle dumper under `nice -n 19 ionice -c 3`: all 8 exited **0**
 oracle failures and not gate-fatal; the T-0310 harness default timeout should
 be raised for the final re-gate so these inputs count normally. No input was
 silently skipped.
+
+Detailed per-input attribution (2,088 documented rows) is checked in at
+`notes/parity/t0310-residual-attribution.tsv` from the original T-0320
+analysis; the bucket table above is the authoritative W4 routing summary.
