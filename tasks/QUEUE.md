@@ -95,3 +95,11 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   waited for recovery, killed nothing.
 - [DONE] W9 wave 2 total: 27 unique blocks (A 17 + B 8 + C 2 + D 0);
   W9 cumulative 59; coverage 3,086/4,828 = 63.9%; shortfall 1,260.
+
+## W9 wave 3 (partial)
+
+- [DONE] W9 wave 3 lane D: 0 new blocks (T-0195 126/680, T-0322 3 remain);
+  FULL classification complete in notes/coverage/T-0195.md sections 19.2-19.5:
+  57 PENDING-SUPERVISOR host-gated, 497 seam-blocked-with-plan with exact
+  owners, 0 oracle-limited. Guards 3,100/0/46, T-0300 251/251, T-0302 35/35,
+  examples exit 0. No source change in this lane.
