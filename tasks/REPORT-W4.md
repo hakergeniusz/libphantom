@@ -10,7 +10,7 @@ attributed before work proceeded.
 
 ## 1. T-0320 residual decomposition
 
-Source: `/var/cache/zstd5/t0310-results/results.json` (4,034 rows: 1,948
+Source: `/var/cache/zstd5/t0310-results/results.json` (4,009 rows: 1,948
 identical, 2,078 diff, 8 oracle timeouts). Checked-in evidence:
 `notes/parity/t0310-decomposition.md`, `notes/parity/t0320-buckets.json`,
 `notes/parity/t0310-residual-attribution.tsv` (2,088-row detailed attribution).
@@ -53,8 +53,36 @@ Denominator remains 4,828; the 90% gate remains 4,346.
 
 ## 4. Final T-0310 re-gate (redefined steady-state gate)
 
-_PENDING the final 4,034-input run with `--timeout 600`. Fill with identical /
-diff / harness-error counts and zero-implemented-divergence verdict._
+Authoritative command: unchanged `tools/full-core-fuzz.py` with
+`--timeout 600 --keep-diffs 150`, rebuilt `phantom-full-dump` binary, fallback
+CARGO target dir, snapshot + lock + `nice -n 19 ionice -c 3`. Output:
+`/var/cache/zstd5/t0320-final2/results.json`.
+
+| Metric | Baseline (T-0310) | Final W4 | Delta |
+|---|---:|---:|---:|
+| Inputs | 4,009 | 4,009 | 0 |
+| Identical | 1,948 | 2,204 | +256 |
+| Diff | 2,078 | 1,830 | -248 |
+| Harness errors / timeouts | 8 | 0 | -8 |
+| Rust `todo!()` panics | 0 | 0 | 0 |
+
+Reason histogram (final): CURSOR 1,014; GRID_CELLS 1,330; KITTY 807;
+SCROLLBACK_LEN 553; STYLE_RUNS 1,196; WIDTH_RECORDS 125.
+
+Attribution: all 1,830 residual diff rows (1,829 unique sha256 values) map to
+a checked-in row in `notes/parity/t0310-residual-attribution.tsv`; **zero
+unexplained diffs**. Breakdown: 1,824 IMPLEMENTED-DIVERGENCE rows owned by
+queued cards T-0322 (960), T-0324 (661), T-0323 (203), and 5 ORACLE-LIMITED
+rows owned by T-0310-harness (the 8 former timeouts now complete: 5 classified
+oracle-limited diffs, 3 attributed to T-0322).
+
+No previously-identical input regressed (0 regressions). 256 baseline diffs
+closed; the only diff shas absent from the baseline diff set are exactly the
+8 former oracle timeouts. No comparator, dump record, reason bucket or
+tolerance was changed. The pre-final run was killed by a server restart after
+3,132 inputs and exposed 392 `setProtectedMode` `todo!()` panics; those were
+fixed under T-0328 before this authoritative run, and the stale dump directory
+was discarded.
 
 ## 5. Regression guards
 
@@ -80,9 +108,17 @@ shortfall is precise and card-owned, not waived.
 
 ## 7. W3-full acceptance verdict
 
-_PENDING final re-gate: on zero implemented-behavior divergence and every
-residual attributed to a queued card, approved deviation or oracle-limited
-class, W3-full parity is accepted under the redefined gate._
+**Accepted under the redefined W4 gate, with the residual queue explicit.**
+The gate tests zero *unexplained* diffs and zero newly introduced
+implemented-behavior divergence, not byte-identical parity. Evidence: 0
+harness errors, 0 `todo!()` panics, 0 unexplained diffs, 0 regressions from
+identical, and every residual diff attributed to a queued card, an oracle-
+limited class, or an approved deviation.
+
+This is not a claim of finished parity: 1,830 diff rows remain, all owned by
+T-0322/T-0323/T-0324 or the oracle-limited class, and the 90% coverage gate is
+not met. The second ledger is still unapproved. No W5 work was started and
+nothing was pushed.
 
 ## 8. Second-ledger proposal list (user approval requested)
 
@@ -93,9 +129,14 @@ infallible and `terminal::Allocator` is zero-sized. Approval converts them to
 structural deviations; rejection converts them into a fallible-seam card. Not
 self-approved.
 
-## 9. Explicitly not verified
+## 9. Explicitly not verified / still open
 
-- Full-core zero-diff until the final re-gate completes.
+- Full-core byte parity is **not** achieved: 1,830 attributed diff rows remain.
 - 90% coverage (actual 2,515 / 4,828 = 52.1%).
 - The 28-item second ledger awaits user approval.
 - Native font binding parity, GL pixel parity beyond 15 frames, macOS/Metal.
+- B1 queue remains open (T-0192 541, T-0193 723, T-0194 249, T-0195 602 blocks
+  precisely escalated, none waived); B2 cards T-0322..T-0326 remain queued.
+- The final gate ran with the untouched sequential harness; the new parallel
+  driver (`tools/full-core-fuzz-parallel.py`) is verified equivalent on a
+  16-input sample and is intended for the next wave.

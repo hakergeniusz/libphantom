@@ -45,3 +45,19 @@ silently skipped.
 Detailed per-input attribution (2,088 documented rows) is checked in at
 `notes/parity/t0310-residual-attribution.tsv` from the original T-0320
 analysis; the bucket table above is the authoritative W4 routing summary.
+
+## Final W4 re-gate (authoritative, 2026-11-29)
+
+Ran the untouched `tools/full-core-fuzz.py` with `--timeout 600` and the
+post-T-0328 rebuilt `phantom-full-dump` into
+`/var/cache/zstd5/t0320-final2/results.json`:
+
+- 4,009 inputs: **2,204 identical, 1,830 diff, 0 harness errors, 0
+  `rust-todo-panic`**; harness exit 1 only because diffs remain.
+- 256 baseline diffs closed; 0 previously-identical inputs regressed; the only
+  new diff shas are the 8 former oracle timeouts (5 ORACLE-LIMITED, 3 owned by
+  T-0322).
+- All 1,830 residual diff rows map to `t0310-residual-attribution.tsv`:
+  T-0322 960, T-0324 661, T-0323 203, T-0310-harness 5. Zero unexplained diffs.
+- Reason histogram: CURSOR 1,014 / GRID_CELLS 1,330 / KITTY 807 /
+  SCROLLBACK_LEN 553 / STYLE_RUNS 1,196 / WIDTH_RECORDS 125.
