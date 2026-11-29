@@ -44,6 +44,13 @@ Wave-2 parity (approved parallel sweeps, rebuilt dumper): 1,797 -> 1,585 then
 1,574 residual diff rows; STYLE_RUNS reasons 1,194 -> 955. All 28 approved
 second-ledger rows stayed untouched; no waivers added.
 
+The first authoritative gate exposed 11 STYLE_RUNS regressions from the new
+OSC 8 body: `Screen::startHyperlink` stamped the cell under the cursor instead
+of only recording the cursor's active link, and `endHyperlink` cleared an
+existing cell. Fixed 1:1 against `Screen.zig:2794/2820` (commit `ea572ce`);
+all 11 regressions verified fixed and 100/100 sampled closed inputs stayed
+identical. The authoritative gate was rerun clean.
+
 All closed blocks carry 1:1 upstream tests; no `#[ignore]`, no comparator or
 dump-contract change, no waiver. Precise escalations for every remaining block
 are in the per-card notes.
