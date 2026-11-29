@@ -82,3 +82,8 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
 - [DONE] W9 wave 2 lane B: 8 T-0193 blocks closed 1:1 (PageList capacity/
   increase_capacity family; 527 remain); real-tree guards 3,081/0/46,
   T-0300 251/251, T-0302 35/35, examples exit 0. PENDING-SUPERVISOR empty.
+
+- [DONE] W9 wave 2 lane C: 2 T-0194 blocks closed 1:1 (get invalid,
+  compression invalid arguments; 158 remain, T-0326 24 remain); guards
+  3,073/0/46, T-0300 251/251, T-0302 35/35, examples exit 0. Three W9 wave-1
+  reverted trials and host-gated PNG/shm/file loads stay PENDING-SUPERVISOR.
