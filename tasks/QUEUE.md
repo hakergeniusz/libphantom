@@ -103,3 +103,10 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   57 PENDING-SUPERVISOR host-gated, 497 seam-blocked-with-plan with exact
   owners, 0 oracle-limited. Guards 3,100/0/46, T-0300 251/251, T-0302 35/35,
   examples exit 0. No source change in this lane.
+
+- [DONE] W9 wave 3 lane C: 0 new blocks (T-0194 158, T-0326 24 remain);
+  FULL classification complete in notes/coverage/T-0194.md and T-0326.md:
+  PENDING-SUPERVISOR 28 host-gated + 5 reverted trials, seam-blocked-with-plan
+  with named owners, oracle-limited 10; row-by-row T-0326 classification and
+  a ten-block group-sum discrepancy called out explicitly. Guards 3,100/0/46,
+  T-0300 251/251, T-0302 35/35, examples exit 0.
