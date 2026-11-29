@@ -1780,7 +1780,9 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
 
 fn write_pin(out: &mut CGridRef, pin: crate::page::Pin) {
     let raw = &mut out.raw;
-    raw[0..8].copy_from_slice(&(pin.node as u64).to_ne_bytes());
+    // Upstream CGridRef.node is a nullable pointer: encode the page index
+    // as index+1 so a valid node 0 is distinguishable from a NULL ref.
+    raw[0..8].copy_from_slice(&((pin.node as u64) + 1).to_ne_bytes());
     raw[8..10].copy_from_slice(&pin.y.to_ne_bytes());
     raw[10..12].copy_from_slice(&pin.x.to_ne_bytes());
     raw[12..20].copy_from_slice(&pin.serial.to_ne_bytes());
@@ -1793,7 +1795,8 @@ fn read_pin(reference: &CGridRef) -> Option<crate::page::Pin> {
         return None;
     }
     Some(crate::page::Pin {
-        node: u64::from_ne_bytes(raw[0..8].try_into().ok()?) as usize,
+        node: u64::from_ne_bytes(raw[0..8].try_into().ok()?)
+            .checked_sub(1)? as usize,
         y: u16::from_ne_bytes(raw[8..10].try_into().ok()?),
         x: u16::from_ne_bytes(raw[10..12].try_into().ok()?),
         serial: u64::from_ne_bytes(raw[12..20].try_into().ok()?),
@@ -1822,18 +1825,29 @@ pub fn grid_ref(terminal: Terminal, pt: Point, out_ref: Option<&mut CGridRef>) -
     {
         return Result::invalid_value;
     }
-    let node = screen.pages.pages.len().saturating_sub(1);
-    let serial = screen.pages.pool.nodes.get(node).map_or(1, |n| n.serial);
-    write_pin(
-        out,
+    // Upstream `PageList.pin(point)`: a Screen-tag row is resolved from
+    // the top of the scrollback, not from the active page. The pinned
+    // PageList exposes the same ordered rows through `row_pins`.
+    let pin = if pt.tag == PointTag::Screen {
+        let rows = screen.pages.row_pins(crate::page::Direction::RightDown, crate::page::PointTag::Screen);
+        let Some(row) = rows.get(pt.coordinate.y as usize) else {
+            return Result::invalid_value;
+        };
+        let mut pin = *row;
+        pin.x = pt.coordinate.x;
+        pin
+    } else {
+        let node = screen.pages.pages.len().saturating_sub(1);
+        let serial = screen.pages.pool.nodes.get(node).map_or(1, |n| n.serial);
         crate::page::Pin {
             node,
             y: pt.coordinate.y as u16,
             x: pt.coordinate.x,
             serial,
             garbage: false,
-        },
-    );
+        }
+    };
+    write_pin(out, pin);
     Result::success
 }
 
@@ -1864,19 +1878,23 @@ pub fn point_from_grid_ref(
         Some(screen) => screen,
         None => return Result::invalid_value,
     };
-    let last_node = screen.pages.pages.len().saturating_sub(1);
-    // Upstream `PageList.pointFromPin(tag, pin)`: an active request on a
-    // history pin has no active coordinate.
-    if pin.garbage
-        || (tag_ == PointTag::Active && pin.node != last_node)
-        || (tag_ == PointTag::History && pin.node == last_node)
-    {
+    // Upstream c/terminal.zig:2253-2259: `PageList.pointFromPin(tag, pin)`
+    // resolves the coord; a missing point is `no_value`. The pinned
+    // PageList now supplies every tag (Active/Viewport/Screen/History).
+    if pin.garbage {
         return Result::no_value;
     }
-    *out = Coordinate {
-        x: pin.x,
-        y: pin.y as u32,
+    let page_tag = match tag_ {
+        PointTag::Active => crate::page::PointTag::Active,
+        PointTag::Viewport => crate::page::PointTag::Viewport,
+        PointTag::Screen => crate::page::PointTag::Screen,
+        PointTag::History => crate::page::PointTag::History,
     };
+    let Some(point) = screen.pages.pointFromPin(page_tag, pin) else {
+        return Result::no_value;
+    };
+    let coord = point.coord();
+    *out = Coordinate { x: coord.x, y: coord.y };
     Result::success
 }
 
@@ -4224,4 +4242,18 @@ mod tests {
         assert_eq!(23, w.terminal.rows);
         free(t);
     }
+
+    #[test] // upstream test: "point_from_grid_ref roundtrip viewport"
+    fn point_from_grid_ref_roundtrip_viewport() {
+        let t = live(80, 24);
+        vt_write(t, Some(b"Hello"));
+        let mut r = CGridRef::default();
+        assert_eq!(Result::success, grid_ref(t, Point { tag: PointTag::Viewport, coordinate: Coordinate { x: 0, y: 0 } }, Some(&mut r)));
+        let mut out = Coordinate::default();
+        assert_eq!(Result::success, point_from_grid_ref(t, Some(&r), PointTag::Viewport, Some(&mut out)));
+        assert_eq!(0, out.x);
+        assert_eq!(0, out.y);
+        free(t);
+    }
+
 }

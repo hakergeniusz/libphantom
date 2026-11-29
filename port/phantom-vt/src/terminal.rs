@@ -2278,6 +2278,10 @@ mod index_motion_tests;
 mod margin_tests;
 #[cfg(test)]
 mod cell_ops_tests;
+#[cfg(test)]
+mod margin_erase_tests;
+#[cfg(test)]
+mod delete_scroll_tests;
 
 #[cfg(test)]
 mod root_tests {

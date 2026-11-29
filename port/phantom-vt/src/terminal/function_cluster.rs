@@ -993,13 +993,16 @@ impl Terminal {
         if let Some(s) = self.screens.activeScreenMut() {
             s.cursor.pending_wrap = false;
         }
-        if y > self.scrolling_region.top {
-            if let Some(s) = self.screens.activeScreenMut() {
-                s.cursor.y -= 1;
-            }
-        } else if x >= self.scrolling_region.left && x <= self.scrolling_region.right {
-            // Upstream `reverseIndex` delegates to `scrollDown`, so it goes
-            // through the same Kitty dirty stamp as the CSI S path.
+        // Upstream Terminal.reverseIndex (Terminal.zig:3217): outside the
+        // scrolling region it is a plain cursorUp (which clamps at the top),
+        // not a scroll; only at the region top with x inside the margins does
+        // it delegate to scrollDown.
+        if y != self.scrolling_region.top
+            || x < self.scrolling_region.left
+            || x > self.scrolling_region.right
+        {
+            self.fc_cursor_up(1);
+        } else {
             self.fc_scroll_down(1);
         }
     }
@@ -1704,14 +1707,19 @@ impl Terminal {
     }
 
     pub(crate) fn fc_decaln(&mut self) -> Result<(), Error> {
-        let (x, y) = match self.screens.activeScreen() {
-            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
-            None => return Ok(()),
-        };
         let cols = self.cols as usize;
         let rows = self.rows as usize;
+        // Upstream Terminal.decaln (Terminal.zig:4646): reset margins and
+        // origin mode first, then move the cursor to top-left and fill E.
+        self.scrolling_region = crate::terminal::ScrollingRegion {
+            top: 0, bottom: rows.saturating_sub(1),
+            left: 0, right: cols.saturating_sub(1),
+        };
+        self.modes.set(Mode::origin, false);
         if let Some(s) = self.screens.activeScreenMut() {
             s.cursor.pending_wrap = false;
+            s.cursor.x = 0;
+            s.cursor.y = 0;
         }
         let Some(page) = self
             .screens
@@ -1733,10 +1741,6 @@ impl Terminal {
             if let Some(r) = page.rows.get_mut(row) {
                 r.setDirty();
             }
-        }
-        if let Some(s) = self.screens.activeScreenMut() {
-            s.cursor.x = x.min(cols.saturating_sub(1)) as crate::page::CellCountInt;
-            s.cursor.y = y.min(rows.saturating_sub(1)) as u32;
         }
         Ok(())
     }
@@ -2008,6 +2012,8 @@ impl Terminal {
     pub(crate) fn fc_soft_reset(&mut self) {
         self.modes.set(Mode::insert, false);
         self.modes.set(Mode::origin, false);
+        // Upstream DECSTR also resets DECLRMM (mode 69).
+        self.modes.set(Mode::enable_left_and_right_margin, false);
         self.scrolling_region = ScrollingRegion {
             top: 0,
             bottom: self.rows as usize - 1,

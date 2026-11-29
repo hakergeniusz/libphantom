@@ -1090,38 +1090,76 @@ impl Screen {
     /// mode counts only input cells between the cursor and the clicked cell.
     pub fn promptClickMove(&self, click: crate::page::Pin) -> PromptClickMove {
         if self.semantic_click != SemanticClick::ClLine { return PromptClickMove::ZERO; }
-        let (cursor_row, cursor_x) = self.pin_screen_coord(self.active_pin(self.cursor.x, self.cursor.y).unwrap_or(click));
-        let (click_row, click_x) = self.pin_screen_coord(click);
-        if cursor_row != click_row || cursor_x == click_x { return PromptClickMove::ZERO; }
-        let content_at = |x: usize| -> crate::screen::body::SemanticContent {
-            self.screen_cell_semantic(cursor_row, x)
-        };
-        if content_at(cursor_x) != body::SemanticContent::Input {
-            return PromptClickMove::ZERO;
-        }
-        if click_x > cursor_x {
-            // Upstream counts remaining input cells up to the click; when
-            // the click is past the last input cell it counts every input
-            // cell from the cursor position onward, including the current.
-            let last_input = (0..self.pages.opts.cols as usize)
-                .filter(|x| content_at(*x) == body::SemanticContent::Input)
-                .next_back()
-                .unwrap_or(cursor_x);
-            let start = if click_x > last_input { cursor_x } else { cursor_x + 1 };
-            let end = if click_x > last_input { last_input } else { click_x };
-            let mut right = 0usize;
-            for x in start..=end {
-                if content_at(x) == body::SemanticContent::Input { right += 1; }
+        let cursor_pin = self.active_pin(self.cursor.x, self.cursor.y).unwrap_or(click);
+        let (crow, cx) = self.pin_screen_coord(cursor_pin);
+        let (krow, kx) = self.pin_screen_coord(click);
+        let semantic_at = |row: usize, x: usize| -> body::SemanticContent {
+            let mut remaining = row;
+            for page in &self.pages.pages {
+                let rows = page.size.rows as usize;
+                if remaining < rows {
+                    let cols = page.size.cols as usize;
+                    if x >= cols { return body::SemanticContent::Output; }
+                    return Self::cell_semantic(page.cells[remaining * cols + x].semanticContent());
+                }
+                remaining -= rows;
             }
+            body::SemanticContent::Output
+        };
+        let row_wrap = |row: usize| -> bool {
+            let mut remaining = row;
+            for page in &self.pages.pages {
+                let rows = page.size.rows as usize;
+                if remaining < rows { return page.rows[remaining].wrap(); }
+                remaining -= rows;
+            }
+            false
+        };
+        let cols = self.pages.opts.cols as usize;
+        let row_end = |row: usize| -> usize { cols };
+        let is_input = |row: usize, x: usize| semantic_at(row, x) == body::SemanticContent::Input;
+        if !is_input(crow, cx) { return PromptClickMove::ZERO; }
+        if crow == krow {
+            if kx == cx { return PromptClickMove::ZERO; }
+            if kx > cx {
+                let last_input = (0..cols).filter(|x| is_input(crow, *x)).next_back().unwrap_or(cx);
+                let (from, to) = if kx > last_input { (cx, last_input) } else { (cx + 1, kx) };
+                let right = (from..=to).filter(|x| is_input(crow, *x)).count();
+                PromptClickMove { right, left: 0 }
+            } else {
+                let left = (kx..cx).filter(|x| is_input(crow, *x)).count();
+                PromptClickMove { right: 0, left }
+            }
+        } else if krow > crow {
+            // A click below the cursor is clamped to the end of the logical
+            // line unless every row up to the click is soft-wrapped.
+            let connected = (crow..krow).all(|r| row_wrap(r));
+            if !connected {
+                let last_input = (0..cols).filter(|x| is_input(crow, *x)).next_back().unwrap_or(cx);
+                return PromptClickMove { right: (cx..=last_input).filter(|x| is_input(crow, *x)).count(), left: 0 };
+            }
+            let mut right = 0usize;
+            right += ((cx + 1)..row_end(crow)).filter(|x| is_input(crow, *x)).count();
+            for row in (crow + 1)..krow {
+                right += (0..row_end(row)).filter(|x| is_input(row, *x)).count();
+            }
+            right += (0..=kx).filter(|x| is_input(krow, *x)).count();
             PromptClickMove { right, left: 0 }
         } else {
-            let mut left = 0usize;
-            for x in click_x..cursor_x {
-                if content_at(x) == body::SemanticContent::Input { left += 1; }
+            let connected = (krow..crow).all(|r| row_wrap(r));
+            if !connected {
+                return PromptClickMove { right: 0, left: (0..cx).filter(|x| is_input(crow, *x)).count() };
             }
+            let mut left = 0usize;
+            left += (0..cx).filter(|x| is_input(crow, *x)).count();
+            for row in (krow + 1)..crow {
+                left += (0..row_end(row)).filter(|x| is_input(row, *x)).count();
+            }
+            left += (kx..row_end(krow)).filter(|x| is_input(krow, *x)).count();
             PromptClickMove { right: 0, left }
         }
     }
+
 
     /// Map the page cell semantic tag onto the Screen body enum.
     fn cell_semantic(sc: crate::page::cell::SemanticContent) -> body::SemanticContent {
@@ -1740,6 +1778,12 @@ mod tests {
                 x = 0;
             } else {
                 if x >= cols {
+                    // Upstream marks the wrapped row so line-click movement
+                    // can cross it as one logical line.
+                    let page_count = s.pages.pages.len();
+                    if (y as usize) < page_count {
+                        s.pages.pages[page_count - 1].rows[y as usize].0 |= 1 << 32;
+                    }
                     x = 0;
                     y += 1;
                 }
@@ -2231,5 +2275,124 @@ mod tests {
         prompt_setup(&mut s, SemanticClick::ClLine);
         let click = s.screen_pin(15, 0).unwrap();
         assert_eq!(PromptClickMove::ZERO, s.promptClickMove(click));
+    }
+
+    fn wrap_setup(s: &mut Screen) {
+        s.semantic_click = SemanticClick::ClLine;
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        write_sem(s, "> ");
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(s, "abcdefgh");
+        write_sem(s, "ij");
+    }
+
+    // Upstream test: "Screen: promptClickMove line right soft-wrapped line"
+    // (Screen.zig:12244).
+    #[test]
+    fn Screen_promptClickMove_line_right_soft_wrapped_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        wrap_setup(&mut s);
+        assert_eq!("> abcdefgh\nij", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+        s.cursorAbsolute(2, 0);
+        let click = s.screen_pin(1, 1).unwrap();
+        assert_eq!(PromptClickMove { right: 9, left: 0 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove line left soft-wrapped line"
+    // (Screen.zig:12452).
+    #[test]
+    fn Screen_promptClickMove_line_left_soft_wrapped_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        wrap_setup(&mut s);
+        s.cursorAbsolute(1, 1);
+        let click = s.screen_pin(2, 0).unwrap();
+        assert_eq!(PromptClickMove { right: 0, left: 9 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove line right stops at hard wrap"
+    // (Screen.zig:12310).
+    #[test]
+    fn Screen_promptClickMove_line_right_stops_at_hard_wrap() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        s.semantic_click = SemanticClick::ClLine;
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        write_sem(&mut s, "> ");
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(&mut s, "hello");
+        write_sem(&mut s, "\nworld");
+        s.cursorAbsolute(2, 0);
+        let click = s.screen_pin(4, 1).unwrap();
+        assert_eq!(PromptClickMove { right: 5, left: 0 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove line left stops at hard wrap"
+    // (Screen.zig:12489).
+    #[test]
+    fn Screen_promptClickMove_line_left_stops_at_hard_wrap() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        s.semantic_click = SemanticClick::ClLine;
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        write_sem(&mut s, "> ");
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(&mut s, "hello");
+        write_sem(&mut s, "\nworld");
+        s.cursorAbsolute(4, 1);
+        let click = s.screen_pin(2, 0).unwrap();
+        assert_eq!(PromptClickMove { right: 0, left: 4 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove click right of input on lower
+    // line" (Screen.zig:12582).
+    #[test]
+    fn Screen_promptClickMove_click_right_of_input_on_lower_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        prompt_setup(&mut s, SemanticClick::ClLine);
+        s.cursorAbsolute(2, 0);
+        let click = s.screen_pin(5, 1).unwrap();
+        assert_eq!(PromptClickMove { right: 5, left: 0 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove click right of input cursor at
+    // end lower line" (Screen.zig:12612).
+    #[test]
+    fn Screen_promptClickMove_click_right_of_input_cursor_at_end_lower_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        prompt_setup(&mut s, SemanticClick::ClLine);
+        let click = s.screen_pin(5, 1).unwrap();
+        assert_eq!(PromptClickMove::ZERO, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove click right of input cursor on
+    // last char" (Screen.zig:12638).
+    #[test]
+    fn Screen_promptClickMove_click_right_of_input_cursor_on_last_char() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        prompt_setup(&mut s, SemanticClick::ClLine);
+        s.cursorAbsolute(6, 0);
+        let click = s.screen_pin(15, 0).unwrap();
+        assert_eq!(PromptClickMove { right: 1, left: 0 }, s.promptClickMove(click));
+    }
+
+    // Upstream test: "Screen: promptClickMove line right stops at
+    // non-continuation row" (Screen.zig:12343).
+    #[test]
+    fn Screen_promptClickMove_line_right_stops_at_non_continuation_row() {
+        let mut s = Screen::init(ScreenOptions { cols: 20, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        s.semantic_click = SemanticClick::ClLine;
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        write_sem(&mut s, "> ");
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(&mut s, "hello\n");
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(&mut s, "world\n");
+        s.cursor.semantic_content = body::SemanticContent::Prompt;
+        write_sem(&mut s, "> ");
+        s.cursor.semantic_content = body::SemanticContent::Input;
+        write_sem(&mut s, "again");
+        assert_eq!("> hello\nworld\n> again", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+        s.cursorAbsolute(0, 1);
+        let click = s.screen_pin(2, 2).unwrap();
+        assert_eq!(PromptClickMove { right: 5, left: 0 }, s.promptClickMove(click));
     }
 }

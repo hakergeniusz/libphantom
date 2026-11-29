@@ -59,3 +59,14 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
 - [PENDING] Lane B staged: real-tree workspace gate cannot compile while lane A
   has in-flight terminal/delete_scroll_tests.rs:72 (ScrollingRegion lacks
   PartialEq). Fix 1:1 after lane A settles; no foreign file touched.
+
+- [DONE] W9 wave 1 lane A: 20 T-0192 blocks closed 1:1 (margin/erase/print/
+  index/decaln 18, soft reset 2); workspace now green 3,071/0/46 in the real
+  tree, T-0300 251/251, T-0302 35/35, examples exit 0. The earlier
+  ScrollingRegion PartialEq compile blocker is resolved in lane A's tree.
+- [STAGED] Lane A PENDING-SUPERVISOR: scrollUp simple (10289), scrollDown
+  simple (10803) blocked by screen::dumpStringAlloc retaining one history row
+  upstream plainString excludes; deleteChars resets pending wrap (14644)
+  blocked by fc_delete_chars consuming an extra cell. Uncounted, no waiver.
+- [DONE] W9 wave 1 total: 32 unique blocks (D 3 + C 1 + B 8 + A 20);
+  real-tree workspace 3,071/0/46.

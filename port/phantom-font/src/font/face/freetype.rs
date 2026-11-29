@@ -171,6 +171,11 @@ impl Face {
         Ok(())
     }
 
+    /// The current desired size (freetype.zig Face.size).
+    pub fn size(&self) -> DesiredSize {
+        self.size
+    }
+
     pub fn glyph_index(&self, cp: u32) -> Option<u32> {
         let idx = unsafe { FT_Get_Char_Index(self.face, cp as u64) };
         if idx == 0 { None } else { Some(idx) }
@@ -212,40 +217,159 @@ impl Face {
     }
 
     /// Face.getMetrics (freetype.zig:799), reduced to the fields used by
-    /// Metrics.calc: vertical metrics from the active size plus SFNT tables.
+    /// Face.getMetrics (freetype.zig:799): SFNT tables + active size metrics.
+    /// Faithful translation including the head/hhea/OS2/post fallbacks and
+    /// the ASCII measurement pass used for cell width and ascii height.
     pub fn get_metrics(&self) -> FaceMetrics {
-        let (px_per_em, units_per_em, ascender, descender, height, underline_pos, underline_thick) = unsafe {
+        // Minimal views of the head/hhea tables (only the fields upstream
+        // reads). FT_Get_Sfnt_Table returns a pointer into the face's data.
+        // FT_Fixed/FT_Long are 8 bytes on x86_64, so the leading fields are
+        // 64-bit even though the SFNT table is 16-bit oriented.
+        #[repr(C)]
+        struct TtHeader {
+            _version: i64,
+            _revision: i64,
+            _checksum: u64,
+            _magic: u64,
+            _flags: u16,
+            units_per_em: u16,
+        }
+        #[repr(C)]
+        struct TtHoriHeader {
+            _version: i64,
+            ascender: i16,
+            descender: i16,
+            line_gap: i16,
+            _advance_max: u16,
+        }
+        unsafe {
             let sm = (*(*self.face).size).metrics;
-            let upem = if (*self.face).units_per_EM != 0 {
+            let px_per_em = sm.y_ppem as f64;
+            let head = FT_Get_Sfnt_Table(self.face, 0) as *const TtHeader;
+            let units_per_em = if !head.is_null() && (*head).units_per_em != 0 {
+                (*head).units_per_em as f64
+            } else if (*self.face).units_per_EM != 0 {
                 (*self.face).units_per_EM as f64
             } else {
-                sm.y_ppem as f64
+                px_per_em
             };
-            (
-                sm.y_ppem as f64,
-                upem,
-                sm.ascender as f64 / 64.0,
-                sm.descender as f64 / 64.0,
-                sm.height as f64 / 64.0,
-                (*self.face).underline_position as f64,
-                (*self.face).underline_thickness as f64,
-            )
-        };
-        let px_per_unit = px_per_em / units_per_em;
-        FaceMetrics {
-            px_per_em,
-            cell_width: px_per_em * 0.6,
-            ascent: ascender,
-            descent: descender,
-            line_gap: height + descender - ascender,
-            underline_position: if underline_pos != 0.0 { Some(underline_pos * px_per_unit) } else { None },
-            underline_thickness: if underline_thick != 0.0 { Some(underline_thick * px_per_unit) } else { None },
-            strikethrough_position: None,
-            strikethrough_thickness: None,
-            cap_height: None,
-            ex_height: None,
-            ascii_height: None,
-            ic_width: None,
+            let px_per_unit = px_per_em / units_per_em;
+            let hhea = FT_Get_Sfnt_Table(self.face, 3) as *const TtHoriHeader;
+            let os2 = FT_Get_Sfnt_Table(self.face, 2) as *const TT_OS2;
+            let post = FT_Get_Sfnt_Table(self.face, 5) as *const TT_Postscript;
+
+            let (ascent, descent, line_gap) = if hhea.is_null() {
+                let a = sm.ascender as f64 / 64.0;
+                let d = sm.descender as f64 / 64.0;
+                let h = sm.height as f64 / 64.0;
+                (a, d, h + d - a)
+            } else {
+                let ha = (*hhea).ascender as f64 * px_per_unit;
+                let hd = (*hhea).descender as f64 * px_per_unit;
+                let hg = (*hhea).line_gap as f64 * px_per_unit;
+                if os2.is_null() || (*os2).version == 0xFFFF {
+                    (ha, hd, hg)
+                } else {
+                    let oa = (*os2).sTypoAscender as f64 * px_per_unit;
+                    let od = (*os2).sTypoDescender as f64 * px_per_unit;
+                    let og = (*os2).sTypoLineGap as f64 * px_per_unit;
+                    if (*os2).fsSelection & (1 << 7) != 0 {
+                        (oa, od, og)
+                    } else if (*hhea).ascender != 0 || (*hhea).descender != 0 {
+                        (ha, hd, hg)
+                    } else if (*os2).sTypoAscender != 0 || (*os2).sTypoDescender != 0 {
+                        (oa, od, og)
+                    } else {
+                        ((*os2).usWinAscent as f64 * px_per_unit,
+                         -((*os2).usWinDescent as f64 * px_per_unit),
+                         0.0)
+                    }
+                }
+            };
+
+            let (underline_position, underline_thickness) = if post.is_null() {
+                (None, None)
+            } else {
+                let broken = (*post).underlineThickness == 0;
+                (
+                    if broken && (*post).underlinePosition == 0 {
+                        None
+                    } else {
+                        Some((*post).underlinePosition as f64 * px_per_unit)
+                    },
+                    if broken { None } else {
+                        Some((*post).underlineThickness as f64 * px_per_unit)
+                    },
+                )
+            };
+
+            let (strikethrough_position, strikethrough_thickness) = if os2.is_null()
+                || (*os2).version == 0xFFFF
+            {
+                (None, None)
+            } else {
+                let broken = (*os2).yStrikeoutSize == 0;
+                (
+                    if broken && (*os2).yStrikeoutPosition == 0 {
+                        None
+                    } else {
+                        Some((*os2).yStrikeoutPosition as f64 * px_per_unit)
+                    },
+                    if broken { None } else {
+                        Some((*os2).yStrikeoutSize as f64 * px_per_unit)
+                    },
+                )
+            };
+
+            // ASCII measurement pass (Collection.zig:967).
+            let flags = FT_LOAD_NO_HINTING | FT_LOAD_NO_SVG;
+            let mut max: f64 = 0.0;
+            let mut top: f64 = 0.0;
+            let mut bottom: f64 = 0.0;
+            for c in 32u32..127 {
+                let gi = FT_Get_Char_Index(self.face, c as u64);
+                if gi != 0 && FT_Load_Glyph(self.face, gi, flags) == 0 {
+                    let slot = (*self.face).glyph;
+                    max = max.max((*slot).metrics.horiAdvance as f64 / 64.0);
+                    let mut bbox: FT_BBox = std::mem::zeroed();
+                    FT_Outline_Get_BBox(&(*slot).outline, &mut bbox);
+                    let y = bbox.yMin as f64 / 64.0;
+                    let h = (bbox.yMax - bbox.yMin) as f64 / 64.0;
+                    top = top.max(y + h);
+                    bottom = bottom.min(y);
+                }
+            }
+            if max == 0.0 {
+                max = sm.max_advance as f64 / 64.0;
+            }
+            let ascii_height = if top - bottom > 0.0 { Some(top - bottom) } else { None };
+
+            let (cap_height, ex_height) = if !os2.is_null()
+                && (*os2).version == 0xFFFF
+            {
+                (None, None)
+            } else if !os2.is_null() && (*os2).version >= 2 {
+                (Some((*os2).sCapHeight as f64 * px_per_unit),
+                 Some((*os2).sxHeight as f64 * px_per_unit))
+            } else {
+                (None, None)
+            };
+
+            FaceMetrics {
+                px_per_em,
+                cell_width: max,
+                ascent,
+                descent,
+                line_gap,
+                underline_position,
+                underline_thickness,
+                strikethrough_position,
+                strikethrough_thickness,
+                cap_height,
+                ex_height,
+                ascii_height,
+                ic_width: None,
+            }
         }
     }
 

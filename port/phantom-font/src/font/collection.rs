@@ -7,7 +7,7 @@
 //! synthetic-style aliases and capacity behavior are all exercised 1:1.
 
 use super::face::freetype::Face;
-use super::metrics::FaceMetrics;
+use super::metrics::{calc, FaceMetrics, Metrics};
 use super::{Presentation, Style};
 
 /// Index.Backing (Collection.zig:893): u16.
@@ -165,6 +165,8 @@ impl Entry {
 pub struct Collection {
     pub faces: [Vec<Entry>; 4],
     pub load_options: Option<LoadOptions>,
+    pub primary_face_metrics: Option<FaceMetrics>,
+    pub metrics: Option<Metrics>,
 }
 
 impl Collection {
@@ -172,6 +174,8 @@ impl Collection {
         Collection {
             faces: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             load_options: None,
+            primary_face_metrics: None,
+            metrics: None,
         }
     }
 
@@ -222,7 +226,7 @@ impl Collection {
     }
 
     /// Collection.add (Collection.zig:100).
-    pub fn add(&mut self, face: Face, opts: AddOptions) -> Result<Index, CollectionError> {
+    pub fn add(&mut self, mut face: Face, opts: AddOptions) -> Result<Index, CollectionError> {
         let style_idx = opts.style as usize;
         let idx = self.faces[style_idx].len();
         if idx >= Special::START as usize - 1 {
@@ -230,6 +234,11 @@ impl Collection {
         }
         let metrics = face.get_metrics();
         let scale = self.scale_factor(metrics, opts.size_adjustment);
+        if let Some(load_opts) = self.load_options {
+            let mut size = load_opts.size;
+            size.points *= scale as f32;
+            face.set_size(size).map_err(|_| CollectionError::SetSizeFailed)?;
+        }
         self.faces[style_idx].push(Entry {
             face: FaceSlot::Loaded(face),
             fallback: opts.fallback,
@@ -265,13 +274,34 @@ impl Collection {
             .as_mut()
             .ok_or(CollectionError::DeferredLoadingUnavailable)?;
         opts.size = size;
-        for list in &mut self.faces {
-            for entry in list.iter_mut() {
+        // Upstream rescales every non-primary face by its stored scale factor
+        // so adjusted-size relationships survive a collection resize.
+        for (style, list) in self.faces.iter_mut().enumerate() {
+            for (i, entry) in list.iter_mut().enumerate() {
                 if let FaceSlot::Loaded(face) = &mut entry.face {
-                    let _ = face.set_size(size);
+                    let mut face_size = size;
+                    if style != Style::Regular as usize || i != 0 {
+                        face_size.points *= entry.scale as f32;
+                    }
+                    let _ = face.set_size(face_size);
                 }
             }
         }
+        if self.len(Style::Regular) > 0 {
+            self.update_metrics()?;
+        }
+        Ok(())
+    }
+
+    /// Collection.updateMetrics (Collection.zig:674).
+    pub fn update_metrics(&mut self) -> Result<(), CollectionError> {
+        let face_metrics = {
+            let primary = self.get_face(Index::new(Style::Regular, 0))
+                .map_err(|_| CollectionError::DefaultUnavailable)?;
+            primary.get_metrics()
+        };
+        self.primary_face_metrics = Some(face_metrics);
+        self.metrics = Some(calc(face_metrics));
         Ok(())
     }
 
@@ -507,6 +537,132 @@ mod tests {
         assert!(c.get_index('A' as u32, Style::Bold, PresentationMode::Any).is_some());
         assert!(c.get_index('A' as u32, Style::Italic, PresentationMode::Any).is_some());
         assert!(c.get_index('A' as u32, Style::BoldItalic, PresentationMode::Any).is_some());
+        c.deinit();
+        l.deinit();
+    }
+
+    // upstream: test "metrics" (Collection.zig:1189)
+    #[test]
+    fn collection_metrics() {
+        use crate::font::metrics::Metrics;
+        fn approx(a: f64, b: f64) {
+            let tol = f64::EPSILON.sqrt();
+            assert!((a - b).abs() <= a.abs().max(b.abs()) * tol, "expected {a}, got {b}");
+        }
+        fn check(m: &Metrics, cw: f64, ch: f64, baseline: f64, ul: f64, ut: f64,
+                 sp: f64, st: f64, ih: f64, ihs: f64, fw: f64, fh: f64, fy: f64) {
+            approx(cw, m.cell_width as f64);
+            approx(ch, m.cell_height as f64);
+            approx(baseline, m.cell_baseline as f64);
+            approx(ul, m.underline_position as f64);
+            approx(ut, m.underline_thickness as f64);
+            approx(sp, m.strikethrough_position as f64);
+            approx(st, m.strikethrough_thickness as f64);
+            approx(ih, m.icon_height);
+            approx(ihs, m.icon_height_single);
+            approx(fw, m.face_width);
+            approx(fh, m.face_height);
+            approx(fy, m.face_y);
+        }
+        let l = Library::init().unwrap();
+        let mut c = Collection::init();
+        let size = DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 };
+        c.load_options = Some(LoadOptions { size });
+        let face = Face::init(
+            &l, crate::font::embedded::inconsolata,
+            crate::font::face::Options { size, freetype_load_flags: crate::font::face::FreetypeLoadFlags {} },
+        ).unwrap();
+        c.add(face, opts(Style::Regular)).unwrap();
+        c.update_metrics().unwrap();
+        let m = c.metrics.unwrap();
+        check(&m, 8.0, 17.0, 3.0, 17.0, 1.0, 10.0, 1.0,
+              16.784, 12.24, 8.0, 16.784, -0.04);
+        c.set_size(DesiredSize { points: 24.0, xdpi: 96, ydpi: 96 }).unwrap();
+        let m = c.metrics.unwrap();
+        check(&m, 16.0, 34.0, 6.0, 34.0, 2.0, 19.0, 2.0,
+              33.568, 24.48, 16.0, 33.568, -0.08);
+        c.deinit();
+        l.deinit();
+    }
+
+    // upstream: test "adjusted sizes" (Collection.zig:1271)
+    #[test]
+    fn collection_adjusted_sizes() {
+        use crate::font::embedded;
+        use crate::font::face::Options;
+        fn add_face(c: &mut Collection, l: &Library, data: &[u8], adj: SizeAdjustment, style: Style) -> Index {
+            let face = Face::init(l, data, Options {
+                size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+                freetype_load_flags: crate::font::face::FreetypeLoadFlags {},
+            }).unwrap();
+            c.add(face, AddOptions { style, size_adjustment: adj, fallback: false }).unwrap()
+        }
+        fn metrics(c: &mut Collection, idx: Index) -> FaceMetrics {
+            c.get_face(idx).unwrap().get_metrics()
+        }
+        fn close(a: f64, b: f64) {
+            assert!((a - b).abs() <= 0.5, "expected {a} ~= {b}");
+        }
+        let l = Library::init().unwrap();
+        let mut c = Collection::init();
+        let size = DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 };
+        c.load_options = Some(LoadOptions { size });
+        add_face(&mut c, &l, embedded::inconsolata, SizeAdjustment::None, Style::Regular);
+        c.update_metrics().unwrap();
+
+        for adj in [SizeAdjustment::ExHeight, SizeAdjustment::CapHeight] {
+            let idx = add_face(&mut c, &l, embedded::monaspace_neon, adj, Style::Regular);
+            let primary = metrics(&mut c, Index::new(Style::Regular, 0));
+            let fallback = metrics(&mut c, idx);
+            match adj {
+                SizeAdjustment::ExHeight => close(primary.exHeight(), fallback.exHeight()),
+                _ => close(primary.capHeight(), fallback.capHeight()),
+            }
+            c.set_size(DesiredSize { points: 37.0, xdpi: 96, ydpi: 96 }).unwrap();
+            let primary = metrics(&mut c, Index::new(Style::Regular, 0));
+            let fallback = metrics(&mut c, idx);
+            match adj {
+                SizeAdjustment::ExHeight => close(primary.exHeight(), fallback.exHeight()),
+                _ => close(primary.capHeight(), fallback.capHeight()),
+            }
+            c.set_size(size).unwrap();
+        }
+        let none_idx = add_face(&mut c, &l, embedded::monaspace_neon, SizeAdjustment::None, Style::Regular);
+        assert_eq!(c.get_face(Index::new(Style::Regular, 0)).unwrap().size().points,
+                   c.get_face(none_idx).unwrap().size().points);
+        c.set_size(DesiredSize { points: 37.0, xdpi: 96, ydpi: 96 }).unwrap();
+        assert_eq!(c.get_face(Index::new(Style::Regular, 0)).unwrap().size().points,
+                   c.get_face(none_idx).unwrap().size().points);
+        c.set_size(size).unwrap();
+
+        let symbol_idx = add_face(&mut c, &l, embedded::symbols_nerd_font, SizeAdjustment::ExHeight, Style::Regular);
+        let primary = metrics(&mut c, Index::new(Style::Regular, 0));
+        let symbol = metrics(&mut c, symbol_idx);
+        close(primary.lineHeight(), symbol.lineHeight());
+        c.deinit();
+        l.deinit();
+    }
+
+    // upstream: test "hasCodepoint emoji default graphical" (Collection.zig:1160)
+    #[test]
+    fn collection_has_codepoint_emoji_default_graphical() {
+        use crate::font::embedded;
+        use crate::font::face::Options;
+        let l = Library::init().unwrap();
+        let mut c = Collection::init();
+        c.load_options = Some(LoadOptions {
+            size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+        });
+        let face = Face::init(
+            &l, embedded::emoji,
+            Options {
+                size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+                freetype_load_flags: crate::font::face::FreetypeLoadFlags {},
+            },
+        ).unwrap();
+        let idx = c.add(face, opts(Style::Regular)).unwrap();
+        assert!(!c.has_codepoint(idx, 'A' as u32, PresentationMode::Any));
+        assert!(c.has_codepoint(idx, '🥸' as u32, PresentationMode::Any));
         c.deinit();
         l.deinit();
     }
