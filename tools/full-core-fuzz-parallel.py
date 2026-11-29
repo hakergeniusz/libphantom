@@ -182,6 +182,12 @@ def main(argv: list[str] | None = None) -> int:
             digest = hashlib.sha256(data).hexdigest()
             work.append((label, src, data, digest))
 
+    # Dump paths are sha-keyed, but two distinct corpus files may have
+    # identical bytes. Results must stay keyed by (sha, path) so each input
+    # keeps its own row/path even when its dump is shared.
+    def row_key(label: str, src: Path, digest: str) -> tuple[str, str, str]:
+        return (label, str(src), digest)
+
     def reusable(digest: str) -> bool:
         entry = manifest.get(digest)
         if entry is None or entry.get("zig_rc") != 0 or entry.get("rust_rc") != 0:
@@ -198,9 +204,9 @@ def main(argv: list[str] | None = None) -> int:
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         futures = [pool.submit(run_one, args, label, src, data, digest)
                    for label, src, data, digest in todo]
-        for future in futures:
+        for (label, src, data, digest), future in zip(todo, futures):
             row, entry = future.result()
-            results[str(row["sha256"])] = (row, entry)
+            results[row_key(label, src, digest)] = (row, entry)
 
     summary: Counter[str] = Counter()
     reason_hist: Counter[str] = Counter()
@@ -208,8 +214,9 @@ def main(argv: list[str] | None = None) -> int:
     new_manifest: list[dict[str, object]] = []
     diffs_kept = 0
     for label, src, data, digest in work:
-        if digest in results:
-            row, entry = results[digest]
+        key = row_key(label, src, digest)
+        if key in results:
+            row, entry = results[key]
             new_manifest.append(entry)
         else:
             row = seed_row(label, src, data, digest)
