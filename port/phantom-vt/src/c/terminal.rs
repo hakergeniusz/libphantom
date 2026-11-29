@@ -32,6 +32,12 @@ pub struct TerminalWrapper {
     pub vt_ground: bool,
     /// Upstream `continuation_max_bytes`; the export has no backing body yet.
     pub continuation_max_bytes: usize,
+    /// Upstream `Terminal.colors` default overrides set through the C API.
+    /// `Option` is the Rust stand-in for upstream's nullable `DynamicColor`.
+    pub color_foreground: Option<crate::screen::color::RgbC>,
+    pub color_background: Option<crate::screen::color::RgbC>,
+    pub color_cursor: Option<crate::screen::color::RgbC>,
+    pub color_palette: Option<crate::screen::color::PaletteC>,
 }
 
 impl TerminalWrapper {
@@ -55,6 +61,10 @@ impl TerminalWrapper {
             semantic_failure: false,
             vt_ground: true,
             continuation_max_bytes: 0,
+            color_foreground: None,
+            color_background: None,
+            color_cursor: None,
+            color_palette: None,
         })
     }
 
@@ -485,9 +495,38 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                     len: dir.len(),
                 };
             }
-            // The remaining keys need C-facing encoders or state (colors,
-            // selection, memory usage, Kitty storage, mouse shape, cursor-at-
-            // prompt) that have no Rust seam in this card.
+            // Upstream c/terminal.zig:7862-8066: the C handle stores the
+            // client-supplied default colors separately from OSC overrides.
+            // The Rust wrapper owns the defaults; live override state lives
+            // in Terminal.colors (sibling-owned) and is not simulated here.
+            TerminalData::COLOR_FOREGROUND | TerminalData::COLOR_FOREGROUND_DEFAULT => {
+                match wrapper.color_foreground {
+                    Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
+                    None => return Result::no_value,
+                }
+            }
+            TerminalData::COLOR_BACKGROUND | TerminalData::COLOR_BACKGROUND_DEFAULT => {
+                match wrapper.color_background {
+                    Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
+                    None => return Result::no_value,
+                }
+            }
+            TerminalData::COLOR_CURSOR | TerminalData::COLOR_CURSOR_DEFAULT => {
+                match wrapper.color_cursor {
+                    Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
+                    None => return Result::no_value,
+                }
+            }
+            TerminalData::COLOR_PALETTE | TerminalData::COLOR_PALETTE_DEFAULT => {
+                let palette = &mut *(out_ptr as *mut crate::screen::color::PaletteC);
+                match wrapper.color_palette {
+                    Some(custom) => *palette = custom,
+                    None => crate::c::color::palette_default(Some(palette)),
+                }
+            }
+            // The remaining keys need C-facing encoders or state (selection,
+            // memory usage, mouse shape, cursor-at-prompt) that have no Rust
+            // seam in this card.
             _ => return Result::unsupported,
         }
     }
@@ -586,11 +625,18 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
                 t.setDefaultCursorBlink(value.map(|v| *(v as *const bool)));
             }
             OptionKey::COLOR_FOREGROUND | OptionKey::COLOR_BACKGROUND | OptionKey::COLOR_CURSOR => {
-                // The C color encoder is owned by the ABI card; the Rust
-                // DynamicRGB fields exist but no `*const c_void` -> Rgb
-                // conversion is exported from this crate.
+                let rgb = value.map(|v| *(v as *const crate::screen::color::RgbC));
+                match option {
+                    OptionKey::COLOR_FOREGROUND => (*wrapper_ptr).color_foreground = rgb,
+                    OptionKey::COLOR_BACKGROUND => (*wrapper_ptr).color_background = rgb,
+                    _ => (*wrapper_ptr).color_cursor = rgb,
+                }
                 t.flags.dirty.palette = true;
-                return Result::unsupported;
+            }
+            OptionKey::COLOR_PALETTE => {
+                (*wrapper_ptr).color_palette =
+                    value.map(|v| *(v as *const crate::screen::color::PaletteC));
+                t.flags.dirty.palette = true;
             }
             OptionKey::CONTINUATION_MAX_BYTES => {
                 (*wrapper_ptr).continuation_max_bytes = value.map_or(0, |v| *(v as *const usize));
@@ -1355,6 +1401,97 @@ mod tests {
             );
             assert_eq!(0, result.len);
             assert_eq!("".as_ptr(), result.ptr);
+        });
+    }
+
+    // ---- T-0194 W5: upstream c/terminal.zig color blocks 1:1 ------------------
+
+    #[test] // upstream test: set and get color_foreground
+    fn set_and_get_color_foreground() {
+        with_terminal(|t| {
+            let mut rgb = crate::screen::color::RgbC { r: 0, g: 0, b: 0 };
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_FOREGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+            let fg = crate::screen::color::RgbC { r: 0xAA, g: 0xBB, b: 0xCC };
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_FOREGROUND, Some(&fg as *const _ as *const c_void)));
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_FOREGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+            assert_eq!(fg, rgb);
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_FOREGROUND, None));
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_FOREGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+        });
+    }
+
+    #[test] // upstream test: set and get color_background
+    fn set_and_get_color_background() {
+        with_terminal(|t| {
+            let mut rgb = crate::screen::color::RgbC { r: 0, g: 0, b: 0 };
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_BACKGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+            let bg = crate::screen::color::RgbC { r: 0x11, g: 0x22, b: 0x33 };
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_BACKGROUND, Some(&bg as *const _ as *const c_void)));
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_BACKGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+            assert_eq!(bg, rgb);
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_BACKGROUND, None));
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_BACKGROUND, Some(&mut rgb as *mut _ as *mut c_void)));
+        });
+    }
+
+    #[test] // upstream test: set and get color_cursor
+    fn set_and_get_color_cursor() {
+        with_terminal(|t| {
+            let mut rgb = crate::screen::color::RgbC { r: 0, g: 0, b: 0 };
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_CURSOR, Some(&mut rgb as *mut _ as *mut c_void)));
+            let cur = crate::screen::color::RgbC { r: 0xFF, g: 0x00, b: 0x88 };
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_CURSOR, Some(&cur as *const _ as *const c_void)));
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_CURSOR, Some(&mut rgb as *mut _ as *mut c_void)));
+            assert_eq!(cur, rgb);
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_CURSOR, None));
+            assert_eq!(Result::no_value, get(t, TerminalData::COLOR_CURSOR, Some(&mut rgb as *mut _ as *mut c_void)));
+        });
+    }
+
+    #[test] // upstream test: set and get color_palette
+    fn set_and_get_color_palette() {
+        with_terminal(|t| {
+            let mut expected = [crate::screen::color::RgbC { r: 0, g: 0, b: 0 }; 256];
+            crate::c::color::palette_default(Some(&mut expected));
+            let first = expected[0];
+            let mut palette = [crate::screen::color::RgbC { r: 0, g: 0, b: 0 }; 256];
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_PALETTE, Some(&mut palette as *mut _ as *mut c_void)));
+            assert_eq!(first, palette[0]);
+            let mut custom = expected;
+            custom[0] = crate::screen::color::RgbC { r: 0x12, g: 0x34, b: 0x56 };
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_PALETTE, Some(&custom as *const _ as *const c_void)));
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_PALETTE, Some(&mut palette as *mut _ as *mut c_void)));
+            assert_eq!(custom[0], palette[0]);
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_PALETTE, None));
+            assert_eq!(Result::success, get(t, TerminalData::COLOR_PALETTE, Some(&mut palette as *mut _ as *mut c_void)));
+            assert_eq!(first, palette[0]);
+        });
+    }
+
+    #[test] // upstream test: get color default returns no_value when unset
+    fn get_color_default_returns_no_value_when_unset() {
+        with_terminal(|t| {
+            let mut rgb = crate::screen::color::RgbC { r: 0, g: 0, b: 0 };
+            for key in [
+                TerminalData::COLOR_FOREGROUND_DEFAULT,
+                TerminalData::COLOR_BACKGROUND_DEFAULT,
+                TerminalData::COLOR_CURSOR_DEFAULT,
+            ] {
+                assert_eq!(Result::no_value, get(t, key, Some(&mut rgb as *mut _ as *mut c_void)));
+            }
+        });
+    }
+
+    #[test] // upstream test: set color sets dirty flag
+    fn set_color_sets_dirty_flag() {
+        with_terminal(|t| {
+            {
+                let wrapper = TerminalWrapper::from_ptr(t).unwrap();
+                wrapper.terminal.flags.dirty.palette = false;
+            }
+            let fg = crate::screen::color::RgbC { r: 0xFF, g: 0xFF, b: 0xFF };
+            assert_eq!(Result::success, set(t, OptionKey::COLOR_FOREGROUND, Some(&fg as *const _ as *const c_void)));
+            assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.flags.dirty.palette);
         });
     }
 

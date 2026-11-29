@@ -709,16 +709,6 @@ fn complete_animation_frame(storage: &mut ImageStorage, loading: LoadingImage) -
     } else {
         frame_image.format
     };
-    if std::env::var_os("T194_DEBUG").is_some() {
-        eprintln!(
-            "T194DBG bytes={} pixels={} fmt={:?} effective={:?} w={}",
-            bytes.len(),
-            frame_pixels,
-            frame_image.format,
-            effective_format,
-            frame_image.width
-        );
-    }
     frame_image.data = crate::kitty::graphics_image::ImageData::Complete(rgbaFromFormat(
         pixel_format(effective_format),
         &bytes,
@@ -821,12 +811,18 @@ fn complete_animation_frame(storage: &mut ImageStorage, loading: LoadingImage) -
         f.y,
         f.composition_mode,
     );
+    if number == 1 {
+        // The root frame is the image's own data, not anim.frames[0].
+        storage.images.get_mut(&stored.id).unwrap().data =
+            crate::kitty::graphics_image::ImageData::Complete(dst);
+    } else if let Some(anim) = storage.images.get_mut(&stored.id).unwrap().animation.as_mut() {
+        if let Some(frame) = anim.frames.get_mut(number as usize - 2) {
+            frame.data = dst;
+        }
+    }
     if let Some(anim) = storage.images.get_mut(&stored.id).unwrap().animation.as_mut() {
         if f.gap_ms != 0 {
             anim.set_gap_at(number - 1, frame_gap(f.gap_ms, true));
-        }
-        if let Some(frame) = anim.frames.get_mut(number as usize - 2) {
-            frame.data = dst;
         }
         if number - 1 == current_index {
             anim.frame_shown_at_ms = None;
@@ -1039,7 +1035,7 @@ fn compose_animation(storage: &mut ImageStorage, c: &AnimationFrameComposition) 
     }
     let image = &storage.images[&image_id];
     let mut dst = image.frame_data(c.dest_frame).unwrap().to_vec();
-    composeCanvasRect(
+    compose_canvas_pixels(
         &mut dst,
         &src,
         image.width,
@@ -1049,12 +1045,17 @@ fn compose_animation(storage: &mut ImageStorage, c: &AnimationFrameComposition) 
         c.top_edge,
         c.x,
         c.y,
-        pixel_mode(c.composition_mode),
+        c.composition_mode,
     );
-    let idx = c.dest_frame as usize - 2;
-    if let Some(anim) = storage.images.get_mut(&image_id).unwrap().animation.as_mut() {
-        if let Some(frame) = anim.frames.get_mut(idx) {
-            frame.data = dst;
+    if c.dest_frame == 1 {
+        storage.images.get_mut(&image_id).unwrap().data =
+            crate::kitty::graphics_image::ImageData::Complete(dst);
+    } else {
+        let idx = c.dest_frame as usize - 2;
+        if let Some(anim) = storage.images.get_mut(&image_id).unwrap().animation.as_mut() {
+            if let Some(frame) = anim.frames.get_mut(idx) {
+                frame.data = dst;
+            }
         }
     }
     let current = storage.images[&image_id]

@@ -810,11 +810,9 @@ impl Terminal {
                 s.cursor.y -= 1;
             }
         } else if x >= self.scrolling_region.left && x <= self.scrolling_region.right {
-            let top = self.scrolling_region.top;
-            let bottom = self.scrolling_region.bottom;
-            let left = self.scrolling_region.left;
-            let right = self.scrolling_region.right;
-            self.fc_scroll_region_down(top, bottom, left, right, 1);
+            // Upstream `reverseIndex` delegates to `scrollDown`, so it goes
+            // through the same Kitty dirty stamp as the CSI S path.
+            self.fc_scroll_down(1);
         }
     }
 }
@@ -1044,6 +1042,18 @@ impl Terminal {
         let bottom = self.scrolling_region.bottom;
         let left = self.scrolling_region.left;
         let right = self.scrolling_region.right;
+        // Upstream `Terminal.scrollDown` (Terminal.zig:3450-3456) stamps the
+        // active screen's Kitty storage only in the full-screen fast path.
+        let full = top == 0 && left == 0 && right + 1 == self.cols as usize;
+        let keep_scrollback = self
+            .screens
+            .activeScreen()
+            .is_some_and(|s| !s.no_scrollback());
+        if count != 0 && full && (keep_scrollback || bottom + 1 == self.rows as usize) {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.mark_kitty_dirty();
+            }
+        }
         self.fc_scroll_region_down(top, bottom, left, right, count);
     }
 

@@ -2384,3 +2384,32 @@ mod protected_mode_tests {
         assert_eq!(P::Dec, s.protected_mode);
     }
 }
+
+#[cfg(test)]
+mod scroll_kitty_dirty_tests {
+    use super::*;
+
+    fn terminal() -> Terminal {
+        Terminal::init(Options {
+            cols: 80,
+            rows: 24,
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    // upstream: Terminal.reverseIndex -> scrollDown -> kitty_images.markDirty
+    // (Terminal.zig:3217-3226, 3450-3456). Minimal corpus input `]\x1bM`
+    // pins this exact path.
+    #[test]
+    fn reverse_index_at_top_marks_kitty_dirty() {
+        let mut t = terminal();
+        t.setCursorPos(1, 2);
+        let before = t.screens.activeScreen().unwrap().kitty_images.dirty;
+        t.reverseIndex();
+        assert_eq!(
+            before + 1,
+            t.screens.activeScreen().unwrap().kitty_images.dirty
+        );
+    }
+}

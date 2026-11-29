@@ -490,6 +490,13 @@ impl LoadingImage {
             Medium::SharedMemory if limits.shared_memory => {}
             _ => return Err(ImageError::UnsupportedMedium),
         }
+        // Upstream `LoadingImage.init` rejects a shared-memory name with an
+        // embedded NUL before it reaches shm_open (graphics_image.zig:1115).
+        // Rust owns the name bytes, so the predicate is checked here without
+        // a syscall seam (D11).
+        if t.medium == Medium::SharedMemory && cmd.data.contains(&0) {
+            return Err(ImageError::InvalidData);
+        }
 
         let mut result = LoadingImage {
             image: Image {
@@ -718,4 +725,58 @@ mod seam_tests {
         assert!(!rect.contains(pin(0, 0, 3)));
         assert!(!rect.contains(pin(0, 4, 3)));
     }
+    // ---- T-0194 W5: upstream graphics_image.zig blocks ported 1:1 -------------
+
+    fn image_cmd(format: Format, medium: Medium, width: u32, height: u32, data: Vec<u8>) -> Command {
+        let mut t = Transmission::default();
+        t.format = format;
+        t.medium = medium;
+        t.width = width;
+        t.height = height;
+        t.image_id = 31;
+        Command {
+            control: Control::Transmit(t),
+            quiet: Quiet::No,
+            data,
+        }
+    }
+
+    #[test] // upstream test: image load rejects shared memory names containing NUL
+    fn image_load_rejects_shared_memory_names_containing_nul() {
+        let limits = Limits {
+            file: false,
+            temporary_file: TemporaryFileLimit::Disabled,
+            shared_memory: true,
+        };
+        let cmd = image_cmd(
+            Format::Rgb,
+            Medium::SharedMemory,
+            1,
+            1,
+            b"/kitty\0image".to_vec(),
+        );
+        assert_eq!(Err(ImageError::InvalidData), LoadingImage::init(&cmd, &limits).map(|_| ()));
+    }
+
+    #[test] // upstream test: image load with invalid RGB data
+    fn image_load_with_invalid_rgb_data() {
+        let cmd = image_cmd(Format::Rgb, Medium::Direct, 1, 1, b"AAAA".to_vec());
+        let loading = LoadingImage::init(&cmd, &Limits::direct()).unwrap();
+        let _ = loading;
+    }
+
+    #[test] // upstream test: image load with image too wide
+    fn image_load_with_image_too_wide() {
+        let cmd = image_cmd(Format::Rgb, Medium::Direct, 10_001, 1, b"AAAA".to_vec());
+        let loading = LoadingImage::init(&cmd, &Limits::direct()).unwrap();
+        assert_eq!(Err(ImageError::DimensionsTooLarge), loading.complete().map(|_| ()));
+    }
+
+    #[test] // upstream test: image load with image too tall
+    fn image_load_with_image_too_tall() {
+        let cmd = image_cmd(Format::Rgb, Medium::Direct, 1, 10_001, b"AAAA".to_vec());
+        let loading = LoadingImage::init(&cmd, &Limits::direct()).unwrap();
+        assert_eq!(Err(ImageError::DimensionsTooLarge), loading.complete().map(|_| ()));
+    }
+
 }

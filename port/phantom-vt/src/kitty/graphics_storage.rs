@@ -1406,6 +1406,13 @@ impl ImageStorage {
                 Some(at) if at <= now_ms => at,
                 _ => now_ms,
             };
+            // Upstream stamps the anchor on the live animation on every
+            // tick, including the first one and clock-restart re-anchors.
+            if let Some(live) = self.images.get_mut(&id) {
+                if let Some(anim) = live.animation.as_mut() {
+                    anim.frame_shown_at_ms = Some(shown_at);
+                }
+            }
             let mut next_at = shown_at.saturating_add(anim.gap_at(anim.current_index) as u64);
             if now_ms >= next_at {
                 let count = anim.frame_count();
@@ -1894,4 +1901,354 @@ mod seam_tests {
         assert_eq!(Some(s.generation), s.animation_idle_generation);
         assert_eq!(None, s.animation_tick(1));
     }
+    // ---- T-0194 W5: upstream graphics_storage.zig blocks ported 1:1 ----------
+    // The live Terminal/pin-table dependencies are replaced by the existing
+    // Geometry/index-bearing Pin seam; identical bytes, literals and outcomes.
+    use crate::kitty::graphics_animation::Frame;
+
+    fn storage_pin() -> crate::page::Pin {
+        crate::page::Pin {
+            x: 0,
+            y: 0,
+            ..crate::page::Pin::default()
+        }
+    }
+
+    fn storage_geom() -> Geometry {
+        Geometry { cols: 5, rows: 5, width_px: 0, height_px: 0 }
+    }
+
+    fn storage_image(id: u32, bytes: Vec<u8>) -> Image {
+        Image {
+            id,
+            width: 1,
+            height: 1,
+            format: crate::kitty::graphics_command::Format::Rgba,
+            data: ImageData::Complete(bytes),
+            ..Image::default()
+        }
+    }
+
+    fn placed_anim(storage: &mut ImageStorage, anim: Animation) {
+        storage.add_image(storage_image(1, vec![255, 0, 0, 255])).unwrap();
+        storage.images.get_mut(&1).unwrap().animation = Some(Box::new(anim));
+        storage.add_placement(
+            1,
+            0,
+            Placement {
+                location: PlacementLocation::Pin(storage_pin()),
+                ..Placement::default()
+            },
+        ).unwrap();
+    }
+
+    #[test] // upstream test: storage: animation tick loading state parks on last frame
+    fn storage_animation_tick_loading_state_parks_on_last_frame() {
+        let mut s = ImageStorage::default();
+        placed_anim(&mut s, Animation { state: AnimationState::Loading, ..Animation::default() });
+        s.images.get_mut(&1).unwrap().animation.as_mut().unwrap().frames.push(Frame {
+            data: vec![0, 0, 255, 255], gap_ms: 40, pending_len: 0,
+        });
+        assert_eq!(Some(40), s.animation_tick(0));
+        assert_eq!(1, s.images[&1].animation.as_ref().unwrap().current_index);
+        assert_eq!(None, s.animation_tick(100));
+        assert_eq!(1, s.images[&1].animation.as_ref().unwrap().current_index);
+        assert_eq!(0, s.images[&1].animation.as_ref().unwrap().current_loop);
+        s.images.get_mut(&1).unwrap().animation.as_mut().unwrap().frames.push(Frame {
+            data: vec![0, 255, 0, 255], gap_ms: 25, pending_len: 0,
+        });
+        s.mark_mutated();
+        assert_eq!(Some(25), s.animation_tick(150));
+        assert_eq!(2, s.images[&1].animation.as_ref().unwrap().current_index);
+    }
+
+    #[test] // upstream test: storage: animation tick exhausts loop budget
+    fn storage_animation_tick_exhausts_loop_budget() {
+        let mut s = ImageStorage::default();
+        placed_anim(&mut s, Animation {
+            state: AnimationState::Running, root_gap_ms: 10, max_loops: 1, ..Animation::default()
+        });
+        s.images.get_mut(&1).unwrap().animation.as_mut().unwrap().frames.push(Frame {
+            data: vec![0, 0, 255, 255], gap_ms: 40, pending_len: 0,
+        });
+        assert_eq!(Some(10), s.animation_tick(0));
+        assert_eq!(0, s.images[&1].animation.as_ref().unwrap().current_index);
+        assert_eq!(Some(40), s.animation_tick(10));
+        assert_eq!(1, s.images[&1].animation.as_ref().unwrap().current_index);
+        assert_eq!(None, s.animation_tick(50));
+        assert_eq!(1, s.images[&1].animation.as_ref().unwrap().current_index);
+        assert_eq!(None, s.animation_tick(500));
+    }
+
+    #[test] // upstream test: storage: animation tick ignores ineligible animations
+    fn storage_animation_tick_ignores_ineligible_animations() {
+        let mut s = ImageStorage::default();
+        placed_anim(&mut s, Animation::default());
+        s.images.get_mut(&1).unwrap().animation.as_mut().unwrap().frames.push(Frame {
+            data: vec![0, 0, 255, 255], gap_ms: 40, pending_len: 0,
+        });
+        assert_eq!(None, s.animation_tick(0));
+        let anim = s.images.get_mut(&1).unwrap().animation.as_mut().unwrap();
+        anim.state = AnimationState::Running;
+        anim.frames[0].gap_ms = 0;
+        s.mark_mutated();
+        assert_eq!(None, s.animation_tick(0));
+        assert_eq!(0, s.images[&1].animation.as_ref().unwrap().current_index);
+    }
+
+    #[test] // upstream test: storage: animation tick re-anchors a restarted clock
+    fn storage_animation_tick_reanchors_a_restarted_clock() {
+        let mut s = ImageStorage::default();
+        placed_anim(&mut s, Animation {
+            state: AnimationState::Running,
+            current_index: 1,
+            frame_shown_at_ms: Some(1000),
+            ..Animation::default()
+        });
+        s.images.get_mut(&1).unwrap().animation.as_mut().unwrap().frames.push(Frame {
+            data: vec![0, 0, 255, 255], gap_ms: 40, pending_len: 0,
+        });
+        assert_eq!(Some(40), s.animation_tick(5));
+        assert_eq!(Some(5), s.images[&1].animation.as_ref().unwrap().frame_shown_at_ms);
+    }
+
+    #[test] // upstream test: storage: stale pending completion loses to delete replacement and eviction
+    fn storage_stale_pending_completion_loses_to_delete_replacement_and_eviction() {
+        let mut s = ImageStorage { total_limit: 8, ..ImageStorage::default() };
+        let mut first = storage_image(1, Vec::new());
+        first.data = ImageData::Pending(4);
+        let deleted = s.add_pending_image(first).unwrap();
+        s.delete(&DeleteAction::Id { delete: true, image_id: 1, placement_id: 0 }, storage_geom());
+        assert!(!deleted.complete(&mut s, b"gone".to_vec()));
+
+        let mut pending2 = storage_image(2, Vec::new());
+        pending2.data = ImageData::Pending(4);
+        let replaced = s.add_pending_image(pending2).unwrap();
+        let mut live = storage_image(2, b"live".to_vec());
+        live.width = 0;
+        live.height = 0;
+        s.add_image(live).unwrap();
+        assert_eq!(b"live", s.image_by_id(2).unwrap().data.bytes().unwrap());
+        assert!(!replaced.complete(&mut s, b"late".to_vec()));
+
+        let mut pending3 = storage_image(3, Vec::new());
+        pending3.data = ImageData::Pending(4);
+        let evicted = s.add_pending_image(pending3).unwrap();
+        let mut big = storage_image(4, b"12345678".to_vec());
+        big.width = 0;
+        big.height = 0;
+        s.add_image(big).unwrap();
+        assert!(s.image_by_id(3).is_none());
+        assert!(!evicted.complete(&mut s, b"late".to_vec()));
+    }
+
+    #[test] // upstream test: storage: pending completion survives a change of displayed frame
+    fn storage_pending_completion_survives_a_change_of_displayed_frame() {
+        let mut s = ImageStorage::default();
+        let mut image = storage_image(1, Vec::new());
+        image.data = ImageData::Pending(4);
+        let ticket = s.add_pending_image(image).unwrap();
+        let generation = s.images[&1].generation;
+        s.mark_image_content_changed(1);
+        assert_ne!(generation, s.images[&1].generation);
+        assert_eq!(ticket.transmission, s.images[&1].transmission);
+        assert!(ticket.complete(&mut s, b"rgba".to_vec()));
+        assert_eq!(b"rgba", s.image_by_id(1).unwrap().data.bytes().unwrap());
+    }
+
+    #[test] // upstream test: storage: pending animation frames
+    fn storage_pending_animation_frames() {
+        let mut s = ImageStorage::default();
+        let mut image = storage_image(1, Vec::new());
+        image.data = ImageData::Pending(4);
+        let ticket = s.add_pending_image(image).unwrap();
+        let anim = Animation {
+            state: AnimationState::Running,
+            current_index: 2,
+            frames: vec![
+                Frame { data: Vec::new(), gap_ms: 10, pending_len: 4 },
+                Frame { data: Vec::new(), gap_ms: 10, pending_len: 4 },
+            ],
+            ..Animation::default()
+        };
+        s.images.get_mut(&1).unwrap().animation = Some(Box::new(anim));
+        s.reserve_animation_bytes(8, 1).unwrap();
+        s.add_placement(1, 0, Placement {
+            location: PlacementLocation::Pin(storage_pin()),
+            ..Placement::default()
+        }).unwrap();
+        assert_eq!(12, s.total_bytes);
+        assert_eq!(12, s.image_by_id(1).unwrap().storage_size());
+        assert!(ticket.complete(&mut s, b"base".to_vec()));
+        assert!(s.image_by_id(1).unwrap().render_data().bytes().is_none());
+        assert!(s.image_by_id(1).unwrap().frame_data(3).is_none());
+        assert_eq!(None, s.animation_tick(0));
+        assert!(!ticket.complete_frame(&mut s, 2, b"short".to_vec()));
+        assert!(!ticket.complete_frame(&mut s, 4, b"none".to_vec()));
+        assert!(!ticket.complete_frame(&mut s, 1, b"none".to_vec()));
+        let generation = s.image_by_id(1).unwrap().generation;
+        assert!(ticket.complete_frame(&mut s, 3, b"two!".to_vec()));
+        assert_ne!(generation, s.image_by_id(1).unwrap().generation);
+        assert_eq!(b"two!", s.image_by_id(1).unwrap().render_data().bytes().unwrap());
+        assert_eq!(None, s.animation_tick(0));
+        s.delete(&DeleteAction::AnimationFrames {
+            delete: false, image_id: 1, image_number: 0, frame: 2,
+        }, storage_geom());
+        assert_eq!(8, s.total_bytes);
+        assert!(s.animation_tick(0).is_some());
+    }
+
+    #[test] // upstream test: storage: eviction removes orphaned relative placements
+    fn storage_eviction_removes_orphaned_relative_placements() {
+        let mut s = ImageStorage { total_limit: 8, ..ImageStorage::default() };
+        let mut first = storage_image(1, vec![0, 0, 0, 0, 0, 0]);
+        first.width = 2;
+        s.add_image(first).unwrap();
+        s.add_placement(1, 1, Placement {
+            location: PlacementLocation::Pin(storage_pin()), ..Placement::default()
+        }).unwrap();
+        s.add_image(storage_image(2, Vec::new())).unwrap();
+        let parent = PlacementKey {
+            image_id: 1,
+            placement_id: PlacementId { tag: PlacementIdTag::External, id: 1 },
+        };
+        s.add_placement(2, 1, Placement {
+            location: PlacementLocation::Relative(Relative {
+                parent, horizontal_offset: 0, vertical_offset: 0,
+            }),
+            ..Placement::default()
+        }).unwrap();
+        let mut third = storage_image(3, vec![0, 0, 0, 0, 0, 0]);
+        third.width = 2;
+        s.add_image(third).unwrap();
+        assert!(s.image_by_id(1).is_none());
+        assert_eq!(0, s.placements.len());
+        assert!(s.image_by_id(2).is_some());
+    }
+
+    #[test] // upstream test: storage: resolveChain accumulates offsets to the pin root
+    fn storage_resolve_chain_accumulates_offsets_to_the_pin_root() {
+        let mut s = ImageStorage::default();
+        s.add_image(storage_image(1, Vec::new())).unwrap();
+        s.add_placement(1, 1, Placement {
+            location: PlacementLocation::Pin(storage_pin()), ..Placement::default()
+        }).unwrap();
+        let p1 = PlacementKey { image_id: 1, placement_id: PlacementId { tag: PlacementIdTag::External, id: 1 } };
+        s.add_placement(1, 2, Placement {
+            location: PlacementLocation::Relative(Relative {
+                parent: p1, horizontal_offset: 2, vertical_offset: 1,
+            }), ..Placement::default()
+        }).unwrap();
+        let p2 = PlacementKey { image_id: 1, placement_id: PlacementId { tag: PlacementIdTag::External, id: 2 } };
+        s.add_placement(1, 3, Placement {
+            location: PlacementLocation::Relative(Relative {
+                parent: p2, horizontal_offset: -1, vertical_offset: 4,
+            }), ..Placement::default()
+        }).unwrap();
+        let key3 = PlacementKey { image_id: 1, placement_id: PlacementId { tag: PlacementIdTag::External, id: 3 } };
+        let chain = s.resolve_chain(key3).unwrap();
+        assert_eq!(p1, chain.root);
+        assert_eq!(1, chain.horizontal_offset);
+        assert_eq!(5, chain.vertical_offset);
+    }
+
+    #[test] // upstream test: storage: resolveChain finds virtual roots
+    fn storage_resolve_chain_finds_virtual_roots() {
+        let mut s = ImageStorage::default();
+        s.add_image(storage_image(1, Vec::new())).unwrap();
+        s.add_placement(1, 1, Placement {
+            location: PlacementLocation::Virtual, ..Placement::default()
+        }).unwrap();
+        let p1 = PlacementKey { image_id: 1, placement_id: PlacementId { tag: PlacementIdTag::External, id: 1 } };
+        s.add_placement(1, 2, Placement {
+            location: PlacementLocation::Relative(Relative {
+                parent: p1, horizontal_offset: 1, vertical_offset: 0,
+            }), ..Placement::default()
+        }).unwrap();
+        let key2 = PlacementKey { image_id: 1, placement_id: PlacementId { tag: PlacementIdTag::External, id: 2 } };
+        let chain = s.resolve_chain(key2).unwrap();
+        assert_eq!(p1, chain.root);
+        assert!(matches!(s.placements[&p1].location, PlacementLocation::Virtual));
+        assert_eq!(1, chain.horizontal_offset);
+        assert_eq!(0, chain.vertical_offset);
+    }
+
+    #[test] // upstream test: storage: placeholderTarget lookup
+    fn storage_placeholder_target_lookup() {
+        let mut s = ImageStorage::default();
+        s.add_image(storage_image(1, Vec::new())).unwrap();
+        s.add_placement(1, 5, Placement {
+            location: PlacementLocation::Virtual, ..Placement::default()
+        }).unwrap();
+        let expected = PlacementKey {
+            image_id: 1,
+            placement_id: PlacementId { tag: PlacementIdTag::External, id: 5 },
+        };
+        assert_eq!(Some(expected), s.placeholder_target(1));
+        assert_eq!(None, s.placeholder_target(2));
+        s.add_placement(1, 7, Placement {
+            location: PlacementLocation::Pin(storage_pin()), ..Placement::default()
+        }).unwrap();
+        s.add_placement(1, 3, Placement {
+            location: PlacementLocation::Virtual, ..Placement::default()
+        }).unwrap();
+        let best = PlacementKey {
+            image_id: 1,
+            placement_id: PlacementId { tag: PlacementIdTag::External, id: 3 },
+        };
+        assert_eq!(Some(best), s.placeholder_target(1));
+    }
+
+    #[test] // upstream test: storage: replacement reuses pending reservation and removes placements
+    fn storage_replacement_reuses_pending_reservation_and_removes_placements() {
+        let mut s = ImageStorage { total_limit: 12, ..ImageStorage::default() };
+        let mut pending = Image {
+            id: 1,
+            width: 2,
+            height: 1,
+            format: crate::kitty::graphics_command::Format::Rgba,
+            data: ImageData::Pending(8),
+            ..Image::default()
+        };
+        let ticket = s.add_pending_image(pending).unwrap();
+        s.add_placement(1, 0, Placement {
+            location: PlacementLocation::Pin(storage_pin()),
+            ..Placement::default()
+        }).unwrap();
+        let mut keep = storage_image(2, b"keep".to_vec());
+        keep.width = 0;
+        keep.height = 0;
+        s.add_image(keep).unwrap();
+        let mut replacement = Image {
+            id: 1,
+            width: 2,
+            height: 1,
+            format: crate::kitty::graphics_command::Format::Rgba,
+            data: ImageData::Complete(b"12345678".to_vec()),
+            ..Image::default()
+        };
+        s.add_image(replacement).unwrap();
+        assert!(s.image_by_id(1).is_some());
+        assert!(s.image_by_id(2).is_some());
+        assert_eq!(0, s.placements.len());
+        assert_eq!(0, s.image_by_id(1).unwrap().metadata.placement_count);
+        assert_eq!(12, s.total_bytes);
+        assert!(!ticket.complete(&mut s, b"snapshot".to_vec()));
+        let mut grown = Image {
+            id: 1,
+            width: 2,
+            height: 1,
+            format: crate::kitty::graphics_command::Format::Rgba,
+            data: ImageData::Complete(b"1234567890".to_vec()),
+            ..Image::default()
+        };
+        s.add_image(grown).unwrap();
+        assert!(s.image_by_id(1).is_some());
+        assert!(s.image_by_id(2).is_none());
+        assert_eq!(0, s.placements.len());
+        assert_eq!(10, s.total_bytes);
+        s.delete(&DeleteAction::Id { delete: true, image_id: 1, placement_id: 0 }, storage_geom());
+        assert_eq!(0, s.images.len());
+    }
+
 }
