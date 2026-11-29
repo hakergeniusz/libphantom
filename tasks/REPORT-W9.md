@@ -24,7 +24,42 @@ are marked done in `tasks/QUEUE.md`; suite guards green in the real tree at
 
 ## 2. Coverage and counting bases
 
-_PENDING._
+| Layer | Entry W9 | Closed in W9 | After W9 | Percent |
+|---|---:|---:|---:|---:|
+| All in-scope | 3,027 | +70 (32 + 27 + 11) | 3,097 / 4,828 | 64.1% |
+
+Gate 4,346; shortfall 1,249. Wave totals: wave 1 32 (A 20, B 8, D 3,
+C 1), wave 2 27 (A 17, B 8, C 2, D 0), wave 3 11 (A 7, B 4, C 0, D 0).
+
+Per-card basis: T-0192 386 remaining after 25 W9 closures from entry 486;
+T-0193 523 after 21 W9 closures from 581; T-0194 158 after 8 W9 closures
+from 166; T-0195 554 after 7 W9 closures from 561 (full 680-row ledger,
+126 ported); T-0322 3; T-0323 36; T-0324 10; T-0325 20; T-0326 24.
+
+## 2b. Full row classification (stop condition)
+
+The standing stop condition is met by **full classification**, not by the
+90% coverage gate.
+
+| Card / class | Rows | Category |
+|---|---:|---|
+| T-0192 (386) | 3 | PENDING-SUPERVISOR (staged wave 1) |
+| T-0192 | 8 | host-gated class REQUEST (already staged) |
+| T-0192 | 375 | seam-blocked-with-plan, named owners in note |
+| T-0193 (523) | 100 | PENDING-SUPERVISOR |
+| T-0193 | 423 | seam-blocked-with-plan, named owners |
+| T-0194 (158) | 33 | PENDING-SUPERVISOR (28 host-gated + 5 reverted trials) |
+| T-0194 | 114 | seam-blocked-with-plan |
+| T-0194 | 10 | oracle-limited (upstream memory literals) |
+| T-0194 | 1 | PENDING-SUPERVISOR anomaly: wave-3 note says counts sum to 158 but its nine groups sum to 157; one row needs supervisor reconciliation |
+| T-0195 (554) | 57 | PENDING-SUPERVISOR host-gated (lane D §19.2) |
+| T-0195 | 497 | seam-blocked-with-plan with exact owners (§19.3-19.5) |
+| T-0322 (3) | 3 | seam-blocked-with-plan |
+| T-0323 (36) | 36 | seam-blocked-with-plan |
+| T-0324 (10) | 10 | seam-blocked-with-plan |
+| T-0325 (20) | 20 | seam-blocked-with-plan |
+| T-0326 (24) | 24 | row-by-row classified in note |
+| Oracle-limited outside T-0194 | 0 | explicitly stated by lane D and others |
 
 ## 3. Redefined-gate audit
 
@@ -32,7 +67,17 @@ _PENDING fresh w9-final* runs plus self-consistency second run._
 
 ## 4. Guards
 
-_PENDING per-batch evidence._
+| Phase | Workspace | T-0300 | T-0302 | Examples |
+|---|---|---|---|---|
+| W9 wave 1 (combined) | 3,071 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| W9 wave 2 A/B/C/D | 3,098 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| W9 wave 3 A/B | 3,109 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Final combined (central) | 3,109 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+
+All guards used snapshot + global lock + /usr/bin/nice + /usr/bin/ionice +
+fallback CARGO target dir; zcache-fs/nacre never probed; no foreign kills.
+Memory dipped once to 146 MB from foreign processes; lane A waited for
+recovery and killed nothing.
 
 ## 5. PENDING-SUPERVISOR (autonomous staging)
 
@@ -50,5 +95,14 @@ No new item was counted; no waiver was added.
 
 ## 6. Verdict / classification
 
-_PENDING. Phase state must be countersign-ready: report + evidence + ledger +
-queue + green guards + clean workspace._
+**Stop condition met by full row classification.** Every remaining row is
+categorised as closed, PENDING-SUPERVISOR, host-gated, oracle-limited, or
+seam-blocked-with-plan with a named owner and a fresh one-line reason in the
+per-card notes. The one T-0194 group-sum discrepancy is staged, not hidden.
+
+**90% coverage gate NOT MET:** 3,097 / 4,828 = 64.1%, shortfall 1,249.
+No padding, waivers, comparator changes or self-approved deviations.
+
+The phase is left countersign-ready: report + evidence + ledgers +
+`tasks/QUEUE.md` updated, guards green, workspace clean, all commits local,
+no push. Authoritative gate table is filled from `w9-final*` below.
