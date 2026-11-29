@@ -38,8 +38,8 @@ All 2,078 diffs attributed, no silent skips, no comparator leniency.
 | T-0327 | done | 0 | initial `K` record fixed (field 7 = 34), 139 alternate-screen limit diffs closed |
 | T-0195 | pending | - | config/input/font/render residual card in flight |
 
-B1 closed in W4 so far: 37 of 2,220 queued. The remainder is precisely queued
-in `notes/coverage/shortfall.md` v3; no B1 block was waived.
+B1 closed in W4: 115 of 2,220 queued (1 + 11 + 25 + 78). The remainder is
+precisely queued in `notes/coverage/shortfall.md` v3; no B1 block was waived.
 
 ## 3. B2 decomposition / second ledger
 
@@ -62,8 +62,8 @@ diff / harness-error counts and zero-implemented-divergence verdict._
 | T-0300 surface fuzz | 251/251 identical, 0 unexplained |
 | T-0302 all-action CLI | 35/35 PASS |
 | Three unmodified examples | exit 0 / 0 / 0 |
-| `cargo test --workspace` | exit 0, 2,469 passed / 49 ignored / 0 failed at last check |
-| Provenance audit | 0 Rust files lack SPDX |
+| `cargo test --workspace` | exit 0, 2,547 passed / 49 ignored / 0 failed (post T-0195) |
+| Provenance audit | 0 of 420 Rust files lack SPDX (7 original seam/scaffold files have no upstream counterpart) |
 
 All commands used snapshot, `flock`, `nice -n 19 ionice -c 3` and the fallback
 CARGO target dir; the zcache-fs mount was never probed or remounted.
@@ -72,7 +72,7 @@ CARGO target dir; the zcache-fs mount was never probed or remounted.
 
 | Layer | Before W4 | New | After W4 | Percent |
 |---|---:|---:|---:|---:|
-| All in-scope | 2,400 | +37 (+ T-0195 pending) | 2,437 / 4,828 | 50.5% |
+| All in-scope | 2,400 | +115 (1 + 11 + 25 + 78) | 2,515 / 4,828 | 52.1% |
 
 90% gate (4,346) still requires the bulk B1 queue to land; the current
 shortfall is precise and card-owned, not waived.
@@ -95,6 +95,6 @@ self-approved.
 ## 9. Explicitly not verified
 
 - Full-core zero-diff until the final re-gate completes.
-- 90% coverage (actual ~50.5%).
+- 90% coverage (actual 2,515 / 4,828 = 52.1%).
 - The 28-item second ledger awaits user approval.
 - Native font binding parity, GL pixel parity beyond 15 frames, macOS/Metal.
