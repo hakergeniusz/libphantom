@@ -26,14 +26,32 @@ passed / 0 failed / 46 ignored, T-0300 251/251, T-0302 35/35, examples exit 0):
 | core/font/render | T-0195 | 1 | 596 (4-row accounting delta from W5's 592; denominator unchanged) |
 | **Total wave 1** | | **36** | |
 
+Wave 2 (commit `22772f0`), guards green after each batch and combined:
+
+| Batch | Cards | Blocks closed | Remaining after wave |
+|---|---|---:|---:|
+| vt | T-0192, T-0323/0324/0325 | 17 (B2 0) | T-0192 511; B2 38/24/20 |
+| kitty/C | T-0194, T-0326 | 11 (T-0326 0) | T-0194 178; T-0326 28 |
+| core/font/termio | T-0195, T-0322 | 7 | T-0195 594; T-0322 3 |
+| **Total wave 2** | | **35** | |
+
+W6 total: **71 blocks closed** (wave 1 36 + wave 2 35). All 1:1, no
+`#[ignore]`, no waiver, no comparator/dump/tolerance change. The 28 approved
+second-ledger rows were not reopened. Every escalated row has a fresh
+one-line reason citing the exact Rust structure in the per-card notes.
+
 ## 3. Coverage on the 4,828 denominator
 
 | Layer | Entry W6 | Closed in W6 | After W6 | Percent |
 |---|---:|---:|---:|---:|
-| All in-scope | 2,673 | +36 after wave 1 (final pending) | 2,709 / 4,828 after wave 1 | 56.1% |
+| All in-scope | 2,673 | +71 (36 wave 1 + 35 wave 2) | 2,744 / 4,828 | 56.8% |
 
-Gate remains 4,346 (90%); shortfall after wave 1 is 1,637 blocks.
-Final coverage and the precise card-owned remainder are filled after wave 2.
+Gate remains 4,346 (90%); shortfall is **1,602 blocks**. Per-card remainder
+rows: T-0192 511, T-0193 670, T-0194 178, T-0195 594, T-0322 3, T-0323 38,
+T-0324 24, T-0325 20, T-0326 28 (ledgers include legacy re-counts and
+approved rows, so the authoritative shortfall is the 4,828-denominator number).
+No row is waived; host-gated CoreText/Metal/Oniguruma/native PNG/shm rows are
+precisely escalated.
 
 ## 4. Redefined-gate table
 
@@ -41,7 +59,17 @@ _PENDING authoritative parallel re-gate into fresh w6-final* dirs._
 
 ## 5. Guards
 
-_PENDING per-batch evidence._
+| Batch | Workspace | T-0300 | T-0302 | Examples |
+|---|---|---|---|---|
+| Wave 1 T-0193 | 2,722 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 T-0195/T-0322 | 2,749 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 T-0194/T-0326 | 2,750 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 T-0192/B2 | 2,752 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Final combined (central) | 2,752 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+
+All guards used snapshot + global lock + `nice -n 19 ionice -c 3` + fallback
+CARGO target dir; zcache-fs was never probed. Transient sibling build failures
+were waited out under the lock; no foreign process was killed.
 
 ## 6. New deviation requests
 
