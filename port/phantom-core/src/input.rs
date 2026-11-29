@@ -17,6 +17,7 @@
 //! Key encoding, triggers and bindings (A7). Mirrors upstream/src/input.zig.
 
 pub mod binding;
+pub mod binding_set;
 pub mod config;
 pub mod function_keys;
 pub mod key;

@@ -3,8 +3,8 @@
 // Upstream: src/input/Binding.zig @ c4b980bff796ec248a395241593779c5bfa08a29
 // Port date: 2026-11-28
 //! Faithful Rust translation of the trigger/flags/parser/action-parsing half of
-//! `src/input/Binding.zig` (T-0183). The `Set` trie and its 50 tests stay
-//! waived; see `notes/coverage/T-0183.md`. No public seam in `input.rs` was
+//! `src/input/Binding.zig` (T-0183, T-0195). The `Set` trie lives in the
+//! additive sibling module `binding_set.rs`; no public seam in `input.rs` was
 //! changed: this is an additive module with its own 1:1 tests.
 
 use crate::input::key::Key;
@@ -16,6 +16,7 @@ pub enum Error {
     InvalidAction,
     UnexpectedChain,
     UnexpectedSequence,
+    ValueRequired,
 }
 
 /// Upstream `Binding.Flags` (packed struct, bit 0 = consumed).
@@ -184,6 +185,26 @@ impl Trigger {
             return Err(Error::InvalidFormat);
         }
         Ok(result)
+    }
+}
+
+impl Trigger {
+    /// Upstream `Trigger.format`: modifiers in super/ctrl/alt/shift order,
+    /// then the physical name, unicode scalar or `catch_all`.
+    pub fn format(&self) -> String {
+        let mut out = String::new();
+        if self.mods.super_key() { out.push_str("super+"); }
+        if self.mods.ctrl() { out.push_str("ctrl+"); }
+        if self.mods.alt() { out.push_str("alt+"); }
+        if self.mods.shift() { out.push_str("shift+"); }
+        match self.key {
+            TriggerKey::Physical(k) => out.push_str(crate::input::key::NAMES[k as usize]),
+            TriggerKey::Unicode(cp) => {
+                if let Some(ch) = char::from_u32(cp) { out.push(ch); }
+            }
+            TriggerKey::CatchAll => out.push_str("catch_all"),
+        }
+        out
     }
 }
 
@@ -362,6 +383,22 @@ pub enum Action {
     GotoSplit(SplitFocusDirection),
     ResizeSplit(SplitResizeDirection, u16),
     Inspector(InspectorMode),
+    // Additive actions required by the default keybind table and the
+    // Config.zig keybind table tests (upstream Binding.zig field names).
+    GotoTab(usize),
+    LastTab,
+    PreviousTab,
+    NextTab,
+    ActivateKeyTable(String),
+    DeactivateKeyTable,
+    ReloadConfig,
+    OpenConfig(String),
+    ToggleFullscreen,
+    ToggleSplitZoom,
+    ToggleCommandPalette,
+    Quit,
+    CloseTab(String),
+    MoveTab(i16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,6 +581,20 @@ impl Action {
                 None => return Err(Error::InvalidFormat),
                 Some(p) => InspectorMode::parse(p)?,
             }),
+            "goto_tab" => Action::GotoTab(need_param()?.parse().map_err(|_| Error::InvalidFormat)?),
+            "last_tab" => { no_param()?; Action::LastTab }
+            "previous_tab" => { no_param()?; Action::PreviousTab }
+            "next_tab" => { no_param()?; Action::NextTab }
+            "deactivate_key_table" => { no_param()?; Action::DeactivateKeyTable }
+            "activate_key_table" => Action::ActivateKeyTable(need_param()?.to_string()),
+            "reload_config" => { no_param()?; Action::ReloadConfig }
+            "open_config" => Action::OpenConfig(param.unwrap_or("default").to_string()),
+            "toggle_fullscreen" => { no_param()?; Action::ToggleFullscreen }
+            "toggle_split_zoom" => { no_param()?; Action::ToggleSplitZoom }
+            "toggle_command_palette" => { no_param()?; Action::ToggleCommandPalette },
+            "quit" => { no_param()?; Action::Quit },
+            "close_tab" => Action::CloseTab(need_param()?.to_string()),
+            "move_tab" => Action::MoveTab(parse_int(need_param()?)?),
             "write_screen_file" => Action::WriteScreenFile(WriteScreen::parse(need_param()?)?),
             "write_scrollback_file" => Action::WriteScrollbackFile(WriteScreen::parse(need_param()?)?),
             "write_selection_file" => Action::WriteSelectionFile(WriteScreen::parse(need_param()?)?),
@@ -613,6 +664,20 @@ impl Action {
             Action::GotoSplit(v) => ("goto_split", Some(v.as_str().to_string())),
             Action::ResizeSplit(d, n) => ("resize_split", Some(format!("{},{}", d.as_str(), n))),
             Action::Inspector(v) => ("inspector", Some(v.as_str().to_string())),
+            Action::GotoTab(v) => ("goto_tab", Some(v.to_string())),
+            Action::LastTab => ("last_tab", None),
+            Action::PreviousTab => ("previous_tab", None),
+            Action::NextTab => ("next_tab", None),
+            Action::ActivateKeyTable(v) => ("activate_key_table", Some(v.clone())),
+            Action::DeactivateKeyTable => ("deactivate_key_table", None),
+            Action::ReloadConfig => ("reload_config", None),
+            Action::OpenConfig(v) => ("open_config", Some(v.clone())),
+            Action::ToggleFullscreen => ("toggle_fullscreen", None),
+            Action::ToggleSplitZoom => ("toggle_split_zoom", None),
+            Action::ToggleCommandPalette => ("toggle_command_palette", None),
+            Action::Quit => ("quit", None),
+            Action::CloseTab(v) => ("close_tab", Some(v.clone())),
+            Action::MoveTab(v) => ("move_tab", Some(v.to_string())),
         };
         match value { Some(v) => format!("{name}:{v}"), None => name.to_string() }
     }

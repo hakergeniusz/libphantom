@@ -19,6 +19,7 @@ pub mod formatter;
 pub mod formatter_file;
 pub mod io;
 pub mod key;
+pub mod keybinds;
 pub mod limit;
 pub mod path;
 pub mod repeatable_command;
