@@ -70,3 +70,11 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   blocked by fc_delete_chars consuming an extra cell. Uncounted, no waiver.
 - [DONE] W9 wave 1 total: 32 unique blocks (D 3 + C 1 + B 8 + A 20);
   real-tree workspace 3,071/0/46.
+
+## W9 wave 2 (partial)
+
+- [DONE] W9 wave 2 lane D: 0 new blocks; infeasible inside owned crates.
+  554 T-0195 rows remain, all classified in notes/coverage/T-0195.md
+  sections 18.2/18.4: 55 host-gated (PENDING-SUPERVISOR class REQUEST),
+  49 cross-crate with ordered unblock plans and exact owners, 446 vt-side
+  other lanes, 1 sprite PNG. T-0322 3 rows staged. Guards green 3,079/0/46.
