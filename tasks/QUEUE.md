@@ -31,3 +31,12 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   closed; exact diff in tasks/REPORT-W8.md section 2.
 - [DONE] W8-S2a/S2b and secondary waves: 24 + 8 + 74 blocks; guards green.
 - [DONE] W8 worktree clean at each phase end; no push, no remote.
+
+## W8 close (W9 entry)
+
+- [DONE] W8 authoritative gate: w8-final / w8-final-verify = 2,858/1,176,
+  0 self-consistency changes, 268 sha closures vs W7, 0 regressions,
+  duplicate 38783e44 named. Evidence: tasks/REPORT-W8.md section 8.
+- [DONE] W8 total 117 unique blocks; coverage 3,027/4,828 = 62.7%; shortfall
+  1,319; host-gated class staged (84 rows) as a re-scope REQUEST.
+- [DONE] W9 prompt seeded; four lanes launched in wave 1.
