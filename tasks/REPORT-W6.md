@@ -120,12 +120,12 @@ it: 0 regressions, 67 closures against W5.
 
 Both dirs used the same rebuilt binary and the same driver; the second is a
 fresh full-corpus run with `--no-resume`, not a reload of the first. Citation
-shas were re-verified with `git rev-parse --short` at citation time. Final
-HEAD after this report commit is `1fdae6c`; at the time the lineage data was
-written the HEAD was `905e056`. W5 countersigned `3655ca4`, W6 prompt
-`dfa55db`, wave 1 `3ab6ed2`, wave 2 / first gate snapshot `22772f0`. (A
-`22772f6` spelling seen in session messages was wrong; the real commit is
-`22772f0`.)
+shas were re-verified with `git rev-parse --short` at citation time: HEAD at
+the gate audit was `905e056` (each later documentation commit moves HEAD; read
+`git rev-parse --short HEAD` again at countersign time), W5 countersigned
+`3655ca4`, W6 prompt `dfa55db`, wave 1 `3ab6ed2`, wave 2 / first gate snapshot
+`22772f0`. (A `22772f6` spelling seen in session messages was wrong; the real
+commit is `22772f0`.)
 
 **Self-consistency:** `w6-final` vs `w6-final-verify` agree on all 4,034 rows;
 0 classification changes by `(sha, path)` and 0 by sha256. No path-only
