@@ -132,7 +132,47 @@ fallback CARGO target dir; zcache-fs never probed.
 
 ## 8. Redefined-gate table
 
-_PENDING fresh w8-final* parallel runs._
+Filled from fresh authoritative parallel runs into `/var/cache/zstd5/w8-final`
+and `/var/cache/zstd5/w8-final-verify` with
+`tools/full-core-fuzz-parallel.py --workers 4 --no-resume --timeout 600`.
+No comparator, dump record, reason bucket or tolerance was changed.
+
+| Metric | W7 authoritative | W8 authoritative (`w8-final`) | Delta |
+|---|---:|---:|---:|
+| Rows | 4,034 | 4,034 | 0 |
+| Identical | 2,590 | 2,858 | +268 |
+| Diff | 1,444 | 1,176 | -268 |
+| Diff rows (unique sha256) | 1,444 (1,443) | **1,176 (1,175)** | -268 (-268) |
+| Harness errors / timeouts | 0 | 0 | 0 |
+| Rust `todo!()` panics | 0 | 0 | 0 |
+| Regressions from identical (sha-based) | - | 0 | - |
+| New diff rows vs W7 | - | 0 | - |
+| Unexplained diffs | 0 | 0 | 0 |
+
+Reason histogram: CURSOR 380; GRID_CELLS 955; KITTY 488; SCROLLBACK_LEN 309;
+STYLE_RUNS 674; WIDTH_RECORDS 94. Attribution is on **1,175 unique sha256
+values**: T-0322 829 + T-0324 230 + T-0323 111 + oracle-limited 5 = 1,175,
+accounting for **1,176 diff rows**. The extra row is the duplicate-sha input
+`38783e44f2b157f68f562256d639f0973aca6333d81f3d7cfabd57d12f29d6fd`, present
+as both `osc-cmin/04-osc52-large-payload` and
+`osc-initial/04-osc52-large-payload`.
+
+### Standing audit
+
+| Results dir | Snapshot (UTC) | HEAD at snapshot (`git rev-parse --short`) | `phantom-full-dump` mtime (CET) | Summary |
+|---|---|---|---|---|
+| `w8-final` | 20261129T191514Z | `b50b01a` | 2026-11-29 20:15:14.015214849 | 2,858 / 1,176 |
+| `w8-final-verify` | 20261129T193333Z | `e13688e` | 2026-11-29 20:15:14.015214849 | 2,858 / 1,176 |
+
+Both dirs used the same rebuilt binary; the second is a fresh full-corpus
+`--no-resume` run. Citation shas re-verified with `git rev-parse --short` at
+citation time: HEAD `db0331d`, W7 countersigned `c0b1fab`, W8 prompt
+`8c2b37f`, gate snapshots `b50b01a` / `e13688e`. A later commit moves HEAD;
+re-read `git rev-parse --short HEAD` at verification time.
+
+**Self-consistency:** `w8-final` vs `w8-final-verify` agree on all 4,034 rows;
+0 classification changes by `(sha, path)` and 0 by sha256. Both report 1,176
+diff rows / 1,175 unique shas and 0 unattributed diffs.
 
 ## 9. PENDING-SUPERVISOR (autonomous staging)
 
@@ -168,4 +208,18 @@ remain approved and untouched.
 
 ## 10. Verdict / feasibility
 
-_PENDING. STOP for supervisor countersign._
+**Redefined parity gate: PASS.** 268 sha-based closures against W7, 0
+regressions, 0 unexplained diffs, 0 harness/todo errors; all residual diffs
+are attributed to queued cards or the oracle-limited class.
+
+**Supervisor 200-block target: NOT MET.** W8 closed 117 unique blocks (58.5%).
+S1 and S2 landed; secondary rows were exhausted without padding. Remaining
+rows need other lanes' seams, allocator fault points, cross-page scroll
+regions, full snapshot records, or are in the host-gated class REQUEST.
+
+**90% coverage gate: NOT MET.** Coverage is 3,027 / 4,828 = 62.7%, 1,319
+blocks short of 4,346. No push, no new self-approved deviation, no waivers.
+
+Autonomy grant in `tasks/PROMPT-W8.md` is in force: continue W9+ porting waves
+in priority order until 90% coverage or full row classification. W8 phase
+state is countersign-ready; work continues in the next phase.
