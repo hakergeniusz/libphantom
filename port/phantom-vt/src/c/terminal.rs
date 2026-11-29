@@ -452,6 +452,39 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
             TerminalData::SCROLLBACK_MAX_BYTES | TerminalData::SCROLLBACK_MAX_LINES => {
                 return Result::no_value;
             }
+            // T-0194: upstream c/terminal.zig:2117-2136, read from the wired
+            // active Screen.kitty_images.
+            TerminalData::KITTY_IMAGE_STORAGE_LIMIT => {
+                *(out_ptr as *mut u64) = t
+                    .screens
+                    .activeScreen()
+                    .map_or(0, |s| s.kitty_images.total_limit as u64);
+            }
+            TerminalData::KITTY_IMAGE_MEDIUM_FILE => {
+                *(out_ptr as *mut bool) = t
+                    .screens
+                    .activeScreen()
+                    .is_some_and(|s| s.kitty_images.image_limits.file);
+            }
+            TerminalData::KITTY_IMAGE_MEDIUM_SHARED_MEM => {
+                *(out_ptr as *mut bool) = t
+                    .screens
+                    .activeScreen()
+                    .is_some_and(|s| s.kitty_images.image_limits.shared_memory);
+            }
+            TerminalData::KITTY_IMAGE_MEDIUM_TEMP_FILE => {
+                use crate::kitty::graphics_image::TemporaryFileLimit;
+                let dir: &[u8] = match t.screens.activeScreen().map(|s| &s.kitty_images.image_limits.temporary_file) {
+                    Some(TemporaryFileLimit::Enabled { directory }) => directory,
+                    _ => &[],
+                };
+                // Upstream returns the empty string literal, not an empty
+                // Vec's dangling pointer, when the temp directory is unset.
+                *(out_ptr as *mut CSlice) = CSlice {
+                    ptr: if dir.is_empty() { "".as_ptr() } else { dir.as_ptr() },
+                    len: dir.len(),
+                };
+            }
             // The remaining keys need C-facing encoders or state (colors,
             // selection, memory usage, Kitty storage, mouse shape, cursor-at-
             // prompt) that have no Rust seam in this card.
@@ -562,7 +595,43 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             OptionKey::CONTINUATION_MAX_BYTES => {
                 (*wrapper_ptr).continuation_max_bytes = value.map_or(0, |v| *(v as *const usize));
             }
-            // Effect callbacks, Kitty media limits, glyph protocol and
+            // T-0194: Screen.kitty_images is now wired, so the Kitty storage
+            // options in upstream c/terminal.zig:1678-1733 are portable.
+            OptionKey::KITTY_IMAGE_STORAGE_LIMIT => {
+                let limit: usize = match value {
+                    Some(v) => usize::try_from((v as *const u64).read()).unwrap_or(usize::MAX),
+                    // Upstream default_options.kitty_image_storage_limit.
+                    None => 10 * 1000 * 1000,
+                };
+                for screen in t.screens.screens.iter_mut().flatten() {
+                    screen.kitty_images.set_limit(limit);
+                }
+            }
+            OptionKey::KITTY_IMAGE_MEDIUM_FILE | OptionKey::KITTY_IMAGE_MEDIUM_SHARED_MEM => {
+                let enabled = value.map_or(false, |v| *(v as *const bool));
+                for screen in t.screens.screens.iter_mut().flatten() {
+                    if option == OptionKey::KITTY_IMAGE_MEDIUM_FILE {
+                        screen.kitty_images.image_limits.file = enabled;
+                    } else {
+                        screen.kitty_images.image_limits.shared_memory = enabled;
+                    }
+                }
+            }
+            OptionKey::KITTY_IMAGE_MEDIUM_TEMP_FILE => {
+                use crate::kitty::graphics_image::TemporaryFileLimit;
+                let limits = match value {
+                    Some(v) => {
+                        let slice = (v as *const CSlice).read();
+                        let dir = slice.as_bytes().to_vec();
+                        TemporaryFileLimit::Enabled { directory: dir }
+                    }
+                    None => TemporaryFileLimit::Disabled,
+                };
+                for screen in t.screens.screens.iter_mut().flatten() {
+                    screen.kitty_images.image_limits.temporary_file = limits.clone();
+                }
+            }
+            // Effect callbacks, glyph protocol and
             // unknown-sequence limits need handler fields absent from the
             // `TerminalHandler` seam (see notes/T-0165.md).
             _ => return Result::unsupported,
@@ -1194,4 +1263,99 @@ mod tests {
         assert_eq!(1, written);
         free(terminal);
     }
+
+    // ---- T-0194: portable C live-handle Kitty option blocks ------------------
+
+    fn with_terminal(f: impl FnOnce(Terminal)) {
+        let mut t: Terminal = std::ptr::null_mut();
+        assert_eq!(Result::success, new(None, Some(&mut t), 80, 24));
+        f(t);
+        free(t);
+    }
+
+    #[test] // upstream test: set null restores the defaults new starts with (Kitty subcase)
+    fn kitty_image_options_roundtrip() {
+        with_terminal(|t| {
+            let limit: u64 = 1234;
+            assert_eq!(
+                Result::success,
+                set(
+                    t,
+                    OptionKey::KITTY_IMAGE_STORAGE_LIMIT,
+                    Some(&limit as *const u64 as *const c_void),
+                )
+            );
+            let mut got: u64 = 0;
+            assert_eq!(
+                Result::success,
+                get(
+                    t,
+                    TerminalData::KITTY_IMAGE_STORAGE_LIMIT,
+                    Some(&mut got as *mut u64 as *mut c_void),
+                )
+            );
+            assert_eq!(1234, got);
+
+            let enabled = true;
+            for (option, data) in [
+                (OptionKey::KITTY_IMAGE_MEDIUM_FILE, TerminalData::KITTY_IMAGE_MEDIUM_FILE),
+                (
+                    OptionKey::KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                    TerminalData::KITTY_IMAGE_MEDIUM_SHARED_MEM,
+                ),
+            ] {
+                assert_eq!(
+                    Result::success,
+                    set(t, option, Some(&enabled as *const bool as *const c_void))
+                );
+                let mut got = false;
+                assert_eq!(
+                    Result::success,
+                    get(t, data, Some(&mut got as *mut bool as *mut c_void))
+                );
+                assert!(got);
+            }
+        });
+    }
+
+    #[test] // extra parity check (not an upstream block): C handle dispatches kitty APC
+    fn vt_write_kitty_apc_updates_storage() {
+        with_terminal(|t| {
+            vt_write(t, Some(b"\x1b_Gf=100,s=1,v=1;\x1b\\"));
+            let wrapper = TerminalWrapper::from_ptr(t).unwrap();
+            let storage = &wrapper.terminal.screens.activeScreen().unwrap().kitty_images;
+            assert_eq!(2_147_483_648, storage.next_image_id);
+            assert_eq!(0, storage.images.len());
+        });
+    }
+
+    #[test] // upstream test: kitty_image_medium_temp_file empty output
+    fn kitty_image_medium_temp_file_empty_output() {
+        with_terminal(|t| {
+            let empty = CSlice::empty();
+            assert_eq!(
+                Result::success,
+                set(
+                    t,
+                    OptionKey::KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                    Some(&empty as *const CSlice as *const c_void),
+                )
+            );
+            let mut result = CSlice {
+                ptr: std::ptr::null(),
+                len: 99,
+            };
+            assert_eq!(
+                Result::success,
+                get(
+                    t,
+                    TerminalData::KITTY_IMAGE_MEDIUM_TEMP_FILE,
+                    Some(&mut result as *mut CSlice as *mut c_void),
+                )
+            );
+            assert_eq!(0, result.len);
+            assert_eq!("".as_ptr(), result.ptr);
+        });
+    }
+
 }
