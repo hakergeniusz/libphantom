@@ -683,7 +683,21 @@ pub struct CellRef {
     pub col_idx: CellCountInt,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl CellRef {
+    /// Upstream `PageList.Cell.screenPoint` (PageList.zig:6625): walk the
+    /// node list and add the row offset of every page before this one. D2:
+    /// stable page indices replace the upstream linked-list pointers.
+    pub fn screenPoint(&self, list: &PageList) -> Coordinate {
+        let absolute: usize = list.pages[..self.node.min(list.pages.len())]
+            .iter()
+            .map(|p| p.size.rows as usize)
+            .sum::<usize>()
+            .saturating_add(self.row);
+        Coordinate { x: self.col_idx, y: absolute as u32 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Scrollbar {
     pub total: usize,
     pub offset: usize,
@@ -713,6 +727,12 @@ pub enum Scroll {
     Down(usize),
     To(Pin),
     ToViewport(ViewportRange),
+    /// Upstream `.top`: pin the viewport to the first scrollback row.
+    Top,
+    /// Upstream `.active`: pin the viewport to the active area.
+    Active,
+    /// Upstream `.row = n`: absolute screen row.
+    ToRow(u32),
 }
 
 #[derive(Debug)]
@@ -797,7 +817,13 @@ pub struct Resize {
 fn initial_capacity(cols: CellCountInt) -> Capacity {
     match layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(cols) }) {
         Ok(cap) => thin_capacity(cap),
-        Err(_) => thin_capacity(layout::STD_CAPACITY),
+        // Upstream falls back to a non-standard page whose column count is
+        // the requested one; only the metadata capacities stay standard.
+        Err(_) => Capacity {
+            cols,
+            rows: layout::STD_CAPACITY.rows,
+            ..Default::default()
+        },
     }
 }
 
@@ -810,22 +836,58 @@ impl PageList {
         }
         let capacity = initial_capacity(opts.cols);
         let page_size = layout::layout(full_capacity(capacity)).total_size;
-        let page = Page {
-            size: Size { rows: opts.rows, cols: opts.cols },
-            capacity,
-            rows: vec![Row(0); opts.rows as usize],
-            ..Default::default()
+        // Upstream `initPages` (PageList.zig:672): rows that exceed one
+        // standard page are split across consecutive pages. D2 uses owned
+        // `Vec`s instead of the upstream page pool.
+        let rows_per_page = capacity.rows.max(1) as usize;
+        let mut pages = Vec::new();
+        let mut remaining = opts.rows as usize;
+        while remaining > 0 {
+            let rows = remaining.min(rows_per_page) as CellCountInt;
+            pages.push(Page {
+                size: Size { rows, cols: opts.cols },
+                capacity,
+                rows: vec![Row(0); rows as usize],
+                cells: vec![Cell(0); rows as usize * opts.cols as usize],
+                ..Default::default()
+            });
+            remaining -= rows as usize;
+        }
+        if pages.is_empty() {
+            pages.push(Page {
+                size: Size { rows: 0, cols: opts.cols },
+                capacity,
+                ..Default::default()
+            });
+        }
+        let mut pool = pool::PageListModel::init(opts.cols, pages[0].size.rows);
+        pool.nodes.clear();
+        for (i, page) in pages.iter().enumerate() {
+            pool.nodes.push(pool::Node {
+                cols: page.size.cols,
+                rows: page.size.rows,
+                serial: i as u64,
+            });
+        }
+        pool.page_serial = pages.len() as u64;
+        let limits = limits::Limits::from_explicit(opts.max_size, opts.max_lines);
+        let viewport_pin = Pin {
+            node: pages.len() - 1,
+            y: 0,
+            x: 0,
+            serial: pool.nodes.last().map_or(0, |n| n.serial),
+            garbage: false,
         };
         Ok(PageList {
-            pages: vec![page],
+            pages,
             opts,
             pins: Vec::new(),
-            pool: pool::PageListModel::init(opts.cols, opts.rows),
+            pool,
             page_serial: 1,
             page_serial_epoch: 0,
             page_size,
-            viewport_pin: Pin { node: 0, y: 0, x: 0, serial: 1, garbage: false },
-            limits: limits::Limits::from_explicit(opts.max_size, opts.max_lines),
+            viewport_pin,
+            limits,
             total_rows: opts.rows as usize,
             ..Default::default()
         })
@@ -851,6 +913,7 @@ impl PageList {
             size: Size { rows: self.opts.rows, cols: self.opts.cols },
             capacity: Capacity { cols: self.opts.cols, rows: self.opts.rows, ..Default::default() },
             rows: vec![Row(0); self.opts.rows as usize],
+            cells: vec![Cell(0); self.opts.rows as usize * self.opts.cols as usize],
             ..Default::default()
         });
         self.total_rows = self.opts.rows as usize;
@@ -875,31 +938,181 @@ impl PageList {
         Ok(())
     }
 
-    /// Upstream `PageList.scroll`: move the viewport pin. With no viewport
-    /// field in the seam, scroll is reflected by the tracked pins only.
-    pub fn scroll(&mut self, behavior: Scroll) {
-        let delta: isize = match behavior {
-            Scroll::Up(n) => -(n as isize),
-            Scroll::Down(n) => n as isize,
-            Scroll::To(p) => {
-                self.viewport = Viewport::Pin;
-                self.viewport_pin = p;
-                if let Some(first) = self.pins.first_mut() {
-                    *first = p;
+    /// Upstream `PageList.pinIsActive` (PageList.zig:6558): a pin is in the
+    /// active area when its absolute row is at or past the active top.
+    fn pin_is_active(&self, p: Pin) -> bool {
+        let absolute: usize = self.pages[..p.node.min(self.pages.len())]
+            .iter()
+            .map(|page| page.size.rows as usize)
+            .sum::<usize>()
+            .saturating_add(p.y as usize);
+        absolute >= self.total_rows.saturating_sub(self.opts.rows as usize)
+    }
+
+    /// Upstream `PageList.pinIsTop`.
+    fn pin_is_top(&self, p: Pin) -> bool {
+        p.node == 0 && p.y == 0
+    }
+
+    /// Upstream `PageList.viewportRowOffset` (PageList.zig:4113).
+    fn viewport_row_offset(&mut self) -> usize {
+        match self.viewport {
+            Viewport::Top => 0,
+            Viewport::Active => self.total_rows.saturating_sub(self.opts.rows as usize),
+            Viewport::Pin => {
+                if let Some(cached) = self.viewport_pin_row_offset {
+                    return cached;
                 }
-                return;
+                let mut offset = 0usize;
+                for (i, page) in self.pages.iter().enumerate().rev() {
+                    offset += page.size.rows as usize;
+                    if i == self.viewport_pin.node {
+                        offset = offset.saturating_sub(self.viewport_pin.y as usize);
+                        let top = self.total_rows.saturating_sub(offset);
+                        self.viewport_pin_row_offset = Some(top);
+                        return top;
+                    }
+                }
+                0
             }
-            Scroll::ToViewport(_) => return,
-        };
-        for pin in self.pins.iter_mut() {
-            let y = pin.y as isize + delta;
-            pin.y = y.max(0) as CellCountInt;
         }
     }
 
+    /// Upstream `PageList.scroll` (PageList.zig:3508), including the
+    /// no-scrollback short circuit and the active/top/pin transitions.
+    pub fn scroll(&mut self, behavior: Scroll) {
+        if self.opts.max_size == Some(0) {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        match behavior {
+            Scroll::Active => self.viewport = Viewport::Active,
+            Scroll::Top => self.viewport = Viewport::Top,
+            Scroll::To(p) => {
+                if self.pin_is_active(p) {
+                    self.viewport = Viewport::Active;
+                    return;
+                }
+                if self.pin_is_top(p) {
+                    self.viewport = Viewport::Top;
+                    return;
+                }
+                self.viewport_pin = p;
+                self.viewport = Viewport::Pin;
+                self.viewport_pin_row_offset = None;
+            }
+            Scroll::ToRow(n) => self.scroll_to_row(n as usize),
+            Scroll::Up(n) => self.scroll_delta(-(n.min(isize::MAX as usize) as isize)),
+            Scroll::Down(n) => self.scroll_delta(n.min(isize::MAX as usize) as isize),
+            Scroll::ToViewport(_) => {}
+        }
+    }
+
+    /// Upstream `PageList.scroll(.row)` slow path.
+    fn scroll_to_row(&mut self, n: usize) {
+        if n == 0 {
+            self.viewport = Viewport::Top;
+            return;
+        }
+        let active_top = self.total_rows.saturating_sub(self.opts.rows as usize);
+        if n >= active_top {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        if let (Viewport::Pin, Some(cached)) = (self.viewport, self.viewport_pin_row_offset) {
+            let delta = n as isize - cached as isize;
+            // scroll_delta advances the cached offset by delta; do not
+            // overwrite it with n first or the shift is applied twice.
+            self.scroll_delta(delta);
+            return;
+        }
+        self.viewport_pin_row_offset = Some(n);
+        self.viewport = Viewport::Pin;
+        let mut remaining = n;
+        for (i, page) in self.pages.iter().enumerate() {
+            let rows = page.size.rows as usize;
+            if remaining < rows {
+                self.viewport_pin = Pin {
+                    node: i,
+                    y: remaining as CellCountInt,
+                    x: 0,
+                    serial: self.pool.nodes.get(i).map_or(0, |node| node.serial),
+                    garbage: false,
+                };
+                return;
+            }
+            remaining -= rows;
+        }
+        self.viewport = Viewport::Active;
+    }
+
+    /// Upstream `PageList.scroll(.delta_row)` fast and slow paths.
+    fn scroll_delta(&mut self, n: isize) {
+        if n == 0 { return; }
+        let amount = n.unsigned_abs();
+        let top = self.topLeft(PointTag::Viewport);
+        if self.viewport == Viewport::Pin {
+            let (pin, cache_delta) = if n < 0 {
+                match self.viewport_pin.up_overflow(amount, &self.pool) {
+                    pool::Overflow::Offset(pin) => (pin, -(amount as isize)),
+                    pool::Overflow::Overflow { end, .. } => {
+                        self.viewport = Viewport::Top;
+                        self.viewport_pin_row_offset = None;
+                        let _ = end;
+                        return;
+                    }
+                }
+            } else {
+                match self.viewport_pin.down_overflow(amount, &self.pool) {
+                    pool::Overflow::Offset(pin) => (pin, amount as isize),
+                    pool::Overflow::Overflow { .. } => {
+                        self.viewport = Viewport::Active;
+                        self.viewport_pin_row_offset = None;
+                        return;
+                    }
+                }
+            };
+            if self.pin_is_active(pin) {
+                self.viewport = Viewport::Active;
+                return;
+            }
+            if self.pin_is_top(pin) {
+                self.viewport = Viewport::Top;
+                return;
+            }
+            self.viewport_pin = Pin { serial: self.pool.nodes[pin.node].serial, ..pin };
+            self.viewport = Viewport::Pin;
+            if let Some(cached) = self.viewport_pin_row_offset.as_mut() {
+                *cached = (*cached as isize + cache_delta).max(0) as usize;
+            }
+            return;
+        }
+        let pin = if n < 0 {
+            match top.up_overflow(amount, &self.pool) {
+                pool::Overflow::Offset(pin) => pin,
+                pool::Overflow::Overflow { end, .. } => end,
+            }
+        } else {
+            match top.down_overflow(amount, &self.pool) {
+                pool::Overflow::Offset(pin) => pin,
+                pool::Overflow::Overflow { end, .. } => end,
+            }
+        };
+        if self.pin_is_active(pin) {
+            self.viewport = Viewport::Active;
+            return;
+        }
+        if self.pin_is_top(pin) {
+            self.viewport = Viewport::Top;
+            return;
+        }
+        self.viewport_pin = Pin { serial: self.pool.nodes[pin.node].serial, ..pin };
+        self.viewport = Viewport::Pin;
+        self.viewport_pin_row_offset = None;
+    }
+
     /// Upstream `PageList.scrollbar` (PageList.zig:4081): total rows, viewport
-    /// offset and viewport size. The offset is derived from the first tracked
-    /// pin when one exists.
+    /// offset and viewport size. With no scrollback the scrollbar is hidden.
     /// Upstream PageList.grow (PageList.zig:4222): expose one more row,
     /// allocating a new page when the last one has no spare capacity.
     /// Returns the new page index when a page was added, as upstream returns
@@ -908,6 +1121,13 @@ impl PageList {
         let last = self.pages.len() - 1;
         if self.pages[last].size.rows < self.pages[last].capacity.rows {
             self.pages[last].size.rows += 1;
+            // Upstream grows the resident node into already-allocated page
+            // capacity; D2 Vec storage exposes the new row/cell explicitly.
+            self.pages[last].rows.push(Row(0));
+            let cols = self.pages[last].size.cols as usize;
+            self.pages[last].cells.extend(vec![Cell(0); cols]);
+            // Keep the pool node extent in sync for pin overflow arithmetic.
+            self.pool.nodes[last].rows = self.pages[last].size.rows;
             self.total_rows += 1;
             return None;
         }
@@ -916,7 +1136,10 @@ impl PageList {
         page.capacity = cap;
         page.size.rows = 1;
         self.pages.push(page);
-        self.pool.create_page(self.opts.cols, self.opts.rows);
+        // Upstream allocates a one-row node on the slow path; pin overflow
+        // arithmetic reads node rows, so the pool must agree with the page.
+        self.pool.create_page(self.opts.cols, 1);
+        self.page_serial = self.pool.page_serial;
         self.total_rows += 1;
         Some(self.pages.len() - 1)
     }
@@ -926,11 +1149,97 @@ impl PageList {
         for _ in 0..n { let _ = self.grow(); }
     }
 
+    /// Direct pin tracking for the upstream test form `trackPin(.{ .node,
+    /// .y, .x })`; the public screen-coordinate `trackPin` stays unchanged.
+    pub fn trackPinNode(&mut self, node: usize, y: CellCountInt, x: CellCountInt) -> Pin {
+        let pin = Pin {
+            node,
+            y,
+            x,
+            serial: self.pool.nodes.get(node).map_or(0, |n| n.serial),
+            garbage: false,
+        };
+        self.pins.push(pin);
+        pin
+    }
+
+    /// Upstream `PageList.split` (PageList.zig:3951). A page that has only
+    /// one row, or a split at row zero, is a no-op/error as upstream. D2:
+    /// linked-list insertion becomes `Vec::insert` and managed-memory
+    /// references stay at stable cell indices.
+    pub fn split(&mut self, p: Pin) -> Result<(), AllocError> {
+        let node = p.node;
+        if node >= self.pages.len() {
+            return Err(AllocError::OutOfMemory);
+        }
+        let rows = self.pages[node].size.rows as usize;
+        if rows <= 1 {
+            return Err(AllocError::OutOfMemory);
+        }
+        if p.y == 0 {
+            return Ok(());
+        }
+        let y_start = p.y as usize;
+        let y_end = rows;
+        let cap = self.pages[node].capacity;
+        let mut target = Page {
+            size: Size { rows: (y_end - y_start) as CellCountInt, cols: cap.cols },
+            capacity: cap,
+            rows: vec![Row(0); y_end - y_start],
+            cells: vec![Cell(0); (y_end - y_start) * cap.cols as usize],
+            ..Default::default()
+        };
+        target.cloneFrom(&self.pages[node], y_start, y_end).map_err(|_| AllocError::OutOfMemory)?;
+        // Upstream creates the target node first, then invalidates the
+        // source generation before retiring its rows into reusable capacity.
+        let target_serial = self.pool.page_serial;
+        self.pool.page_serial = self.pool.page_serial.wrapping_add(1);
+        let _source_serial = self.pool.invalidate_node_layout(node);
+        for tracked in self.pins.iter_mut() {
+            if tracked.node == node && tracked.y >= p.y {
+                tracked.node = node + 1;
+                tracked.y -= p.y;
+                tracked.serial = target_serial;
+            }
+        }
+        if self.viewport_pin.node == node && self.viewport_pin.y >= p.y {
+            self.viewport_pin.node = node + 1;
+            self.viewport_pin.y -= p.y;
+            self.viewport_pin_row_offset = None;
+        }
+        for y in y_start..y_end {
+            self.pages[node].resetRow(y);
+        }
+        self.pages[node].size.rows = y_start as CellCountInt;
+        self.pages.insert(node + 1, target);
+        self.pool.nodes.insert(node + 1, pool::Node {
+            cols: cap.cols,
+            rows: (y_end - y_start) as CellCountInt,
+            serial: target_serial,
+        });
+        self.page_serial = self.pool.page_serial;
+        self.viewport_pin.serial = self.pool.nodes
+            .get(self.viewport_pin.node)
+            .map_or(self.viewport_pin.serial, |n| n.serial);
+        Ok(())
+    }
+
     /// Upstream PageList.getTopLeft (PageList.zig:7537) for the point tags
     /// used by pointFromPin.
     fn topLeft(&self, tag: PointTag) -> Pin {
         let mut remaining = match tag {
-            PointTag::Active | PointTag::Viewport => self.total_rows.saturating_sub(self.opts.rows as usize),
+            PointTag::Active => self.total_rows.saturating_sub(self.opts.rows as usize),
+            PointTag::Viewport => match self.viewport {
+                Viewport::Top => 0,
+                Viewport::Active => self.total_rows.saturating_sub(self.opts.rows as usize),
+                Viewport::Pin => {
+                    self.pages[..self.viewport_pin.node.min(self.pages.len())]
+                        .iter()
+                        .map(|page| page.size.rows as usize)
+                        .sum::<usize>()
+                        .saturating_add(self.viewport_pin.y as usize)
+                }
+            },
             PointTag::Screen | PointTag::History => 0,
         };
         for (i, page) in self.pages.iter().enumerate() {
@@ -979,10 +1288,34 @@ impl PageList {
     }
 
     pub fn scrollbar(&self) -> Scrollbar {
-        let total: usize = self.pages.iter().map(|p| p.size.rows as usize).sum();
         let size = self.opts.rows as usize;
-        let offset = self.pins.first().map_or(0, |p| p.y as usize).min(total);
-        Scrollbar { total, offset, size }
+        if self.opts.max_size == Some(0) {
+            return Scrollbar { total: size, offset: 0, size };
+        }
+        Scrollbar {
+            total: self.totalRows(),
+            offset: self.viewport_row_offset_cloned(),
+            size,
+        }
+    }
+
+    /// Immutable form of `viewport_row_offset` for `scrollbar`.
+    fn viewport_row_offset_cloned(&self) -> usize {
+        match self.viewport {
+            Viewport::Top => 0,
+            Viewport::Active => self.totalRows().saturating_sub(self.opts.rows as usize),
+            Viewport::Pin => {
+                if let Some(cached) = self.viewport_pin_row_offset { return cached; }
+                let mut offset = 0usize;
+                for (i, page) in self.pages.iter().enumerate().rev() {
+                    offset += page.size.rows as usize;
+                    if i == self.viewport_pin.node {
+                        return self.totalRows().saturating_sub(offset.saturating_sub(self.viewport_pin.y as usize));
+                    }
+                }
+                0
+            }
+        }
     }
 
     /// Upstream `PageList.trackPin`: resolve a screen coordinate to a node and
@@ -1059,10 +1392,33 @@ impl PageList {
         let coord = pt.coord();
         let active = self.pages.len().saturating_sub(1);
         let (node, y) = match pt {
-            Point::Active(_) => (active, coord.y as usize),
+            Point::Active(_) => {
+                // Upstream offsets Active coordinates from the top of the
+                // active area, which may be inside the last page when its
+                // size grew past the viewport height.
+                let offset = self.total_rows.saturating_sub(self.opts.rows as usize);
+                let mut remaining = offset.saturating_add(coord.y as usize);
+                let mut node = 0usize;
+                while node < self.pages.len() {
+                    let rows = self.pages[node].size.rows as usize;
+                    if remaining < rows { break; }
+                    remaining -= rows;
+                    node += 1;
+                }
+                (node.min(active), remaining)
+            }
             Point::Viewport(_) => {
-                let offset = self.scrollbar().offset;
-                (active, offset.saturating_add(coord.y as usize))
+                // Upstream Viewport coordinates start at the current viewport
+                // row, which is an absolute row in the scrollback.
+                let mut remaining = self.viewport_row_offset_cloned().saturating_add(coord.y as usize);
+                let mut node = 0usize;
+                while node < self.pages.len() {
+                    let rows = self.pages[node].size.rows as usize;
+                    if remaining < rows { break; }
+                    remaining -= rows;
+                    node += 1;
+                }
+                (node.min(active), remaining)
             }
             Point::Screen(_) => {
                 let mut remaining = coord.y as usize;
@@ -1522,6 +1878,237 @@ impl Page {
         }
         self.rows[dst_y].0 = meta;
         Ok(())
+    }
+}
+
+
+// ---- W7 lane B: PageList iterator translations (D2: Vec indices) ----
+
+/// Upstream PageList.Direction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    RightDown,
+    LeftUp,
+}
+
+/// Upstream PageIterator.Chunk: a contiguous row range inside one page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageChunk {
+    pub node: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl PageList {
+    /// Resolve an upstream point tag to absolute row bounds (start, end)
+    /// inclusive, expressed as (node, row) pairs.
+    fn region_bounds(&self, tag: PointTag) -> Option<((usize, usize), (usize, usize))> {
+        if self.pages.is_empty() { return None; }
+        let last = self.pages.len() - 1;
+        match tag {
+            PointTag::Screen => Some(((0, 0), (last, self.pages[last].size.rows as usize - 1))),
+            PointTag::Active => {
+                let tl = self.topLeft(PointTag::Active);
+                Some(((tl.node, tl.y as usize), (last, self.pages[last].size.rows as usize - 1)))
+            }
+            PointTag::Viewport => {
+                let tl = self.topLeft(PointTag::Viewport);
+                let mut bottom = tl;
+                for _ in 1..self.opts.rows {
+                    match bottom.down(1, &self.pool) {
+                        Some(p) => bottom = p,
+                        None => break,
+                    }
+                }
+                Some(((tl.node, tl.y as usize), (bottom.node, bottom.y as usize)))
+            }
+            PointTag::History => {
+                let tl = self.topLeft(PointTag::Active);
+                if tl.node == 0 && tl.y == 0 { return None; }
+                let (end_node, end_y) = if tl.y > 0 {
+                    (tl.node, tl.y as usize - 1)
+                } else {
+                    (tl.node - 1, self.pages[tl.node - 1].size.rows as usize - 1)
+                };
+                Some(((0, 0), (end_node, end_y)))
+            }
+        }
+    }
+
+    /// Upstream PageList.pageIterator as a Vec of chunks.
+    pub fn page_chunks(&self, direction: Direction, tag: PointTag) -> Vec<PageChunk> {
+        let Some(((start_node, start_y), (end_node, end_y))) = self.region_bounds(tag) else {
+            return Vec::new();
+        };
+        let mut chunks = Vec::new();
+        for node in start_node..=end_node {
+            let start = if node == start_node { start_y } else { 0 };
+            let end = if node == end_node { end_y + 1 } else { self.pages[node].size.rows as usize };
+            if end > start {
+                chunks.push(PageChunk { node, start, end });
+            }
+        }
+        if direction == Direction::LeftUp {
+            chunks.reverse();
+        }
+        chunks
+    }
+
+    /// Walk every row of a region, yielding (node, y) in iteration order.
+    pub fn row_pins(&self, direction: Direction, tag: PointTag) -> Vec<Pin> {
+        let mut out = Vec::new();
+        for chunk in self.page_chunks(direction, tag) {
+            let ys: Box<dyn Iterator<Item = usize>> = if direction == Direction::RightDown {
+                Box::new(chunk.start..chunk.end)
+            } else {
+                Box::new((chunk.start..chunk.end).rev())
+            };
+            for y in ys {
+                out.push(Pin {
+                    node: chunk.node,
+                    y: y as CellCountInt,
+                    x: 0,
+                    serial: self.pool.nodes.get(chunk.node).map_or(0, |n| n.serial),
+                    garbage: false,
+                });
+            }
+        }
+        out
+    }
+
+    /// Upstream PageList.cellIterator as a Vec of cell pins.
+    pub fn cell_pins(&self, direction: Direction, tag: PointTag) -> Vec<Pin> {
+        let mut out = Vec::new();
+        for row in self.row_pins(direction, tag) {
+            let cols = self.pages[row.node].size.cols as usize;
+            let xs: Box<dyn Iterator<Item = usize>> = if direction == Direction::RightDown {
+                Box::new(0..cols)
+            } else {
+                Box::new((0..cols).rev())
+            };
+            for x in xs {
+                out.push(Pin { x: x as CellCountInt, ..row });
+            }
+        }
+        out
+    }
+
+    /// Upstream PageList.promptIterator as a Vec of prompt-start pins.
+    /// Continuation runs are skipped just as upstream PromptIterator does.
+    pub fn prompt_pins(&self, direction: Direction, tag: PointTag, x: CellCountInt) -> Vec<Pin> {
+        let rows = self.row_pins(Direction::RightDown, tag);
+        let semantic = |p: Pin| -> u8 {
+            self.pages.get(p.node).and_then(|page| page.rows.get(p.y as usize))
+                .map_or(0, |row| row.semanticPrompt())
+        };
+        let mut out = Vec::new();
+        if direction == Direction::RightDown {
+            let mut i = 0;
+            while i < rows.len() {
+                if semantic(rows[i]) == 0 {
+                    i += 1;
+                    continue;
+                }
+                out.push(Pin { x, ..rows[i] });
+                i += 1;
+                while i < rows.len() && semantic(rows[i]) != 0 {
+                    i += 1;
+                }
+            }
+        } else {
+            let mut i = rows.len();
+            while i > 0 {
+                i -= 1;
+                if semantic(rows[i]) == 0 {
+                    continue;
+                }
+                let mut start = i;
+                while start > 0 && semantic(rows[start - 1]) != 0 {
+                    start -= 1;
+                }
+                out.push(Pin { x, ..rows[start] });
+                i = start;
+            }
+        }
+        out
+    }
+}
+
+
+impl PageList {
+    /// Upstream PageList.clone with optional screen-coordinate top/bottom
+    /// trimming (PageList.zig:8620). D2: owning clones replace the upstream
+    /// allocator-driven page/pin copy; the row subset semantics are kept.
+    pub fn clone_rows(&self, top: Option<Coordinate>, bot: Option<Coordinate>) -> PageList {
+        let start = top.map_or(0usize, |c| c.y as usize);
+        let end = bot.map_or(usize::MAX, |c| c.y as usize + 1);
+        let mut pages = Vec::new();
+        let mut cursor = 0usize;
+        for page in &self.pages {
+            let rows = page.size.rows as usize;
+            let from = cursor.max(start);
+            let to = (cursor + rows).min(end);
+            if to > from {
+                let count = to - from;
+                let mut cloned = Page {
+                    size: Size { rows: count as CellCountInt, cols: page.size.cols },
+                    capacity: page.capacity,
+                    rows: vec![Row(0); count],
+                    cells: vec![Cell(0); count * page.size.cols as usize],
+                    ..Default::default()
+                };
+                for y in from..to {
+                    cloned.cloneRowFrom(page, y - from, y - cursor).unwrap();
+                }
+                pages.push(cloned);
+            }
+            cursor += rows;
+            if cursor >= end { break; }
+        }
+        if pages.is_empty() {
+            pages.push(Page {
+                size: Size { rows: 0, cols: self.opts.cols },
+                capacity: initial_capacity(self.opts.cols),
+                ..Default::default()
+            });
+        }
+        let mut pool = pool::PageListModel::init(self.opts.cols, pages[0].size.rows);
+        pool.nodes.clear();
+        for (i, page) in pages.iter().enumerate() {
+            pool.nodes.push(pool::Node {
+                cols: page.size.cols,
+                rows: page.size.rows,
+                serial: i as u64,
+            });
+        }
+        pool.page_serial = pages.len() as u64;
+        let cloned_serial = pool.page_serial;
+        let total_rows: usize = pages.iter().map(|p| p.size.rows as usize).sum();
+        let viewport_pin = Pin {
+            node: pages.len() - 1,
+            y: 0,
+            x: 0,
+            serial: pool.nodes.last().map_or(0, |n| n.serial),
+            garbage: false,
+        };
+        PageList {
+            pages,
+            opts: self.opts,
+            pins: Vec::new(),
+            pool,
+            page_serial: cloned_serial,
+            page_serial_epoch: self.page_serial_epoch,
+            page_size: self.page_size,
+            page_compression: pool::IncrementalCompressionState::default(),
+            recycle_node: None,
+            grow_hints: [None; pool::GROW_HINT_PAGES],
+            grow_hint_next: 0,
+            limits: self.limits,
+            total_rows,
+            viewport: Viewport::Active,
+            viewport_pin,
+            viewport_pin_row_offset: None,
+        }
     }
 }
 
@@ -2380,5 +2967,835 @@ mod tests {
         assert!(dst.rows[1].kittyVirtualPlaceholder());
         dst.clonePartialRowFrom(&src, 2, 2, 2, 8).unwrap();
         assert!(!dst.rows[2].kittyVirtualPlaceholder());
+    }
+
+    // ---- W7 lane B: PageList grow/scroll/point 1:1 blocks ----
+
+    fn viewport_point(list: &PageList) -> Coordinate {
+        list.getCell(Point::Viewport(Coordinate { x: 0, y: 0 }))
+            .unwrap()
+            .screenPoint(list)
+    }
+
+    // Upstream test: "PageList active after grow" (PageList.zig:10760).
+    #[test]
+    fn PageList_active_after_grow() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        assert_eq!(24, s.totalRows());
+        s.growRows(10);
+        assert_eq!(34, s.totalRows());
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        assert_eq!(Coordinate { x: 0, y: 0 },
+            s.getCell(Point::Screen(Coordinate { x: 0, y: 0 })).unwrap().screenPoint(&s));
+        assert_eq!(Coordinate { x: 0, y: 10 },
+            s.getCell(Point::Active(Coordinate { x: 0, y: 0 })).unwrap().screenPoint(&s));
+        assert_eq!(Scrollbar { total: 34, offset: 10, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList grow fit in capacity" (PageList.zig:11917).
+    #[test]
+    fn PageList_grow_fit_in_capacity() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let last = s.pages.len() - 1;
+        assert!(s.pages[last].size.rows < s.pages[last].capacity.rows);
+        assert_eq!(None, s.grow());
+        assert_eq!(Coordinate { x: 0, y: 1 },
+            s.getCell(Point::Active(Coordinate { x: 0, y: 0 })).unwrap().screenPoint(&s));
+    }
+
+    // Upstream test: "PageList grow allocate" (PageList.zig:11939).
+    #[test]
+    fn PageList_grow_allocate() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let last = s.pages.len() - 1;
+        let cap_rows = s.pages[last].capacity.rows;
+        while s.pages[last].size.rows < cap_rows {
+            assert_eq!(None, s.grow());
+        }
+        let new_page = s.grow().expect("grow must allocate a page");
+        assert_eq!(s.pages.len() - 1, new_page);
+        assert_eq!(1, s.pages[new_page].size.rows as usize);
+        let cell = s.getCell(Point::Active(Coordinate { x: 0, y: (s.opts.rows - 1) as u32 })).unwrap();
+        assert_eq!(new_page, cell.node);
+        assert_eq!(Coordinate { x: 0, y: cap_rows as u32 }, cell.screenPoint(&s));
+    }
+
+    // Upstream test: "PageList init rows across two pages" (PageList.zig:10507).
+    #[test]
+    fn PageList_init_rows_across_two_pages() {
+        let rows = 100u16;
+        let mut cap = layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(50) }).unwrap();
+        while cap.rows >= rows {
+            cap = layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(cap.cols + 50) }).unwrap();
+        }
+        let s = PageList::init(PageListOptions { cols: cap.cols, rows, ..Default::default() }).unwrap();
+        assert_eq!(Viewport::Active, s.viewport);
+        assert!(s.pages.len() >= 2);
+        assert_eq!(rows as usize, s.totalRows());
+        assert_eq!(rows as usize, s.total_rows);
+        assert_eq!(Scrollbar { total: rows as usize, offset: 0, size: rows as usize }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList init more than max cols" (PageList.zig:10540).
+    #[test]
+    fn PageList_init_more_than_max_cols() {
+        let max_cols = layout::max_cols(layout::STD_CAPACITY).unwrap();
+        let s = PageList::init(PageListOptions { cols: max_cols + 1, rows: 80, ..Default::default() }).unwrap();
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(80, s.totalRows());
+        let page_size = layout::layout(full_capacity(s.pages[0].capacity)).total_size;
+        assert!(page_size > layout::layout(layout::STD_CAPACITY).total_size);
+        assert_eq!(80, s.total_rows);
+    }
+
+    // Upstream test: "PageList scrollbar with max_size 0 after grow"
+    // (PageList.zig:10882).
+    #[test]
+    fn PageList_scrollbar_with_max_size_0_after_grow() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, max_size: Some(0), ..Default::default() }).unwrap();
+        s.growRows(10);
+        let sb = s.scrollbar();
+        assert_eq!(24, sb.total);
+        assert_eq!(0, sb.offset);
+        assert_eq!(24, sb.size);
+    }
+
+    // Upstream test: "PageList scroll top" (PageList.zig:10923).
+    #[test]
+    fn PageList_scroll_top() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        s.scroll(Scroll::Top);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 0, size: 24 }, s.scrollbar());
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        s.scroll(Scroll::Active);
+        assert_eq!(Coordinate { x: 0, y: 20 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: s.total_rows - 24, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll delta row back" (PageList.zig:10986).
+    #[test]
+    fn PageList_scroll_delta_row_back() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        s.scroll(Scroll::Up(1));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 9, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 9 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll delta row back overflow"
+    // (PageList.zig:11042).
+    #[test]
+    fn PageList_scroll_delta_row_back_overflow() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        s.scroll(Scroll::Up(100));
+        assert_eq!(Viewport::Top, s.viewport);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 0, size: 24 }, s.scrollbar());
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(0, s.scrollbar().offset);
+    }
+
+    // Upstream test: "PageList scroll minimum row delta" (PageList.zig:11090).
+    #[test]
+    fn PageList_scroll_minimum_row_delta() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 3, ..Default::default() }).unwrap();
+        s.growRows(1);
+        s.scroll(Scroll::Up(isize::MAX as usize));
+        assert_eq!(Viewport::Top, s.viewport);
+    }
+
+    // Upstream test: "PageList scroll delta row forward" (PageList.zig:11104).
+    #[test]
+    fn PageList_scroll_delta_row_forward() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        s.scroll(Scroll::Top);
+        s.scroll(Scroll::Down(2));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 2, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 2 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll to pin" (PageList.zig:11202).
+    #[test]
+    fn PageList_scroll_to_pin() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        for y in [4u32, 5] {
+            let pin = s.pool.pin(2, y as CellCountInt).unwrap();
+            s.scroll(Scroll::To(pin));
+            assert_eq!(Scrollbar { total: s.totalRows(), offset: y as usize, size: 24 }, s.scrollbar());
+            assert_eq!(Coordinate { x: 0, y }, viewport_point(&s));
+        }
+    }
+
+    // Upstream test: "PageList scroll to row 0" (PageList.zig:11307).
+    #[test]
+    fn PageList_scroll_to_row_0() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        s.scroll(Scroll::ToRow(0));
+        assert_eq!(Viewport::Top, s.viewport);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 0, size: 24 }, s.scrollbar());
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList Cell screenPoint supports long scrollback"
+    // (PageList.zig:11967). The Zig test allocates metadata-only nodes; D2
+    // models those with owned page descriptors.
+    #[test]
+    fn PageList_Cell_screenPoint_supports_long_scrollback() {
+        const page_count: usize = 307;
+        let rows = layout::STD_CAPACITY.rows.max(1) as usize;
+        let mut list = PageList::default();
+        list.opts = PageListOptions { cols: 1, rows: rows as CellCountInt, ..Default::default() };
+        for i in 0..page_count {
+            list.pages.push(Page {
+                size: Size { cols: 1, rows: rows as CellCountInt },
+                ..Default::default()
+            });
+            list.pool.nodes.push(pool::Node { cols: 1, rows: rows as CellCountInt, serial: i as u64 });
+        }
+        list.total_rows = page_count * rows;
+        let expected_y = ((page_count - 1) * rows) as u32;
+        assert!(expected_y > u16::MAX as u32);
+        let cell = CellRef { node: page_count - 1, row: 0, cell: 0, row_idx: 0, col_idx: 0 };
+        assert_eq!(Coordinate { x: 0, y: expected_y }, cell.screenPoint(&list));
+    }
+
+    fn split_pin(list: &PageList, node: usize, y: CellCountInt) -> Pin {
+        Pin { node, y, x: 0, serial: list.pool.nodes.get(node).map_or(0, |n| n.serial), garbage: false }
+    }
+
+    // Upstream test: "PageList split at middle row" (PageList.zig:21724).
+    #[test]
+    fn PageList_split_at_middle_row() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        for y in 0..10 {
+            s.pages[0].cells[y * 10] = Cell(cell::Cell::init(y as u32).0);
+        }
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        assert_eq!(2, s.pages.len());
+        assert_eq!(5, s.pages[0].size.rows);
+        assert_eq!(5, s.pages[1].size.rows);
+        for y in 0..5 {
+            assert_eq!(y as u32, s.pages[0].cells[y * 10].codepoint());
+            assert_eq!((y + 5) as u32, s.pages[1].cells[y * 10].codepoint());
+        }
+    }
+
+    // Upstream test: "PageList split at row 0 is no-op" (PageList.zig:21771).
+    #[test]
+    fn PageList_split_at_row_0_is_no_op() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        for y in 0..10 {
+            s.pages[0].cells[y * 10] = Cell(cell::Cell::init(y as u32).0);
+        }
+        s.split(split_pin(&s, 0, 0)).unwrap();
+        assert_eq!(1, s.pages.len());
+        assert_eq!(10, s.pages[0].size.rows);
+        for y in 0..10 {
+            assert_eq!(y as u32, s.pages[0].cells[y * 10].codepoint());
+        }
+    }
+
+    // Upstream test: "PageList split at last row" (PageList.zig:21805).
+    #[test]
+    fn PageList_split_at_last_row() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        for y in 0..10 {
+            s.pages[0].cells[y * 10] = Cell(cell::Cell::init(y as u32).0);
+        }
+        s.split(split_pin(&s, 0, 9)).unwrap();
+        assert_eq!(2, s.pages.len());
+        assert_eq!(9, s.pages[0].size.rows);
+        assert_eq!(1, s.pages[1].size.rows);
+        assert_eq!(9, s.pages[1].cells[0].codepoint());
+    }
+
+    // Upstream test: "PageList split single row page returns OutOfSpace"
+    // (PageList.zig:21844). The Rust seam maps OutOfSpace to AllocError.
+    #[test]
+    fn PageList_split_single_row_page_returns_OutOfSpace() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 1, max_size: Some(0), ..Default::default() }).unwrap();
+        assert!(s.split(split_pin(&s, 0, 0)).is_err());
+    }
+
+    // Upstream test: "PageList split moves tracked pins" (PageList.zig:21858).
+    #[test]
+    fn PageList_split_moves_tracked_pins() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.trackPinNode(0, 7, 3);
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        let tracked = s.pins.iter().find(|q| q.y == 2 && q.x == 3).unwrap();
+        assert_eq!(1, tracked.node);
+        assert_eq!(2, tracked.y);
+        assert_eq!(3, tracked.x);
+    }
+
+    // Upstream test: "PageList split tracked pin before split point unchanged"
+    // (PageList.zig:21881).
+    #[test]
+    fn PageList_split_tracked_pin_before_split_point_unchanged() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.trackPinNode(0, 2, 5);
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        let tracked = s.pins.iter().find(|q| q.y == 2 && q.x == 5).unwrap();
+        assert_eq!(0, tracked.node);
+        assert_eq!(2, tracked.y);
+        assert_eq!(5, tracked.x);
+    }
+
+    // Upstream test: "PageList split tracked pin at split point moves to new
+    // page" (PageList.zig:21905).
+    #[test]
+    fn PageList_split_tracked_pin_at_split_point_moves_to_new_page() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.trackPinNode(0, 5, 4);
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        let tracked = s.pins.iter().find(|q| q.x == 4).unwrap();
+        assert_eq!(1, tracked.node);
+        assert_eq!(0, tracked.y);
+        assert_eq!(4, tracked.x);
+    }
+
+    // Upstream test: "PageList split multiple tracked pins across regions"
+    // (PageList.zig:21930).
+    #[test]
+    fn PageList_split_multiple_tracked_pins_across_regions() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.trackPinNode(0, 1, 0);
+        s.trackPinNode(0, 5, 2);
+        s.trackPinNode(0, 7, 3);
+        s.trackPinNode(0, 9, 8);
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        let pins: Vec<_> = s.pins.iter().map(|p| (p.node, p.y, p.x)).collect();
+        assert!(pins.contains(&(0, 1, 0)));
+        assert!(pins.contains(&(1, 0, 2)));
+        assert!(pins.contains(&(1, 2, 3)));
+        assert!(pins.contains(&(1, 4, 8)));
+    }
+
+    // Upstream test: "PageList split tracked viewport_pin in split region
+    // moves correctly" (PageList.zig:21976).
+    #[test]
+    fn PageList_split_tracked_viewport_pin_in_split_region_moves_correctly() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.viewport_pin.node = 0;
+        s.viewport_pin.y = 7;
+        s.viewport_pin.x = 6;
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        assert_eq!(1, s.viewport_pin.node);
+        assert_eq!(2, s.viewport_pin.y);
+        assert_eq!(6, s.viewport_pin.x);
+    }
+
+    // Upstream test: "PageList split middle page preserves linked list order"
+    // (PageList.zig:22002).
+    #[test]
+    fn PageList_split_middle_page_preserves_linked_list_order() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 12, max_size: Some(0), ..Default::default() }).unwrap();
+        s.split(split_pin(&s, 0, 4)).unwrap();
+        s.split(split_pin(&s, 1, 4)).unwrap();
+        assert_eq!(3, s.pages.len());
+        assert_eq!([4usize, 4, 4], [
+            s.pages[0].size.rows as usize,
+            s.pages[1].size.rows as usize,
+            s.pages[2].size.rows as usize,
+        ]);
+    }
+
+    // Upstream test: "PageList split last page makes new page the last"
+    // (PageList.zig:22051).
+    #[test]
+    fn PageList_split_last_page_makes_new_page_the_last() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        s.split(split_pin(&s, 1, 2)).unwrap();
+        assert_eq!(3, s.pages.len());
+        assert_eq!(2, s.pages[1].size.rows);
+        assert_eq!(3, s.pages[2].size.rows);
+    }
+
+    // Upstream test: "PageList split first page keeps original as first"
+    // (PageList.zig:22082).
+    #[test]
+    fn PageList_split_first_page_keeps_original_as_first() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 12, max_size: Some(0), ..Default::default() }).unwrap();
+        s.split(split_pin(&s, 0, 3)).unwrap();
+        s.split(split_pin(&s, 0, 2)).unwrap();
+        assert_eq!(3, s.pages.len());
+        assert_eq!(2, s.pages[0].size.rows);
+        assert_eq!(1, s.pages[1].size.rows);
+        assert_eq!(9, s.pages[2].size.rows);
+    }
+
+    // Upstream test: "PageList split preserves wrap flags" (PageList.zig:22116).
+    #[test]
+    fn PageList_split_preserves_wrap_flags() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].rows[5].0 |= ROW_WRAP_BIT;
+        s.pages[0].rows[6].0 |= ROW_WRAP_CONT_BIT;
+        s.pages[0].rows[7].0 |= ROW_WRAP_BIT | ROW_WRAP_CONT_BIT;
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        let page = &s.pages[1];
+        assert!(page.rows[0].wrap());
+        assert!(!page.rows[0].wrapContinuation());
+        assert!(!page.rows[1].wrap());
+        assert!(page.rows[1].wrapContinuation());
+        assert!(page.rows[2].wrap());
+        assert!(page.rows[2].wrapContinuation());
+    }
+
+    // Upstream test: "PageList split preserves styled cells" (PageList.zig:22170).
+    #[test]
+    fn PageList_split_preserves_styled_cells() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 10, max_size: Some(0), ..Default::default() }).unwrap();
+        let bold = bold_style();
+        let id = s.pages[0].internStyle(bold);
+        for y in 5..8 {
+            s.pages[0].cells[y * 10] = Cell(cell::Cell::init(b'S' as u32).0);
+            s.pages[0].cells[y * 10].setStyleId(id);
+            s.pages[0].rows[y].0 |= ROW_STYLED_BIT;
+        }
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        assert!(!s.pages[0].rows.iter().any(|r| r.styled()));
+        assert_eq!(1, s.pages[1].styles.items.iter().filter(|st| st.0 != 0).count());
+        for y in 0..3 {
+            assert_eq!(b'S' as u32, s.pages[1].cells[y * 10].codepoint());
+            assert_eq!(id, s.pages[1].cells[y * 10].styleId());
+            assert!(s.pages[1].rows[y].styled());
+        }
+    }
+
+    // Upstream test: "PageList split retired rows have default state"
+    // (PageList.zig:22399).
+    #[test]
+    fn PageList_split_retired_rows_have_default_state() {
+        let mut s = PageList::init(PageListOptions { cols: 5, rows: 10, ..Default::default() }).unwrap();
+        s.pages[0].rows[7].0 |= ROW_WRAP_BIT;
+        s.pages[0].rows[7].setSemanticPrompt(1);
+        s.pages[0].cells[7 * 5] = Cell(cell::Cell::tagOnly(cell::ContentTag::BgColorPalette).0 | 42);
+        s.split(split_pin(&s, 0, 5)).unwrap();
+        assert_eq!(5, s.pages[0].size.rows);
+        for y in 5..10 {
+            assert!(!s.pages[0].rows[y].wrap());
+            assert!(!s.pages[0].rows[y].wrapContinuation());
+            assert_eq!(0, s.pages[0].rows[y].semanticPrompt());
+            for x in 0..5 {
+                assert_eq!(0, s.pages[0].cells[y * 5 + x].0);
+            }
+        }
+    }
+
+    // Upstream test: "PageList pageIterator single page" (PageList.zig:13543).
+    #[test]
+    fn PageList_pageIterator_single_page() {
+        let s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        assert_eq!(1, s.pages.len());
+        let chunks = s.page_chunks(Direction::RightDown, PointTag::Active);
+        assert_eq!(1, chunks.len());
+        assert_eq!(PageChunk { node: 0, start: 0, end: 24 }, chunks[0]);
+    }
+
+    // Helper: grow to capacity once, then allocate a second page.
+    fn two_pages() -> PageList {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let cap_rows = s.pages[0].capacity.rows;
+        while s.pages[0].size.rows < cap_rows { assert_eq!(None, s.grow()); }
+        assert!(s.grow().is_some());
+        s
+    }
+
+    // Upstream test: "PageList pageIterator two pages" (PageList.zig:13566).
+    #[test]
+    fn PageList_pageIterator_two_pages() {
+        let s = two_pages();
+        let chunks = s.page_chunks(Direction::RightDown, PointTag::Active);
+        assert_eq!(2, chunks.len());
+        assert_eq!(s.pages[0].size.rows as usize - 24 + 1, chunks[0].start);
+        assert_eq!(s.pages[0].size.rows as usize, chunks[0].end);
+        assert_eq!(PageChunk { node: 1, start: 0, end: 1 }, chunks[1]);
+    }
+
+    // Upstream test: "PageList pageIterator history two pages"
+    // (PageList.zig:13602).
+    #[test]
+    fn PageList_pageIterator_history_two_pages() {
+        let s = two_pages();
+        let active_tl = s.topLeft(PointTag::Active);
+        let chunks = s.page_chunks(Direction::RightDown, PointTag::History);
+        assert_eq!(1, chunks.len());
+        assert_eq!(PageChunk { node: 0, start: 0, end: active_tl.y as usize }, chunks[0]);
+    }
+
+    // Upstream test: "PageList pageIterator reverse single page"
+    // (PageList.zig:13632).
+    #[test]
+    fn PageList_pageIterator_reverse_single_page() {
+        let s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let chunks = s.page_chunks(Direction::LeftUp, PointTag::Active);
+        assert_eq!(1, chunks.len());
+        assert_eq!(PageChunk { node: 0, start: 0, end: 24 }, chunks[0]);
+    }
+
+    // Upstream test: "PageList pageIterator reverse two pages"
+    // (PageList.zig:13655).
+    #[test]
+    fn PageList_pageIterator_reverse_two_pages() {
+        let s = two_pages();
+        let chunks = s.page_chunks(Direction::LeftUp, PointTag::Active);
+        assert_eq!(2, chunks.len());
+        assert_eq!(PageChunk { node: 1, start: 0, end: 1 }, chunks[0]);
+        assert_eq!(s.pages[0].size.rows as usize - 24 + 1, chunks[1].start);
+        assert_eq!(s.pages[0].size.rows as usize, chunks[1].end);
+        let count: usize = chunks.iter().map(|c| c.end - c.start).sum();
+        assert_eq!(24, count);
+    }
+
+    // Upstream test: "PageList pageIterator reverse history two pages"
+    // (PageList.zig:13695).
+    #[test]
+    fn PageList_pageIterator_reverse_history_two_pages() {
+        let s = two_pages();
+        let active_tl = s.topLeft(PointTag::Active);
+        let chunks = s.page_chunks(Direction::LeftUp, PointTag::History);
+        assert_eq!(1, chunks.len());
+        assert_eq!(PageChunk { node: 0, start: 0, end: active_tl.y as usize }, chunks[0]);
+    }
+
+    // Upstream test: "PageList cellIterator" (PageList.zig:13795).
+    #[test]
+    fn PageList_cellIterator() {
+        let s = PageList::init(PageListOptions { cols: 2, rows: 2, max_size: Some(0), ..Default::default() }).unwrap();
+        let cells = s.cell_pins(Direction::RightDown, PointTag::Screen);
+        let coords: Vec<_> = cells.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord())
+            .collect();
+        assert_eq!(vec![
+            Coordinate { x: 0, y: 0 }, Coordinate { x: 1, y: 0 },
+            Coordinate { x: 0, y: 1 }, Coordinate { x: 1, y: 1 },
+        ], coords);
+    }
+
+    // Upstream test: "PageList cellIterator reverse" (PageList.zig:13845).
+    #[test]
+    fn PageList_cellIterator_reverse() {
+        let s = PageList::init(PageListOptions { cols: 2, rows: 2, max_size: Some(0), ..Default::default() }).unwrap();
+        let cells = s.cell_pins(Direction::LeftUp, PointTag::Screen);
+        let coords: Vec<_> = cells.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord())
+            .collect();
+        assert_eq!(vec![
+            Coordinate { x: 1, y: 1 }, Coordinate { x: 0, y: 1 },
+            Coordinate { x: 1, y: 0 }, Coordinate { x: 0, y: 0 },
+        ], coords);
+    }
+
+    fn prompt_fixture() -> PageList {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 20, max_size: Some(0), ..Default::default() }).unwrap();
+        for (y, p) in [(3u8, 1u8), (6, 1), (7, 2), (8, 2), (12, 2)] {
+            s.pages[0].rows[y as usize].setSemanticPrompt(p);
+        }
+        s
+    }
+
+    // Upstream test: "PageList promptIterator left_up" (PageList.zig:13895).
+    #[test]
+    fn PageList_promptIterator_left_up() {
+        let s = prompt_fixture();
+        let prompts = s.prompt_pins(Direction::LeftUp, PointTag::Screen, 0);
+        let ys: Vec<_> = prompts.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y)
+            .collect();
+        assert_eq!(vec![12, 6, 3], ys);
+    }
+
+    // Upstream test: "PageList promptIterator right_down" (PageList.zig:13952).
+    #[test]
+    fn PageList_promptIterator_right_down() {
+        let s = prompt_fixture();
+        let prompts = s.prompt_pins(Direction::RightDown, PointTag::Screen, 0);
+        let ys: Vec<_> = prompts.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y)
+            .collect();
+        assert_eq!(vec![3, 6, 12], ys);
+    }
+
+    // Upstream test: "PageList promptIterator right_down continuation at start"
+    // (PageList.zig:14009).
+    #[test]
+    fn PageList_promptIterator_right_down_continuation_at_start() {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 20, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].rows[0].setSemanticPrompt(2);
+        s.pages[0].rows[1].setSemanticPrompt(2);
+        s.pages[0].rows[5].setSemanticPrompt(1);
+        let prompts = s.prompt_pins(Direction::RightDown, PointTag::Screen, 0);
+        let ys: Vec<_> = prompts.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y)
+            .collect();
+        assert_eq!(vec![0, 5], ys);
+    }
+
+    // Upstream test: "PageList promptIterator right_down with prompt before
+    // continuation" (PageList.zig:14052).
+    #[test]
+    fn PageList_promptIterator_right_down_with_prompt_before_continuation() {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 20, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].rows[3].setSemanticPrompt(1);
+        s.pages[0].rows[4].setSemanticPrompt(2);
+        s.pages[0].rows[5].setSemanticPrompt(2);
+        s.pages[0].rows[9].setSemanticPrompt(1);
+        let prompts = s.prompt_pins(Direction::RightDown, PointTag::Screen, 0);
+        let ys: Vec<_> = prompts.iter()
+            .map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y)
+            .collect();
+        assert_eq!(vec![3, 9], ys);
+    }
+
+    // Upstream test: "PageList scroll delta row forward into active"
+    // (PageList.zig:11153).
+    #[test]
+    fn PageList_scroll_delta_row_forward_into_active() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.scroll(Scroll::Down(2));
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: s.total_rows - 24, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll delta row back without space preserves
+    // active" (PageList.zig:11177).
+    #[test]
+    fn PageList_scroll_delta_row_back_without_space_preserves_active() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.scroll(Scroll::Up(1));
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 0, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to pin in active" (PageList.zig:11249).
+    #[test]
+    fn PageList_scroll_to_pin_in_active() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        let pin = s.pool.pin(2, 30).unwrap();
+        s.scroll(Scroll::To(pin));
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: s.total_rows - 24, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll to pin at top" (PageList.zig:11277).
+    #[test]
+    fn PageList_scroll_to_pin_at_top() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        let pin = s.pool.pin(2, 0).unwrap();
+        s.scroll(Scroll::To(pin));
+        assert_eq!(Viewport::Top, s.viewport);
+        assert_eq!(Scrollbar { total: s.totalRows(), offset: 0, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll to row in scrollback"
+    // (PageList.zig:11356).
+    #[test]
+    fn PageList_scroll_to_row_in_scrollback() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(20);
+        assert_eq!(Coordinate { x: 0, y: 20 }, viewport_point(&s));
+        s.scroll(Scroll::ToRow(5));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 5, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 5 }, viewport_point(&s));
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 5 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 5, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to row in middle" (PageList.zig:11404).
+    #[test]
+    fn PageList_scroll_to_row_in_middle() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(50);
+        let midpoint = s.total_rows / 2;
+        s.scroll(Scroll::ToRow(midpoint as u32));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: midpoint, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to row beyond active"
+    // (PageList.zig:11486).
+    #[test]
+    fn PageList_scroll_to_row_beyond_active() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        s.scroll(Scroll::ToRow((s.total_rows + 100) as u32));
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 10, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to row without scrollback"
+    // (PageList.zig:11513).
+    #[test]
+    fn PageList_scroll_to_row_without_scrollback() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.scroll(Scroll::ToRow(5));
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(Coordinate { x: 0, y: 0 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 0, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to row then delta" (PageList.zig:11539).
+    #[test]
+    fn PageList_scroll_to_row_then_delta() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(30);
+        s.scroll(Scroll::ToRow(10));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 10, size: 24 }, s.scrollbar());
+        s.scroll(Scroll::Down(5));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Coordinate { x: 0, y: 15 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll to row with cache fast path down"
+    // (PageList.zig:11602).
+    #[test]
+    fn PageList_scroll_to_row_with_cache_fast_path_down() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(50);
+        s.scroll(Scroll::ToRow(10));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Some(10), s.viewport_pin_row_offset);
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+        s.scroll(Scroll::ToRow(20));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 20, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 20 }, viewport_point(&s));
+        s.growRows(10);
+        assert_eq!(Coordinate { x: 0, y: 20 }, viewport_point(&s));
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 20, size: 24 }, s.scrollbar());
+    }
+
+    // Upstream test: "PageList scroll to row with cache fast path up"
+    // (PageList.zig:11665).
+    #[test]
+    fn PageList_scroll_to_row_with_cache_fast_path_up() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(50);
+        s.scroll(Scroll::ToRow(30));
+        assert_eq!(Some(30), s.viewport_pin_row_offset);
+        s.scroll(Scroll::ToRow(10));
+        assert_eq!(Viewport::Pin, s.viewport);
+        assert_eq!(Scrollbar { total: s.total_rows, offset: 10, size: 24 }, s.scrollbar());
+        assert_eq!(Coordinate { x: 0, y: 10 }, viewport_point(&s));
+    }
+
+    // Upstream test: "PageList scroll clear" (PageList.zig:11728).
+    #[test]
+    fn PageList_scroll_clear() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.growRows(10);
+        s.scroll(Scroll::Top);
+        assert_eq!(0, s.scrollbar().offset);
+        s.scroll(Scroll::Active);
+        assert_eq!(10, s.scrollbar().offset);
+    }
+
+    // Upstream test: "PageList reset" (PageList.zig:20478).
+    #[test]
+    fn PageList_reset() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        s.reset();
+        assert_eq!(Viewport::Active, s.viewport);
+        assert!(!s.pages.is_empty());
+        assert_eq!(24, s.totalRows());
+        let tl = s.topLeft(PointTag::Active);
+        assert_eq!(0, tl.node);
+        assert_eq!(0, tl.y);
+        assert_eq!(0, tl.x);
+    }
+
+    // Upstream test: "PageList reset invalidates stale untracked refs even if
+    // node memory is reused" (PageList.zig:20497). D2 uses stable indices,
+    // so reuse is expressed as the same node index with a new serial.
+    #[test]
+    fn PageList_reset_invalidates_stale_untracked_refs_even_if_node_memory_is_reused() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let old_serial = s.pool.nodes[0].serial;
+        let old_epoch = s.page_serial_epoch;
+        s.reset();
+        let new_serial = s.pool.nodes[0].serial;
+        assert_eq!(0, old_epoch);
+        assert!(old_serial < s.page_serial_epoch);
+        assert!(!s.pool.node_is_valid(0, old_serial));
+        assert!(s.pool.node_is_valid(0, new_serial));
+        assert!(new_serial >= s.page_serial_epoch);
+        assert!(new_serial < s.page_serial);
+    }
+
+    // Upstream test: "PageList reset across two pages" (PageList.zig:20545).
+    #[test]
+    fn PageList_reset_across_two_pages() {
+        let rows = 100u16;
+        let mut cap = layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(50) }).unwrap();
+        while cap.rows >= rows {
+            cap = layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(cap.cols + 50) }).unwrap();
+        }
+        let mut s = PageList::init(PageListOptions { cols: cap.cols, rows, ..Default::default() }).unwrap();
+        assert!(s.pages.len() >= 2);
+        s.reset();
+        assert_eq!(Viewport::Active, s.viewport);
+        assert_eq!(rows as usize, s.totalRows());
+    }
+
+    // Upstream test: "PageList clone" (PageList.zig:15904).
+    #[test]
+    fn PageList_clone() {
+        let s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let cloned = s.clone_rows(None, None);
+        assert_eq!(24, cloned.totalRows());
+    }
+
+    // Upstream test: "PageList clone partial trimmed right" (15919).
+    #[test]
+    fn PageList_clone_partial_trimmed_right() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 20, ..Default::default() }).unwrap();
+        s.growRows(30);
+        let cloned = s.clone_rows(None, Some(Coordinate { x: 0, y: 39 }));
+        assert_eq!(40, cloned.totalRows());
+    }
+
+    // Upstream test: "PageList clone partial trimmed left" (15936).
+    #[test]
+    fn PageList_clone_partial_trimmed_left() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 20, ..Default::default() }).unwrap();
+        s.growRows(30);
+        let cloned = s.clone_rows(Some(Coordinate { x: 0, y: 10 }), None);
+        assert_eq!(40, cloned.totalRows());
+    }
+
+    // Upstream test: "PageList clone partial trimmed both" (16001).
+    #[test]
+    fn PageList_clone_partial_trimmed_both() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 20, ..Default::default() }).unwrap();
+        s.growRows(30);
+        let cloned = s.clone_rows(
+            Some(Coordinate { x: 0, y: 10 }),
+            Some(Coordinate { x: 0, y: 35 }),
+        );
+        assert_eq!(26, cloned.totalRows());
     }
 }

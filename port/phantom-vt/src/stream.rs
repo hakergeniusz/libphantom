@@ -25,6 +25,7 @@
 // Port date: 2026-11-28
 //! Byte-in/action-out parser seam (T-0100).
 
+
 pub mod parse_table;
 pub mod parser;
 pub mod osc_parser;
@@ -42,6 +43,7 @@ pub mod dcs;
 pub mod apc;
 pub mod paste;
 pub mod clipboard;
+pub mod clipboard_io;
 pub mod continuation;
 pub mod engine;
 // T-130 backfill: self-contained payload parsers (upstream files listed in the
@@ -77,6 +79,9 @@ mod b1_effects_tests;
 // T-0324/T-0325/T-0326: response-delivery and continuation blocks.
 #[cfg(test)]
 mod b2_response_tests;
+// T-0323/T-0324/T-0325: upstream stream_terminal.zig clipboard blocks.
+#[cfg(test)]
+mod clipboard_effects_tests;
 
 pub use engine::Stream;
 
@@ -197,6 +202,14 @@ pub struct StartHyperlink {
 pub struct ClipboardContents {
     pub kind: u8,
     pub data: String,
+    /// Upstream carries the OSC terminator so responses echo it (T-0324).
+    pub bel: bool,
+}
+/// Upstream stream.Action.kitty_clipboard plus its OSC terminator.
+#[derive(Debug, Clone)]
+pub struct KittyClipboardRequest {
+    pub protocol: crate::osc::KittyClipboardProtocol,
+    pub bel: bool,
 }
 #[derive(Debug, Clone)]
 pub struct ConfigureCharset {
@@ -323,7 +336,7 @@ pub enum Action {
     KittyColorReport(crate::kitty::color::Osc),
     ColorOperation(ColorOperation),
     SemanticPrompt(crate::osc::SemanticPrompt),
-    KittyClipboard(crate::osc::KittyClipboardProtocol),
+    KittyClipboard(KittyClipboardRequest),
     KittyDnd(crate::osc::KittyDndProtocol),
     ResizeWindow(ResizeWindow),
     OscUnknown(crate::osc::Unknown),
@@ -442,6 +455,10 @@ pub struct Effects {
     pub resize_window: Option<fn(&mut TerminalHandler<'_>, ResizeWindow)>,
     pub xtversion: Option<fn(&mut TerminalHandler<'_>) -> String>,
     pub render_hold: Option<fn(&mut TerminalHandler<'_>, bool)>,
+    /// Upstream `Effects.clipboard_write` (stream_terminal.zig:283).
+    pub clipboard_write: Option<fn(&mut TerminalHandler<'_>, &clipboard_io::Write<'_>)>,
+    /// Upstream `Effects.clipboard_read` (stream_terminal.zig:293).
+    pub clipboard_read: Option<fn(&mut TerminalHandler<'_>, &clipboard_io::Read<'_>)>,
 }
 
 impl Default for Effects {
@@ -457,6 +474,7 @@ impl Effects {
             pwd_changed: None, progress_report: None, program_status: None,
             semantic_prompt: None, reset: None, resize_window: None, xtversion: None,
             render_hold: None,
+            clipboard_write: None, clipboard_read: None,
         }
     }
 }
@@ -591,6 +609,12 @@ pub struct TerminalHandler<'a> {
     /// Stands in for upstream forcing an allocation failure with
     /// `testing.FailingAllocator` while handling a terminal-owned update.
     pub fail_next_vt: bool,
+    /// Upstream `Handler.kitty_clipboard_write` (stream_terminal.zig:95).
+    pub kitty_clipboard_write: Option<kitty_clipboard_write::WriteState>,
+    /// Upstream `Handler.kitty_clipboard_grants` (stream_terminal.zig:100).
+    pub kitty_clipboard_grants: clipboard_io::Grants,
+    /// Upstream `Handler.kitty_clipboard_write_max_bytes` (stream_terminal.zig:106).
+    pub kitty_clipboard_write_max_bytes: usize,
 }
 
 impl<'a> TerminalHandler<'a> {
@@ -609,6 +633,9 @@ impl<'a> TerminalHandler<'a> {
             apc_active: false,
             apc_buf: Vec::new(),
             fail_next_vt: false,
+            kitty_clipboard_write: None,
+            kitty_clipboard_grants: clipboard_io::Grants::default(),
+            kitty_clipboard_write_max_bytes: 64 * 1024 * 1024,
         }
     }
 
@@ -660,6 +687,276 @@ impl<'a> TerminalHandler<'a> {
                 self.write_pty(&bytes[..bytes.len() - 1]);
             }
         }
+    }
+
+
+    // ---- stream_terminal.zig:1033-1680: clipboard effects (T-0323/T-0324) ----
+
+    // Upstream Handler.clipboardContents (OSC 52).
+    fn clipboard_contents(&mut self, kind: u8, data: &str, bel: bool) {
+        use clipboard_io::{Content, Location};
+        let location = match kind { b's' => Location::Selection, b'p' => Location::Primary,
+                                    _ => Location::Standard };
+        if data == "?" { self.clipboard_read_osc52(location, bel); return; }
+        let Some(cb) = self.effects.clipboard_write else { return; };
+        let contents: Vec<Content> = if data.is_empty() {
+            Vec::new()
+        } else {
+            let mut buf = vec![0u8; crate::simd::base64::maxLen(data.as_bytes())];
+            let Ok(decoded) = crate::simd::base64::decodeStrict(
+                data.as_bytes(), &mut buf, crate::simd::base64::Padding::Optional) else { return; };
+            vec![Content { mime: "text/plain".to_string(), data: decoded.to_vec() }]
+        };
+        let reply = clipboard_io::Reply::default();
+        let req = clipboard_io::Write {
+            location, contents, name: "", granted: false, can_remember: false, reply: &reply,
+        };
+        cb(self, &req);
+    }
+
+    // Upstream Handler.clipboardRead (OSC 52 '?' query).
+    fn clipboard_read_osc52(&mut self, location: clipboard_io::Location, bel: bool) {
+        let Some(cb) = self.effects.clipboard_read else { return; };
+        let term = clipboard_io::Terminator::from_bel(bel);
+        let replied = clipboard_io::Reply::default();
+        let mimes = vec!["text/plain"];
+        let req = clipboard_io::Read {
+            location, mimes, list: false, name: "", granted: false, can_remember: false,
+            reply: &replied,
+        };
+        cb(self, &req);
+        let mut out = Vec::new();
+        let prefix: &[u8] = match location {
+            clipboard_io::Location::Selection => b"\x1b]52;s;",
+            clipboard_io::Location::Primary => b"\x1b]52;p;",
+            _ => b"\x1b]52;c;",
+        };
+        out.extend_from_slice(prefix);
+        if let Some(clipboard_io::ReadResult::Success { contents, .. }) = replied.take() {
+            let data = contents.iter().find(|c| clipboard_io::is_text_mime(&c.mime))
+                .map(|c| c.data.clone()).unwrap_or_default();
+            out.extend_from_slice(clipboard_io::b64_encode(&data).as_bytes());
+        }
+        out.extend_from_slice(term.as_bytes());
+        self.write_pty(&out);
+    }
+
+    // Upstream Handler.kittyClipboard (OSC 5522 packet dispatcher).
+    fn kitty_clipboard(&mut self, req: &KittyClipboardRequest) {
+        use kitty_clipboard_command::{Metadata, Operation};
+        let meta = match Metadata::parse(&req.protocol.action) {
+            Ok(Some(m)) => m,
+            Ok(None) => return,
+            Err(_) => {
+                if self.kitty_clipboard_write.is_some() &&
+                    matches!(Metadata::operation(&req.protocol.action),
+                             Some(Operation::Wdata) | Some(Operation::Walias)) {
+                    let id = self.kitty_clipboard_write.as_ref().map(|s| s.id.clone())
+                        .unwrap_or_default();
+                    self.kitty_clipboard_finish(&id, clipboard_io::Status::Einval, req.bel);
+                }
+                return;
+            }
+        };
+        let payload = req.protocol.data.as_str();
+        match meta.op {
+            Operation::Read => self.kitty_clipboard_read(&meta, payload, req.bel),
+            Operation::Write => self.kitty_clipboard_write_begin(&meta, req.bel),
+            Operation::Wdata => self.kitty_clipboard_data(&meta, payload, req.bel),
+            Operation::Walias => self.kitty_clipboard_alias(&meta, payload, req.bel),
+        }
+    }
+
+    fn kitty_clipboard_read(&mut self, meta: &kitty_clipboard_command::Metadata,
+                            payload: &str, bel: bool) {
+        let term = clipboard_io::Terminator::from_bel(bel);
+        let decoded = match kitty_clipboard_command::Payload::init(payload) {
+            Ok(p) => p,
+            Err(_) => return,
+        };
+        if !decoded.is_valid_utf8() { return; }
+        let primary = meta.loc == kitty_clipboard_command::Location::Primary;
+        let mut mimes: Vec<&str> = Vec::new();
+        let mut list = false;
+        for mime in decoded.mime_iterator() {
+            if mime == clipboard_io::TARGETS_MIME { list = true; continue; }
+            if mimes.len() == clipboard_io::MAX_READ_MIMES { continue; }
+            mimes.push(mime);
+        }
+        let Some(cb) = self.effects.clipboard_read else {
+            let mut out = Vec::new();
+            clipboard_io::Response { op: "read", status: clipboard_io::Status::Eperm,
+                id: &meta.id, terminator: term, ..Default::default() }.encode(&mut out);
+            self.write_pty(&out);
+            return;
+        };
+        let pw = if meta.name.is_empty() { String::new() } else { meta.pw.clone() };
+        let granted = !kitty_clipboard_command::read_prompt_exempt(mimes.len()) &&
+            self.kitty_clipboard_grants.use_grant(&pw, clipboard_io::Direction::Read);
+        let replied = clipboard_io::Reply::default();
+        let req = clipboard_io::Read {
+            location: if primary { clipboard_io::Location::Primary }
+                      else { clipboard_io::Location::Standard },
+            mimes, list, name: &meta.name, granted, can_remember: !pw.is_empty(), reply: &replied,
+        };
+        cb(self, &req);
+        let result = replied.take().unwrap_or_else(|| clipboard_io::ReadResult::Denied);
+        match result {
+            clipboard_io::ReadResult::Denied =>
+                self.kitty_clipboard_respond("read", clipboard_io::Status::Eperm, &meta.id, term),
+            clipboard_io::ReadResult::Unsupported =>
+                self.kitty_clipboard_respond("read", clipboard_io::Status::Enosys, &meta.id, term),
+            clipboard_io::ReadResult::Busy =>
+                self.kitty_clipboard_respond("read", clipboard_io::Status::Ebusy, &meta.id, term),
+            clipboard_io::ReadResult::IoError =>
+                self.kitty_clipboard_respond("read", clipboard_io::Status::Eio, &meta.id, term),
+            clipboard_io::ReadResult::Success { contents, available, remember } => {
+                if remember && !pw.is_empty() {
+                    self.kitty_clipboard_grants.grant(&pw, clipboard_io::Direction::Read, false);
+                }
+                let mut served = Vec::new();
+                for mime in &req.mimes {
+                    if let Some(c) = contents.iter().find(|c| c.mime == *mime) {
+                        served.push(c.clone());
+                    }
+                }
+                let mut out = Vec::new();
+                clipboard_io::encode_read_success(&mut out, primary, &meta.id,
+                    if pw.is_empty() { None } else { Some(&pw) }, list, &available, &served, term);
+                self.write_pty(&out);
+            }
+        }
+    }
+
+    fn kitty_clipboard_write_begin(&mut self, meta: &kitty_clipboard_command::Metadata, bel: bool) {
+        self.kitty_clipboard_write = None;
+        if self.effects.clipboard_write.is_none() {
+            self.kitty_clipboard_respond("write", clipboard_io::Status::Enosys, &meta.id,
+                clipboard_io::Terminator::from_bel(bel));
+            return;
+        }
+        let wm = kitty_clipboard_write::Metadata {
+            op: kitty_clipboard_write::Op::Write,
+            loc: if meta.loc == kitty_clipboard_command::Location::Primary {
+                kitty_clipboard_write::Location::Primary
+            } else { kitty_clipboard_write::Location::Standard },
+            id: meta.id.clone(), pw: meta.pw.clone(), name: meta.name.clone(),
+            mime: meta.mime.clone(),
+        };
+        self.kitty_clipboard_write = Some(kitty_clipboard_write::WriteState::init(
+            &wm, kitty_clipboard_write::Options { max_size: self.kitty_clipboard_write_max_bytes }));
+    }
+
+    fn kitty_clipboard_write_meta(meta: &kitty_clipboard_command::Metadata)
+        -> kitty_clipboard_write::Metadata {
+        kitty_clipboard_write::Metadata {
+            op: match meta.op {
+                kitty_clipboard_command::Operation::Write => kitty_clipboard_write::Op::Write,
+                kitty_clipboard_command::Operation::Wdata => kitty_clipboard_write::Op::Wdata,
+                kitty_clipboard_command::Operation::Walias => kitty_clipboard_write::Op::Walias,
+                kitty_clipboard_command::Operation::Read => kitty_clipboard_write::Op::Write,
+            },
+            loc: if meta.loc == kitty_clipboard_command::Location::Primary {
+                kitty_clipboard_write::Location::Primary
+            } else { kitty_clipboard_write::Location::Standard },
+            id: meta.id.clone(), pw: meta.pw.clone(), name: meta.name.clone(),
+            mime: meta.mime.clone(),
+        }
+    }
+
+    fn kitty_clipboard_data(&mut self, meta: &kitty_clipboard_command::Metadata,
+                            payload: &str, bel: bool) {
+        if self.kitty_clipboard_write.is_none() { return; }
+        if meta.mime.is_empty() {
+            let id = self.kitty_clipboard_write.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+            self.kitty_clipboard_commit(&id, bel);
+            return;
+        }
+        let wm = Self::kitty_clipboard_write_meta(meta);
+        let result = self.kitty_clipboard_write.as_mut().unwrap().data(&wm, payload.as_bytes());
+        if let Err(err) = result {
+            let id = self.kitty_clipboard_write.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+            let status = match err {
+                kitty_clipboard_write::WriteError::TooLarge => clipboard_io::Status::Ebig,
+                kitty_clipboard_write::WriteError::Invalid => clipboard_io::Status::Einval,
+            };
+            self.kitty_clipboard_finish(&id, status, bel);
+        }
+    }
+
+    fn kitty_clipboard_alias(&mut self, meta: &kitty_clipboard_command::Metadata,
+                             payload: &str, bel: bool) {
+        if self.kitty_clipboard_write.is_none() { return; }
+        if meta.mime.is_empty() {
+            let id = self.kitty_clipboard_write.as_ref().unwrap().id.clone();
+            self.kitty_clipboard_finish(&id, clipboard_io::Status::Einval, bel);
+            return;
+        }
+        let wm = Self::kitty_clipboard_write_meta(meta);
+        if self.kitty_clipboard_write.as_mut().unwrap().alias(&wm, payload.as_bytes()).is_err() {
+            let id = self.kitty_clipboard_write.as_ref().map(|s| s.id.clone()).unwrap_or_default();
+            self.kitty_clipboard_finish(&id, clipboard_io::Status::Einval, bel);
+        }
+    }
+
+    // Upstream kittyClipboardCommit: take the state out of the handler so the
+    // synchronous effect callback can borrow the handler itself.
+    fn kitty_clipboard_commit(&mut self, id: &str, bel: bool) {
+        let term = clipboard_io::Terminator::from_bel(bel);
+        let Some(mut state) = self.kitty_clipboard_write.take() else { return; };
+        let committed = match state.commit() {
+            Ok(c) => c,
+            Err(_) => {
+                self.kitty_clipboard_finish(id, clipboard_io::Status::Einval, bel);
+                return;
+            }
+        };
+        let Some(cb) = self.effects.clipboard_write else {
+            self.kitty_clipboard_respond("write", clipboard_io::Status::Enosys, id, term);
+            return;
+        };
+        let pw = if committed.name.is_empty() { String::new() } else { committed.pw.clone() };
+        let granted = self.kitty_clipboard_grants.use_grant(&pw, clipboard_io::Direction::Write);
+        let contents = committed.contents.iter().map(|c| clipboard_io::Content {
+            mime: c.mime.clone(), data: c.data.clone() }).collect();
+        let replied = clipboard_io::Reply::default();
+        let req = clipboard_io::Write {
+            location: if committed.loc == kitty_clipboard_write::Location::Primary {
+                clipboard_io::Location::Primary
+            } else { clipboard_io::Location::Standard },
+            contents, name: &committed.name, granted, can_remember: !pw.is_empty(), reply: &replied,
+        };
+        cb(self, &req);
+        let status = match replied.take() {
+            Some(clipboard_io::WriteResult::Denied) => clipboard_io::Status::Eperm,
+            Some(clipboard_io::WriteResult::Unsupported) => clipboard_io::Status::Enosys,
+            Some(clipboard_io::WriteResult::Busy) => clipboard_io::Status::Ebusy,
+            Some(clipboard_io::WriteResult::InvalidData) => clipboard_io::Status::Einval,
+            Some(clipboard_io::WriteResult::IoError) => clipboard_io::Status::Eio,
+            Some(clipboard_io::WriteResult::Success { remember }) => {
+                if remember && !pw.is_empty() {
+                    self.kitty_clipboard_grants.grant(&pw, clipboard_io::Direction::Write, false);
+                }
+                clipboard_io::Status::Done
+            }
+            None => clipboard_io::Status::Eperm,
+        };
+        self.kitty_clipboard_finish(id, status, bel);
+    }
+
+    fn kitty_clipboard_respond(&mut self, op: &str, status: clipboard_io::Status,
+                               id: &str, term: clipboard_io::Terminator) {
+        if self.effects.write_pty.is_none() { return; }
+        let mut out = Vec::new();
+        clipboard_io::Response { op, status, id, terminator: term, ..Default::default() }
+            .encode(&mut out);
+        self.write_pty(&out);
+    }
+
+    fn kitty_clipboard_finish(&mut self, id: &str, status: clipboard_io::Status, bel: bool) {
+        self.kitty_clipboard_respond("write", status, id,
+            clipboard_io::Terminator::from_bel(bel));
+        self.kitty_clipboard_write = None;
     }
 
     fn write_pty(&mut self, bytes: &[u8]) {
@@ -1279,6 +1576,9 @@ impl Handler for TerminalHandler<'_> {
             Action::FullReset => {
                 let sync = self.terminal.modes.get(Mode::synchronized_output);
                 self.terminal.fullReset();
+                // Upstream RIS drops every Kitty clipboard session grant.
+                self.kitty_clipboard_grants.clear();
+                self.kitty_clipboard_write = None;
                 if sync {
                     self.render_hold(false);
                 }
@@ -1517,9 +1817,15 @@ impl Handler for TerminalHandler<'_> {
             Action::RequestXtChecksum(_)
             | Action::ColorOperation(_)
             | Action::KittyColorReport(_)
-            | Action::KittyClipboard(_)
-            | Action::KittyDnd(_)
-            | Action::ClipboardContents(_) => Ok(()), // handled below where encoders exist
+            | Action::KittyDnd(_) => Ok(()), // handled below where encoders exist
+            Action::ClipboardContents(c) => {
+                self.clipboard_contents(c.kind, &c.data, c.bel);
+                Ok(())
+            }
+            Action::KittyClipboard(req) => {
+                self.kitty_clipboard(&req);
+                Ok(())
+            }
             // T-0194: kitty graphics APC is dispatched through
             // Terminal.kittyGraphics against Screen.kitty_images. Other APC
             // and all DCS protocols have no Rust owner on this seam.
@@ -1564,8 +1870,7 @@ impl Handler for TerminalHandler<'_> {
             | Action::ProgressReport(_)
             | Action::ProgramStatus(_)
             | Action::ResizeWindow(_)
-            | Action::RequestXtChecksum(_)
-            | Action::ClipboardContents(_) => Ok(()), // write_pty effect absent
+            | Action::RequestXtChecksum(_) => Ok(()), // write_pty effect absent
             Action::WindowTitle(w) => {
                 // Upstream truncates to max_title_len = 1024 (DoS guard).
                 const MAX_TITLE_LEN: usize = 1024;

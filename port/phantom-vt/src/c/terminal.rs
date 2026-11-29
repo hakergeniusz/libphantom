@@ -2991,4 +2991,136 @@ mod tests {
         free(t);
     }
 
+    // W7 lane C: portable B1 blocks whose backing bodies already exist in
+    // the owned C wrapper. Exact upstream literals and outcomes are kept.
+
+    #[test] // upstream test: "set mode default updates current and reset value"
+    fn set_mode_default_updates_current_and_reset_value() {
+        let t = live(80, 24);
+        // upstream tag: 2027 DEC private -> modes.ModeTag { value=2027, ansi=false }
+        let mut config = ModeConfig { mode: 2027u16, value: true };
+        assert_eq!(Result::success, set(t, OptionKey::MODE_DEFAULT, Some(&config as *const _ as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(w.terminal.modes.get(Mode::grapheme_cluster));
+            assert!(w.terminal.modes.getDefault(Mode::grapheme_cluster));
+        }
+        config.value = false;
+        assert_eq!(Result::success, set(t, OptionKey::MODE, Some(&config as *const _ as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(!w.terminal.modes.get(Mode::grapheme_cluster));
+            assert!(w.terminal.modes.getDefault(Mode::grapheme_cluster));
+        }
+        config.value = true;
+        assert_eq!(Result::success, set(t, OptionKey::MODE_DEFAULT, Some(&config as *const _ as *const c_void)));
+        assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.modes.get(Mode::grapheme_cluster));
+        config.value = false;
+        assert_eq!(Result::success, set(t, OptionKey::MODE, Some(&config as *const _ as *const c_void)));
+        vt_write(t, Some(b"\x1bc")); // RIS restores the configured default
+        assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.modes.get(Mode::grapheme_cluster));
+        config.value = false;
+        assert_eq!(Result::success, set(t, OptionKey::MODE_DEFAULT, Some(&config as *const _ as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(!w.terminal.modes.get(Mode::grapheme_cluster));
+            assert!(!w.terminal.modes.getDefault(Mode::grapheme_cluster));
+        }
+        free(t);
+    }
+
+    #[test] // upstream test: "set mode default validates configuration"
+    fn set_mode_default_validates_configuration() {
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, set(t, OptionKey::MODE_DEFAULT, None));
+        let mut config = ModeConfig { mode: 9999u16, value: true };
+        assert_eq!(Result::invalid_value, set(t, OptionKey::MODE_DEFAULT, Some(&config as *const _ as *const c_void)));
+        config.mode = 1047u16; // alt_screen is not default-configurable
+        assert_eq!(Result::invalid_value, set(t, OptionKey::MODE_DEFAULT, Some(&config as *const _ as *const c_void)));
+        free(t);
+    }
+
+    #[test] // upstream test: "set and get mode validate configuration"
+    fn set_and_get_mode_validate_configuration() {
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, set(t, OptionKey::MODE, None));
+        assert_eq!(Result::invalid_value, get(t, TerminalData::MODE, None));
+        let mut config = ModeConfig { mode: 9999u16, value: true };
+        assert_eq!(Result::invalid_value, set(t, OptionKey::MODE, Some(&config as *const _ as *const c_void)));
+        assert_eq!(Result::invalid_value, get(t, TerminalData::MODE, Some(&mut config as *mut _ as *mut c_void)));
+        free(t);
+    }
+
+    #[test] // upstream test: "resize updates pixel dimensions"
+    fn resize_updates_pixel_dimensions() {
+        let t = live(80, 24);
+        assert_eq!(Result::success, resize(t, 80, 24, 9, 18));
+        let w = TerminalWrapper::from_ptr(t).unwrap();
+        assert_eq!(80u32 * 9, w.terminal.width_px);
+        assert_eq!(24u32 * 18, w.terminal.height_px);
+        free(t);
+    }
+
+    #[test] // upstream test: "resize pixel overflow saturates"
+    fn resize_pixel_overflow_saturates() {
+        let t = live(80, 24);
+        assert_eq!(Result::success, resize(t, 100, 40, u32::MAX, u32::MAX));
+        let w = TerminalWrapper::from_ptr(t).unwrap();
+        assert_eq!(u32::MAX, w.terminal.width_px);
+        assert_eq!(u32::MAX, w.terminal.height_px);
+        free(t);
+    }
+
+    #[test] // upstream test: "resize disables synchronized output"
+    fn resize_disables_synchronized_output() {
+        let t = live(80, 24);
+        TerminalWrapper::from_ptr(t).unwrap().terminal.modes.set(Mode::synchronized_output, true);
+        // The terminal-level reset runs even when the grid does not change.
+        assert_eq!(Result::success, resize(t, 80, 24, 9, 18));
+        assert!(!TerminalWrapper::from_ptr(t).unwrap().terminal.modes.get(Mode::synchronized_output));
+        free(t);
+    }
+
+    #[test] // upstream test: "resize sends in-band size report"
+    fn resize_sends_in_band_size_report() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        TerminalWrapper::from_ptr(t).unwrap().terminal.modes.set(Mode::in_band_size_reports, true);
+        assert_eq!(Result::success, resize(t, 100, 40, 9, 18));
+        // height_px = 40*18 = 720, width_px = 100*9 = 900.
+        assert_eq!(b"\x1B[48;40;100;720;900t".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "resize no size report without mode 2048"
+    fn resize_no_size_report_without_mode_2048() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, resize(t, 100, 40, 9, 18));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "resize in-band report without write_pty callback"
+    fn resize_in_band_report_without_write_pty_callback() {
+        let t = live(80, 24);
+        TerminalWrapper::from_ptr(t).unwrap().terminal.modes.set(Mode::in_band_size_reports, true);
+        assert_eq!(Result::success, resize(t, 100, 40, 9, 18));
+        free(t);
+    }
+
+    #[test] // upstream test: "grid_ref out of bounds"
+    fn grid_ref_out_of_bounds() {
+        let t = live(80, 24);
+        let mut out_ref = CGridRef::default();
+        assert_eq!(
+            Result::invalid_value,
+            grid_ref(t, Point { tag: PointTag::Active, coordinate: Coordinate { x: 100, y: 0 } }, Some(&mut out_ref))
+        );
+        free(t);
+    }
+
+
 }

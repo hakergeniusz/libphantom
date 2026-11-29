@@ -3,8 +3,9 @@
 // Port date: 2026-11-28
 //! Byte-in/action-out stream processor (scalar path, D8).
 
-use super::{Action, ApcEnd, Boundary, BoundarySet, Csi, CursorMovement, CursorPos, Handler,
-            Margin, Parser, ParserAction, Print, SetAttributes, SizeReportStyle, Stop, Pending};
+use super::{Action, ApcEnd, Boundary, BoundarySet, ClipboardContents, Csi, CursorMovement,
+            CursorPos, Handler, KittyClipboardRequest, Margin, Parser, ParserAction, Print,
+            SetAttributes, SizeReportStyle, Stop, Pending};
 use super::parser::ParserState;
 use super::utf8_decoder::UTF8Decoder;
 
@@ -398,6 +399,14 @@ impl<H: Handler> Stream<H> {
             Command::ConemuProgressReport(p) => Action::ProgressReport(p),
             Command::ProgramStatus(p) => Action::ProgramStatus(p),
             Command::SemanticPrompt(p) => Action::SemanticPrompt(p),
+            Command::ClipboardContents { kind, data, terminator } => {
+                let bel = matches!(terminator, crate::osc::Terminator::Bel);
+                Action::ClipboardContents(ClipboardContents { kind, data, bel })
+            }
+            Command::KittyClipboardProtocol(protocol) => {
+                let bel = matches!(self.parser.osc_parser.terminator, crate::osc::Terminator::Bel);
+                Action::KittyClipboard(KittyClipboardRequest { protocol, bel })
+            }
             _ => return Ok(()),
         };
         self.handler.vt(a)
