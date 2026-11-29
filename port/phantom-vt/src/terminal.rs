@@ -1585,9 +1585,24 @@ impl Terminal {
             Slot::GR => self.charset.gr = slot,
         }
     }
-    /// Upstream `Terminal.setProtectedMode`.
+    /// Upstream `Terminal.setProtectedMode` (Terminal.zig:2757):
+    /// `.off` clears the active cursor's protected bit but deliberately
+    /// keeps the most recent mode; ISO/DEC set both.
     pub fn setProtectedMode(&mut self, mode: crate::stream::ansi::ProtectedMode) {
-        todo!()
+        use crate::stream::ansi::ProtectedMode as P;
+        if let Some(screen) = self.screens.activeScreenMut() {
+            match mode {
+                P::Off => screen.cursor.protected = false,
+                P::Iso => {
+                    screen.cursor.protected = true;
+                    screen.protected_mode = P::Iso;
+                }
+                P::Dec => {
+                    screen.cursor.protected = true;
+                    screen.protected_mode = P::Dec;
+                }
+            }
+        }
     }
     /// Upstream `Terminal.semanticPrompt` (Terminal.zig:2784). T-0180 takes
     /// the converted effect event; the fresh-line layout rule is applied on
@@ -1972,6 +1987,7 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             pending_wrap: false,
             ..Default::default()
         },
+        protected_mode: crate::stream::ansi::ProtectedMode::Off,
         // T-0191: targeted field addition only; the fallback keeps the
         // upstream default storage (Screen.zig:78, Init at :348).
         kitty_images: crate::kitty::graphics_storage::ImageStorage::default(),
@@ -2318,5 +2334,45 @@ mod lifecycle_tests {
         assert_eq!(0, s.viewport_pin.node);
         assert_eq!(0, s.viewport_pin.y);
         assert_eq!(0, s.viewport_pin.x);
+    }
+}
+
+#[cfg(test)]
+mod protected_mode_tests {
+    use super::*;
+    use crate::stream::ansi::ProtectedMode as P;
+
+    fn terminal() -> Terminal {
+        Terminal::init(Options {
+            cols: 80,
+            rows: 24,
+            ..Options::default()
+        })
+        .unwrap()
+    }
+
+    // upstream test: "Terminal: setProtectedMode" (Terminal.zig:11320-11340).
+    // `.off` clears the cursor bit but never resets the stored mode
+    // (Terminal.zig:2757-2762).
+    #[test]
+    fn set_protected_mode_matches_upstream_sticky_mode() {
+        let mut t = terminal();
+        assert!(!t.screens.activeScreen().unwrap().cursor.protected);
+        assert_eq!(P::Off, t.screens.activeScreen().unwrap().protected_mode);
+
+        t.setProtectedMode(P::Iso);
+        let s = t.screens.activeScreen().unwrap();
+        assert!(s.cursor.protected);
+        assert_eq!(P::Iso, s.protected_mode);
+
+        t.setProtectedMode(P::Dec);
+        let s = t.screens.activeScreen().unwrap();
+        assert!(s.cursor.protected);
+        assert_eq!(P::Dec, s.protected_mode);
+
+        t.setProtectedMode(P::Off);
+        let s = t.screens.activeScreen().unwrap();
+        assert!(!s.cursor.protected);
+        assert_eq!(P::Dec, s.protected_mode);
     }
 }

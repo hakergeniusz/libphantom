@@ -203,6 +203,10 @@ pub struct MemoryUsage {
 pub struct Screen {
     pub pages: crate::page::PageList,
     pub cursor: Cursor,
+    /// Upstream `Screen.protected_mode` (Screen.zig:72). `Off` is the init
+    /// default; once ISO/DEC protection is selected, upstream never resets
+    /// this field to `.off` (only `Screen.reset` does).
+    pub protected_mode: crate::stream::ansi::ProtectedMode,
     /// Upstream `Screen.kitty_images` (Screen.zig:78). Per-screen Kitty
     /// graphics protocol storage: images, placements and the byte ledger.
     pub kitty_images: crate::kitty::graphics_storage::ImageStorage,
@@ -239,6 +243,7 @@ impl Screen {
         Ok(Screen {
             pages,
             cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false, ..Default::default() },
+            protected_mode: crate::stream::ansi::ProtectedMode::Off,
             kitty_images,
         })
     }
@@ -293,6 +298,7 @@ impl Screen {
         self.cursor.pen = style::Style::empty();
         self.cursor.style_id = default_id;
         self.cursor.protected = false;
+        self.protected_mode = crate::stream::ansi::ProtectedMode::Off;
         self.cursor.hyperlink_id = 0;
         self.cursor.semantic_content = body::SemanticContent::Output;
         self.cursor.semantic_content_clear_eol = false;
@@ -323,6 +329,9 @@ impl Screen {
                 ..Default::default()
             },
             cursor: self.cursor,
+            // Upstream `Screen.clone` (Screen.zig:525) starts with the
+            // default protection mode rather than copying it.
+            protected_mode: crate::stream::ansi::ProtectedMode::Off,
             kitty_images: crate::kitty::graphics_storage::ImageStorage::default(),
         })
     }
