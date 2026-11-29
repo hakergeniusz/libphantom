@@ -179,6 +179,14 @@ impl Cell {
         }
     }
 
+    /// Upstream `Cell.semantic_content` field setter (page.zig:2475).
+    #[inline]
+    pub fn withSemanticContent(mut self, content: SemanticContent) -> Cell {
+        self.0 = (self.0 & !(CONTENT_TAG_MASK << SEMANTIC_SHIFT))
+            | ((content as u64) << SEMANTIC_SHIFT);
+        self
+    }
+
     // page.zig:2652 `hasText`: false for blank codepoints and bg-color cells.
     #[inline]
     pub fn hasText(self) -> bool {

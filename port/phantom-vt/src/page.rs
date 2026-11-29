@@ -320,6 +320,11 @@ impl Cell {
     pub fn semanticContent(self) -> cell::SemanticContent {
         cell_bits(self).semanticContent()
     }
+    /// Upstream `Cell.semantic_content` field setter.
+    pub fn withSemanticContent(mut self, content: cell::SemanticContent) -> Cell {
+        self.0 = cell_bits(self).withSemanticContent(content).0;
+        self
+    }
     /// Per-cell dirty marker (Rust stand-in for upstream's per-row dirty bit).
     pub fn isDirty(self) -> bool {
         self.0 & CELL_DIRTY_BIT != 0
@@ -733,6 +738,8 @@ pub enum Scroll {
     Active,
     /// Upstream `.row = n`: absolute screen row.
     ToRow(u32),
+    /// Upstream `.delta_prompt = n`: jump n prompt rows.
+    DeltaPrompt(isize),
 }
 
 #[derive(Debug)]
@@ -1005,6 +1012,7 @@ impl PageList {
             Scroll::Up(n) => self.scroll_delta(-(n.min(isize::MAX as usize) as isize)),
             Scroll::Down(n) => self.scroll_delta(n.min(isize::MAX as usize) as isize),
             Scroll::ToViewport(_) => {}
+            Scroll::DeltaPrompt(n) => self.scroll_prompt(n),
         }
     }
 
@@ -2262,6 +2270,110 @@ impl PageList {
 
 
 impl PageList {
+
+    // Upstream PageList.scrollPrompt (PageList.zig:3723).
+    fn scroll_prompt(&mut self, delta: isize) {
+        if delta == 0 { return; }
+        let top = self.topLeft(PointTag::Viewport);
+        let start_abs = self.pages_before(top.node) + top.y as usize;
+        let prompts = self.prompt_pins(
+            if delta > 0 { Direction::RightDown } else { Direction::LeftUp },
+            PointTag::Screen, top.x,
+        );
+        let mut candidates: Vec<usize> = prompts.iter()
+            .map(|p| self.pages_before(p.node) + p.y as usize)
+            .filter(|&y| if delta > 0 { y > start_abs } else { y < start_abs })
+            .collect();
+        if delta > 0 { candidates.sort_unstable(); } else { candidates.sort_unstable_by(|a,b| b.cmp(a)); }
+        let Some(&target_abs) = candidates.get((delta.unsigned_abs() - 1).min(candidates.len().saturating_sub(1))) else { return; };
+        let mut target = top;
+        for (i, page) in self.pages.iter().enumerate() {
+            if target_abs < self.pages_before(i) + page.size.rows as usize {
+                target = Pin { node: i, y: (target_abs - self.pages_before(i)) as CellCountInt,
+                    x: 0, serial: self.pool.nodes.get(i).map_or(0, |n| n.serial), garbage: false };
+                break;
+            }
+        }
+        if self.pin_is_active(target) { self.viewport = Viewport::Active; }
+        else { self.viewport_pin = target; self.viewport = Viewport::Pin; self.viewport_pin_row_offset = None; }
+    }
+    // Upstream PageList.highlightSemanticContent (PageList.zig:6886).
+    // Returns the (start, end) screen pins of the run (highlight.Untracked).
+    pub fn highlight_semantic_content(&self, at: Pin, content: cell::SemanticContent) -> Option<(Pin, Pin)> {
+        use cell::SemanticContent as SC;
+        let start_abs = self.pages_before(at.node) + at.y as usize;
+        let next_prompt = self.prompt_pins(Direction::RightDown, PointTag::Screen, at.x)
+            .iter().map(|p| self.pages_before(p.node) + p.y as usize)
+            .filter(|&y| y > start_abs).min();
+        let end_abs = match next_prompt { Some(y) => y - 1, None => self.total_rows.saturating_sub(1) };
+        let pin_at = |x: usize, y: usize| Pin { node: 0,
+            y: y.min(u16::MAX as usize) as CellCountInt,
+            x: x.min(self.opts.cols.saturating_sub(1) as usize) as CellCountInt,
+            serial: 0, garbage: false };
+        let mut start: Option<(usize, usize)> = None;
+        let mut last: Option<(usize, usize)> = None;
+        for y in start_abs..=end_abs {
+            for x in 0..self.opts.cols as usize {
+                if y == start_abs && x < at.x as usize { continue; }
+                let Some(cell) = self.cell_at_screen(y, x) else { continue; };
+                let sc = cell.semanticContent();
+                match content {
+                    SC::Prompt => {
+                        if start.is_none() { start = Some((y, 0)); last = Some((y, at.x as usize)); }
+                        match sc {
+                            SC::Prompt | SC::Input => last = Some((y, x)),
+                            SC::Output => {
+                                let (sy, sx) = start.unwrap(); let (ey, ex) = last.unwrap_or((sy, sx));
+                                return Some((pin_at(sx, sy), pin_at(ex, ey)));
+                            }
+                        }
+                    }
+                    SC::Input => {
+                        match sc {
+                            SC::Prompt => {}
+                            SC::Input => { if start.is_none() { start = Some((y, x)); } last = Some((y, x)); }
+                            SC::Output => {
+                                if start.is_none() { return None; }
+                                let (sy, sx) = start.unwrap(); let (ey, ex) = last.unwrap_or((sy, sx));
+                                return Some((pin_at(sx, sy), pin_at(ex, ey)));
+                            }
+                        }
+                    }
+                    SC::Output => {
+                        match sc {
+                            SC::Prompt | SC::Input => {
+                                if let (Some((sy, sx)), Some((ey, ex))) = (start, last) {
+                                    return Some((pin_at(sx, sy), pin_at(ex, ey)));
+                                }
+                            }
+                            SC::Output => {
+                                if !cell_bits(cell).hasText() { continue; }
+                                if start.is_none() { start = Some((y, x)); }
+                                last = Some((y, x));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        match (start, last) {
+            (Some((sy, sx)), Some((ey, ex))) => Some((pin_at(sx, sy), pin_at(ex, ey))),
+            _ => None,
+        }
+    }
+
+    // Cell at an absolute screen coordinate (single-resident-page model).
+    fn cell_at_screen(&self, y: usize, x: usize) -> Option<Cell> {
+        let mut remaining = y;
+        for page in &self.pages {
+            if remaining < page.size.rows as usize {
+                let idx = remaining * page.size.cols as usize + x.min(page.size.cols as usize - 1);
+                return page.cells.get(idx).copied();
+            }
+            remaining -= page.size.rows as usize;
+        }
+        None
+    }
     /// Upstream promptIterator with an inclusive limit pin. The Rust seam
     /// returns the whole Vec of prompt pins, so the limit is applied by
     /// filtering absolute screen rows.
@@ -2320,6 +2432,11 @@ impl PageList {
         chunks
     }
 }
+
+#[cfg(test)]
+mod highlight_tests;
+#[cfg(test)]
+mod jump_tests;
 
 #[cfg(test)]
 #[allow(non_snake_case)]

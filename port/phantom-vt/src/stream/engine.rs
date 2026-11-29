@@ -409,7 +409,9 @@ impl<H: Handler> Stream<H> {
             }
             Command::Unknown(u) => {
                 let bel = matches!(self.parser.osc_parser.terminator, crate::osc::Terminator::Bel);
-                Action::OscUnknown(super::OscUnknown { content: u.data, bel })
+                Action::OscUnknown(super::OscUnknown {
+                    content: u.data, bel, truncated: self.parser.osc_parser.unknown_truncated(),
+                })
             }
             _ => return Ok(()),
         };

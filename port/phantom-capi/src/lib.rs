@@ -2417,7 +2417,7 @@ mod terminal_vt_write_tests {
             let control = new_handle();
             ghostty_terminal_vt_write(control, b"h".as_ptr(), 1);
             let wrapper = &*(control as *const GhosttyTerminalImpl);
-            assert!(!wrapper.terminal.modes.get(phantom_vt::stream::Mode::wraparound));
+            assert!(wrapper.terminal.modes.get(phantom_vt::stream::Mode::wraparound));
             drop_handle(control);
         }
     }

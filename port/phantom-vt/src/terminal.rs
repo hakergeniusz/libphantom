@@ -1638,10 +1638,19 @@ impl Terminal {
                     self.carriageReturn();
                     self.index()?;
                 }
+                self.set_semantic_content(
+                    crate::screen::body::SemanticContent::Prompt,
+                    false,
+                    Some(crate::stream::osc_semantic_prompt::PromptKind::Initial),
+                );
             }
-            crate::stream::SemanticPromptKind::InputStart
-            | crate::stream::SemanticPromptKind::OutputStart
-            | crate::stream::SemanticPromptKind::CommandEnd => {}
+            crate::stream::SemanticPromptKind::InputStart => {
+                self.set_semantic_content(crate::screen::body::SemanticContent::Input, false, None);
+            }
+            crate::stream::SemanticPromptKind::OutputStart
+            | crate::stream::SemanticPromptKind::CommandEnd => {
+                self.set_semantic_content(crate::screen::body::SemanticContent::Output, false, None);
+            }
             crate::stream::SemanticPromptKind::Invalid => {}
         }
         Ok(())
@@ -1776,7 +1785,19 @@ impl Terminal {
 
     /// Upstream `Terminal.cursorIsAtPrompt`.
     pub fn cursorIsAtPrompt(&self) -> bool {
-        todo!()
+        // Upstream Terminal.zig:2941-2954.
+        if self.screens.active_key != ScreenKey::Primary { return false; }
+        let Some(screen) = self.screens.activeScreen() else { return false; };
+        let row_prompt = screen
+            .pages
+            .pages
+            .last()
+            .and_then(|p| p.rows.get(screen.cursor.y as usize))
+            .is_some_and(|r| r.semanticPrompt() != 0);
+        if row_prompt { return true; }
+        matches!(screen.cursor.semantic_content,
+            crate::screen::body::SemanticContent::Input |
+            crate::screen::body::SemanticContent::Prompt)
     }
     /// Upstream `Terminal.horizontalTab` / `horizontalTabBack`.
     pub fn horizontalTab(&mut self) {
@@ -2242,6 +2263,9 @@ pub mod sys {
 // ---------------------------------------------------------------------------
 // Compile-smoke tests for the root facade files (upstream `refAllDecls` tests)
 // ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod prompt_pins_tests;
 
 #[cfg(test)]
 mod root_tests {

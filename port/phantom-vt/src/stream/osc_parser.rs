@@ -218,6 +218,10 @@ impl Parser {
     }
 
     /// Mirrors upstream `Parser.end` (osc.zig:1092-1188).
+    pub fn unknown_truncated(&self) -> bool {
+        matches!(self.state, State::UnknownTruncated)
+    }
+
     pub fn end(&mut self, terminator_ch: Option<u8>) -> Option<Command> {
         if matches!(terminator_ch, Some(0x18 | 0x1a)) {
             return None;

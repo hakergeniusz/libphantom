@@ -262,7 +262,7 @@ impl PasteContents {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnknownSequenceEvent {
     Apc { content: Vec<u8>, truncated: bool },
-    Osc { content: Vec<u8>, bel: bool },
+    Osc { content: Vec<u8>, bel: bool, truncated: bool },
 }
 
 /// Upstream stream.Action.osc_unknown, with the OSC terminator carried.
@@ -270,6 +270,7 @@ pub enum UnknownSequenceEvent {
 pub struct OscUnknown {
     pub content: String,
     pub bel: bool,
+    pub truncated: bool,
 }
 
 /// Upstream stream.Action.kitty_clipboard plus its OSC terminator.
@@ -2050,7 +2051,7 @@ impl Handler for TerminalHandler<'_> {
                     if let Some(cb) = self.effects.unknown_sequence {
                         let mut content = u.content.into_bytes();
                         content.truncate(self.osc_unknown_max_bytes);
-                        cb(self, &UnknownSequenceEvent::Osc { content, bel: u.bel });
+                        cb(self, &UnknownSequenceEvent::Osc { content, bel: u.bel, truncated: u.truncated });
                     }
                 }
                 Ok(())

@@ -36,7 +36,7 @@ fn unknown(_: &mut TerminalHandler<'_>, value: &UnknownSequenceEvent) {
             CONTENT.with(|v| *v.borrow_mut() = content.clone());
             TRUNCATED.with(|v| v.set(*truncated));
         }
-        UnknownSequenceEvent::Osc { content, bel } => {
+        UnknownSequenceEvent::Osc { content, bel, .. } => {
             OSC_COUNT.with(|v| v.set(v.get() + 1));
             CONTENT.with(|v| *v.borrow_mut() = content.clone());
             BEL.with(|v| v.set(*bel));

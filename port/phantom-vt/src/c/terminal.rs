@@ -55,6 +55,8 @@ pub struct TerminalWrapper {
     /// addresses stand in for the C function pointers because `set` receives
     /// them through `*const c_void` (D11 section 1).
     pub c_effects: CEffects,
+    /// Upstream `Handler.apc_unknown_max_bytes` / `osc_unknown_max_bytes`.
+    pub unknown_max_bytes: usize,
     /// Upstream `Handler.terminfo_name` (stream_terminal.zig:160-165), copied
     /// out of the caller's `lib.String` by `set` (c/terminal.zig:1650).
     pub terminfo_name: Option<Vec<u8>>,
@@ -72,6 +74,11 @@ pub struct VtParserState {
     pub parser: crate::stream::parser::Parser,
     pub utf8decoder: crate::stream::utf8_decoder::UTF8Decoder,
     pub continuation: Option<crate::stream::Tracker>,
+    // Upstream Handler APC capture state must survive split `vt_write`
+    // calls just like parser/utf8/continuation state.
+    pub apc_active: bool,
+    pub apc_buf: Vec<u8>,
+    pub apc_unknown_truncated: bool,
 }
 
 impl Default for VtParserState {
@@ -80,6 +87,9 @@ impl Default for VtParserState {
             parser: crate::stream::parser::Parser::init(),
             utf8decoder: crate::stream::utf8_decoder::UTF8Decoder::default(),
             continuation: None,
+            apc_active: false,
+            apc_buf: Vec::new(),
+            apc_unknown_truncated: false,
         }
     }
 }
@@ -106,6 +116,7 @@ pub struct CEffects {
     pub device_attributes: Option<*const c_void>,
     pub clipboard_write: Option<*const c_void>,
     pub clipboard_read: Option<*const c_void>,
+    pub unknown_sequence: Option<*const c_void>,
 }
 
 impl Default for CEffects {
@@ -128,6 +139,7 @@ impl Default for CEffects {
             device_attributes: None,
             clipboard_write: None,
             clipboard_read: None,
+            unknown_sequence: None,
         }
     }
 }
@@ -305,6 +317,41 @@ pub struct CClipboardReadReply {
     pub available: *const CSlice,
     pub available_len: usize,
     pub remember: bool,
+}
+
+/// Upstream `c/terminal.zig:277` `UnknownStringSequence`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUnknownStringSequence {
+    pub truncated: bool,
+    pub content: CSlice,
+}
+
+/// Upstream `osc.zig:249` `Unknown.C` (`GhosttyTerminalUnknownOscSequence`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUnknownOscSequence {
+    pub truncated: bool,
+    pub content: CSlice,
+    pub terminator: i32,
+}
+
+/// Upstream `c/terminal.zig:298` tagged union value: a 128-byte payload with
+/// the two known variants overlaid (D11: `lib.TaggedUnion` -> repr(C) union).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union CUnknownSequenceValue {
+    pub apc: CUnknownStringSequence,
+    pub osc: CUnknownOscSequence,
+    pub padding: [u64; 16],
+}
+
+/// Upstream `c/terminal.zig:291` `UnknownSequence.C`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CUnknownSequence {
+    pub tag: i32,
+    pub value: CUnknownSequenceValue,
 }
 
 // Upstream `TerminalWrapper.fromHandler(handler)` (c/terminal.zig:100): the
@@ -725,6 +772,45 @@ fn trampoline_clipboard_read(
         f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_request);
     }
 }
+// Upstream Effects.UnknownSequenceFn (c/terminal.zig:810-826).
+type UnknownSequenceFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CUnknownSequence);
+
+/// Upstream Effects.unknownSequenceTrampoline (c/terminal.zig:810-826):
+/// the Rust UnknownSequenceEvent variants map onto the upstream tagged C
+/// union, including the OSC terminator (st=0, bel=1).
+fn trampoline_unknown_sequence(
+    _handler: &mut TerminalHandler<'_>,
+    event: &crate::stream::UnknownSequenceEvent,
+) {
+    let Some(wrapper) = active_wrapper() else { return };
+    let value = match event {
+        crate::stream::UnknownSequenceEvent::Apc { content, truncated } => CUnknownSequence {
+            tag: 0, // apc
+            value: CUnknownSequenceValue {
+                apc: CUnknownStringSequence {
+                    truncated: *truncated,
+                    content: CSlice { ptr: content.as_ptr(), len: content.len() },
+                },
+            },
+        },
+        crate::stream::UnknownSequenceEvent::Osc { content, bel, truncated } => CUnknownSequence {
+            tag: 1, // osc
+            value: CUnknownSequenceValue {
+                osc: CUnknownOscSequence {
+                    truncated: *truncated,
+                    content: CSlice { ptr: content.as_ptr(), len: content.len() },
+                    terminator: i32::from(*bel),
+                },
+            },
+        },
+    };
+    unsafe {
+        let Some(cb) = (*wrapper).c_effects.unknown_sequence else { return };
+        let f: UnknownSequenceFn = std::mem::transmute(cb);
+        f(wrapper as Terminal, (*wrapper).c_effects.userdata, &value);
+    }
+}
+
 /// Upstream `Effects.handler()` (c/terminal.zig:860-900): the C trampolines
 /// are installed on every live handler; each checks its own callback slot.
 fn c_handler_effects(wrapper: &TerminalWrapper) -> crate::stream::Effects {
@@ -751,6 +837,11 @@ fn c_handler_effects(wrapper: &TerminalWrapper) -> crate::stream::Effects {
         },
         clipboard_read: if wrapper.c_effects.clipboard_read.is_some() {
             Some(trampoline_clipboard_read)
+        } else {
+            None
+        },
+        unknown_sequence: if wrapper.c_effects.unknown_sequence.is_some() {
+            Some(trampoline_unknown_sequence)
         } else {
             None
         },
@@ -789,6 +880,7 @@ impl TerminalWrapper {
             vt_state: VtParserState::default(),
             c_effects: CEffects::default(),
             terminfo_name: None,
+            unknown_max_bytes: 0,
             kitty_keyboard_flags: 0,
             title_report: false,
             xt_checksum_report: false,
@@ -1016,6 +1108,7 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     let clipboard_write_max_bytes = wrapper.clipboard_write_max_bytes;
     let kitty_clipboard_write = wrapper.kitty_clipboard_write.take();
     let kitty_clipboard_grants = std::mem::take(&mut wrapper.kitty_clipboard_grants);
+    let unknown_max_bytes = wrapper.unknown_max_bytes;
     let effects = c_handler_effects(wrapper);
     let mut handler = TerminalHandler::init(&mut wrapper.terminal);
     handler.effects = effects;
@@ -1026,16 +1119,26 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     handler.kitty_clipboard_write_max_bytes = clipboard_write_max_bytes;
     handler.kitty_clipboard_write = kitty_clipboard_write;
     handler.kitty_clipboard_grants = kitty_clipboard_grants;
+    handler.apc_unknown_max_bytes = unknown_max_bytes;
+    handler.osc_unknown_max_bytes = unknown_max_bytes;
+    handler.apc_active = state.apc_active;
+    handler.apc_buf = state.apc_buf;
+    handler.apc_unknown_truncated = state.apc_unknown_truncated;
     let mut stream = crate::stream::Stream {
         parser: state.parser,
         handler,
         utf8decoder: state.utf8decoder,
         continuation: state.continuation,
     };
+    // Upstream Parser shares one unknown-capture limit with the handler.
+    stream.parser.osc_parser.unknown_max_bytes = unknown_max_bytes;
     let prev = ACTIVE_WRAPPER.replace(wrapper_ptr);
     let result = stream.write_slice(bytes);
     ACTIVE_WRAPPER.set(prev);
     let crate::stream::Stream { parser, mut handler, utf8decoder, continuation } = stream;
+    let apc_active = handler.apc_active;
+    let apc_buf = std::mem::take(&mut handler.apc_buf);
+    let apc_unknown_truncated = handler.apc_unknown_truncated;
     let semantic_failure = handler.semantic_failure || result.is_err();
     let terminfo_name = handler.terminfo_name.take();
     let kitty_keyboard_flags = handler.kitty_keyboard.current();
@@ -1044,10 +1147,13 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     let clipboard_write_max_bytes = handler.kitty_clipboard_write_max_bytes;
     let kitty_clipboard_write = handler.kitty_clipboard_write.take();
     let kitty_clipboard_grants = std::mem::take(&mut handler.kitty_clipboard_grants);
+    let unknown_max_bytes = handler.osc_unknown_max_bytes;
     drop(handler);
     let vt_ground = parser.state == crate::stream::parser::ParserState::Ground
         && utf8decoder.state == 0;
-    wrapper.vt_state = VtParserState { parser, utf8decoder, continuation };
+    wrapper.vt_state = VtParserState {
+        parser, utf8decoder, continuation, apc_active, apc_buf, apc_unknown_truncated,
+    };
     wrapper.terminfo_name = terminfo_name;
     wrapper.kitty_keyboard_flags = kitty_keyboard_flags;
     wrapper.title_report = title_report;
@@ -1055,6 +1161,7 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     wrapper.clipboard_write_max_bytes = clipboard_write_max_bytes;
     wrapper.kitty_clipboard_write = kitty_clipboard_write;
     wrapper.kitty_clipboard_grants = kitty_clipboard_grants;
+    wrapper.unknown_max_bytes = unknown_max_bytes;
     wrapper.semantic_failure = semantic_failure;
     wrapper.vt_ground = vt_ground;
 }
@@ -1519,6 +1626,12 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             // Upstream c/terminal.zig:6600-6630: the clipboard callbacks and
             // the OSC 5522 write-size limit are plain wrapper slots.
             OptionKey::CLIPBOARD_WRITE => (*wrapper_ptr).c_effects.clipboard_write = value,
+            // Upstream c/terminal.zig:1782-1787: one limit for every unknown
+            // sequence type; NULL disables capture.
+            OptionKey::UNKNOWN_SEQUENCE => (*wrapper_ptr).c_effects.unknown_sequence = value,
+            OptionKey::UNKNOWN_MAX_BYTES => {
+                (*wrapper_ptr).unknown_max_bytes = value.map_or(0, |v| *(v as *const usize));
+            }
             OptionKey::CLIPBOARD_READ => (*wrapper_ptr).c_effects.clipboard_read = value,
             OptionKey::CLIPBOARD_WRITE_MAX_BYTES => {
                 (*wrapper_ptr).clipboard_write_max_bytes =
@@ -3817,6 +3930,171 @@ mod tests {
             let w = TerminalWrapper::from_ptr(t).unwrap();
             assert!(clip_effects(w).clipboard_read.is_none());
         }
+        free(t);
+    }
+
+
+    // ---- unknown_sequence C effect (upstream c/terminal.zig:6160) ----
+
+    #[derive(Debug, Clone, Default)]
+    struct UnknownCapture {
+        count: usize,
+        terminal: Terminal,
+        userdata: *mut c_void,
+        tag: i32,
+        truncated: bool,
+        terminator: i32,
+        content: Vec<u8>,
+    }
+    std::thread_local! {
+        static UNK: std::cell::RefCell<UnknownCapture> =
+            std::cell::RefCell::new(UnknownCapture::default());
+    }
+    fn reset_unk() {
+        UNK.with(|c| *c.borrow_mut() = UnknownCapture::default());
+    }
+    fn unk() -> UnknownCapture {
+        UNK.with(|c| c.borrow().clone())
+    }
+
+    unsafe extern "C" fn cb_unknown_sequence(
+        terminal_: Terminal,
+        ud: *mut c_void,
+        sequence: *const CUnknownSequence,
+    ) {
+        let s = &*sequence;
+        let (truncated, terminator, content) = if s.tag == 0 {
+            let apc = s.value.apc;
+            (apc.truncated, -1, apc.content.as_bytes().to_vec())
+        } else {
+            let osc = s.value.osc;
+            (osc.truncated, osc.terminator, osc.content.as_bytes().to_vec())
+        };
+        UNK.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.count += 1;
+            c.terminal = terminal_;
+            c.userdata = ud;
+            c.tag = s.tag;
+            c.truncated = truncated;
+            c.terminator = terminator;
+            c.content = content;
+        });
+    }
+
+    #[test] // upstream test: "set write_pty callback DECRQM"
+    fn set_write_pty_callback_decrqm() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 42;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        vt_write(t, Some(b"\x1B[?7$p"));
+        assert_eq!(b"\x1B[?7;1$y".to_vec(), cap_bytes());
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        vt_write(t, Some(b"\x1B[4h\x1B[4$p"));
+        assert_eq!(2, cap_count());
+        assert_eq!(b"\x1B[4;1$y".to_vec(), cap_bytes());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        free(t);
+    }
+
+    #[test] // upstream test: "set unknown_sequence callback"
+    fn set_unknown_sequence_callback() {
+        let t = live(80, 24);
+        reset_unk();
+        let mut sentinel: u8 = 101;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        let max_bytes: usize = 8;
+        assert_eq!(Result::success, set(t, OptionKey::UNKNOWN_MAX_BYTES, Some(&max_bytes as *const _ as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert_eq!(8, w.unknown_max_bytes);
+            assert!(clip_effects(w).unknown_sequence.is_none());
+        }
+
+        // A byte limit without a callback performs no external effect.
+        vt_write(t, Some(b"\x1B_abc;xy\x1B\\"));
+        assert_eq!(0, unk().count);
+
+        assert_eq!(Result::success, set(t, OptionKey::UNKNOWN_SEQUENCE, Some(cb_unknown_sequence as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).unknown_sequence.is_some());
+        }
+
+        // A complete APC split across C writes is reported once.
+        vt_write(t, Some(b"\x1B_abc;"));
+        assert_eq!(0, unk().count);
+        vt_write(t, Some(b"xy\x1B\\"));
+        {
+            let c = unk();
+            assert_eq!(1, c.count);
+            assert_eq!(t, c.terminal);
+            assert_eq!(&mut sentinel as *mut u8 as *mut c_void, c.userdata);
+            assert_eq!(0, c.tag);
+            assert!(!c.truncated);
+            assert_eq!(b"abc;xy".to_vec(), c.content);
+        }
+
+        // Content beyond the limit is omitted and marked truncated.
+        vt_write(t, Some(b"\x1B_abcdefghijkl\x1B\\"));
+        {
+            let c = unk();
+            assert_eq!(2, c.count);
+            assert!(c.truncated);
+            assert_eq!(b"abcdefgh".to_vec(), c.content);
+        }
+
+        // CAN aborts the APC and must not invoke the callback.
+        vt_write(t, Some(b"\x1B_abcdef\x18"));
+        assert_eq!(2, unk().count);
+
+        // Unknown OSCs share the callback and the byte limit.
+        vt_write(t, Some(b"\x1B]7400;x\x1B\\"));
+        {
+            let c = unk();
+            assert_eq!(3, c.count);
+            assert_eq!(1, c.tag);
+            assert!(!c.truncated);
+            assert_eq!(0, c.terminator); // st
+            assert_eq!(b"7400;x".to_vec(), c.content);
+        }
+        vt_write(t, Some(b"\x1B]7400;abcdef\x07"));
+        {
+            let c = unk();
+            assert_eq!(4, c.count);
+            assert_eq!(1, c.tag);
+            assert!(c.truncated);
+            assert_eq!(1, c.terminator); // bel
+            assert_eq!(b"7400;abc".to_vec(), c.content);
+        }
+
+        // Aborted unknown OSCs and supported OSCs are not reported.
+        vt_write(t, Some(b"\x1B]7400;x\x18\x1B]2;title\x07"));
+        assert_eq!(4, unk().count);
+
+        // Clearing the callback uninstalls the trampoline immediately.
+        assert_eq!(Result::success, set(t, OptionKey::UNKNOWN_SEQUENCE, None));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).unknown_sequence.is_none());
+        }
+        vt_write(t, Some(b"\x1B_abc;xy\x1B\\"));
+        vt_write(t, Some(b"\x1B]7400;x\x1B\\"));
+        assert_eq!(4, unk().count);
+
+        // A NULL limit disables capture even after reinstalling the callback.
+        assert_eq!(Result::success, set(t, OptionKey::UNKNOWN_SEQUENCE, Some(cb_unknown_sequence as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::UNKNOWN_MAX_BYTES, None));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert_eq!(0, w.unknown_max_bytes);
+        }
+        vt_write(t, Some(b"\x1B_abc;xy\x1B\\"));
+        vt_write(t, Some(b"\x1B]7400;x\x1B\\"));
+        assert_eq!(4, unk().count);
         free(t);
     }
 }

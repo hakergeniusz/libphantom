@@ -78,12 +78,15 @@ pub struct ModePacked(pub u64);
 /// ports the cursor-visibility (DECTCEM) bit, which is the mode the oracle
 /// dump observes and the blocker recorded in
 /// `notes/parity/full-core-fuzz.md` section 6. The other five are held back
-/// here because `port/phantom-capi/src/lib.rs:2420` still asserts
-/// `wraparound` is reset by default (a stale all-zero expectation owned by a
-/// sibling card); enabling them needs that assertion updated in the same
-/// change. See `notes/coverage/T-0186.md`.
-const DEFAULT_MODES: [Mode; 1] = [
-    Mode::cursor_visible, // DEC 25 DECTCEM
+/// W8-S2 enables all six and updates the stale C-API assertion in the same
+/// change; see `notes/coverage/T-0186.md` for the original scope note.
+const DEFAULT_MODES: [Mode; 6] = [
+    Mode::cursor_visible,             // DEC 25 DECTCEM
+    Mode::send_receive_mode,          // ANSI 12
+    Mode::wraparound,                 // DEC 7 DECAWM
+    Mode::mouse_alternate_scroll,     // DEC 1007
+    Mode::ignore_keypad_with_numlock, // DEC 1035
+    Mode::alt_esc_prefix,             // DEC 1036
 ];
 
 impl Default for ModePacked {
@@ -266,12 +269,12 @@ mod tests {
         ] {
             assert!(!defaults.get(mode), "unexpected default mode: {:?}", mode);
         }
-        // Held-back upstream `.default = true` entries (T-0186 scope note).
+        // All six upstream `.default = true` entries are now active (W8-S2).
         for mode in [
             Mode::send_receive_mode, Mode::wraparound, Mode::mouse_alternate_scroll,
             Mode::ignore_keypad_with_numlock, Mode::alt_esc_prefix,
         ] {
-            assert!(!defaults.get(mode), "held-back default mode: {:?}", mode);
+            assert!(defaults.get(mode), "missing default mode: {:?}", mode);
         }
     }
 
