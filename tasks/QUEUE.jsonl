@@ -111,3 +111,4 @@
 {"id":"T-0324","type":"w4","area":"W4-B2","title":"semantic_failure rows","status":"queued","deps":["T-0192","T-0194"],"outputs":[],"owner":null}
 {"id":"T-0325","type":"w4","area":"W4-B2","title":"DECRQSS lifetime rows","status":"queued","deps":["T-0192","T-0194","T-0324"],"outputs":[],"owner":null}
 {"id":"T-0326","type":"w4","area":"W4-B2","title":"persistent parser rows","status":"queued","deps":["T-0177","T-0192","T-0197"],"outputs":[],"owner":null}
+{"id":"T-0327","type":"w4","area":"W4-parity","title":"initial Kitty storage state parity bug","status":"queued","deps":["T-0320"],"outputs":["port/phantom-vt"],"owner":null}
