@@ -564,8 +564,10 @@ impl Screen {
         out
     }
 
-    /// Upstream `Screen.startHyperlink`: mark the cell under the cursor as a
-    /// hyperlink and intern its URI into the page's link set.
+    /// Upstream `Screen.startHyperlink` (Screen.zig:2739/2794): intern the
+    /// URI and record the active link on the cursor. It does NOT mark the
+    /// cell under the cursor; only `Terminal.writeCell` stamps the link onto
+    /// cells that are actually printed.
     pub fn startHyperlink(
         &mut self,
         link: Option<body::Hyperlink>,
@@ -591,30 +593,19 @@ impl Screen {
         if idx >= page.cells.len() {
             return Ok(());
         }
-        let mut cell = page.cells[idx];
-        page.insertHyperlink(&mut cell, &uri).map_err(|_| body::StartHyperlinkError::OutOfMemory)?;
-        page.cells[idx] = cell;
-        // Upstream `Cursor.hyperlink_id` follows the active OSC 8 link.
-        self.cursor.hyperlink_id = cell.hyperlinkId();
+        // Intern into a detached cell: upstream `startHyperlinkOnce` only
+        // inserts into the page's link set and saves the id on the cursor.
+        let mut active = crate::page::Cell(0);
+        page.insertHyperlink(&mut active, &uri)
+            .map_err(|_| body::StartHyperlinkError::OutOfMemory)?;
+        self.cursor.hyperlink_id = active.hyperlinkId();
         Ok(())
     }
 
-    /// Upstream `Screen.endHyperlink`: clear the hyperlink flag on the cursor
-    /// cell and release its reference in the page link set.
+    /// Upstream `Screen.endHyperlink` (Screen.zig:2820): drop the cursor's
+    /// active link only. Cells already carrying the link keep it; future
+    /// writes clear it through `Terminal.writeCell`.
     pub fn endHyperlink(&mut self) {
-        let y = self.cursor.y as usize;
-        let x = self.cursor.x as usize;
-        let Some(page) = self.pages.pages.last_mut() else { return };
-        if y >= page.rows.len() {
-            return;
-        }
-        let idx = y * page.size.cols as usize + x;
-        if idx >= page.cells.len() {
-            return;
-        }
-        let mut cell = page.cells[idx];
-        page.clearHyperlink(&mut cell);
-        page.cells[idx] = cell;
         self.cursor.hyperlink_id = 0;
     }
 
