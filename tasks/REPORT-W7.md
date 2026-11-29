@@ -76,8 +76,8 @@ Gate is 4,346; final shortfall is **1,436 blocks**.
 
 | Card | Full owned ledger | W7 added | Remaining after W7 (agent ledger) | Counting basis |
 |---|---:|---:|---:|---|
-| T-0192 | 542 | 25 | 499 | card ledger; lane A W7 total 40 includes T-0324 rows |
-| T-0193 | 756 | 89 | 585 | W6 section 3 basis; 60 + 19 + 10 in W7 |
+| T-0192 | 542 | 25 | 486 | entry basis 511 (countersigned W6) - 25 = 486; the earlier 499 implied an undocumented 524 entry basis |
+| T-0193 | 756 | 89 | 581 | entry basis 670 (countersigned W6) - 89 = 581; the earlier 585 implied an undocumented 674 entry basis |
 | T-0194 | 274 | 12 | 166 | C/kitty ledger; line C-effects rows counted once |
 | T-0195 | 680 | 22 | 572 | full owned ledger; W5's 592 superseded |
 | T-0322 | 30 | 0 | 3 | B2 ledger rows |
@@ -87,7 +87,11 @@ Gate is 4,346; final shortfall is **1,436 blocks**.
 | T-0326 | 28 | 3 | 25 | B2 ledger rows |
 
 W7 unique total is 166 after subtracting the one overlapping block 2735
-counted in both T-0323 and T-0324 ledgers.
+counted in both T-0323 and T-0324 ledgers. Countersign correction: the two
+per-card remainders above now chain exactly from the W6 books (511 - 25 = 486,
+670 - 89 = 581). The prior 499/585 figures implied an undocumented +13/+4
+re-basis and are withdrawn. The denominator top-line (166 unique,
+2,910 / 4,828) is unchanged and was independently verified.
 
 Per-card ledgers include legacy re-counted rows, so their sum is not the
 4,828-denominator shortfall; the authoritative shortfall is the denominator
