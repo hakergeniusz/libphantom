@@ -17,11 +17,23 @@ kills, no waivers, no comparator/dump/tolerance changes.
 
 ## 2. Waves and blocks closed
 
-_PENDING wave results._
+Wave 1 (commit `3ab6ed2`), guards green after the batch (workspace 2,722
+passed / 0 failed / 46 ignored, T-0300 251/251, T-0302 35/35, examples exit 0):
+
+| Batch | Card | Blocks closed | Remaining after wave |
+|---|---|---:|---:|
+| screen/page | T-0193 | 35 | 670 |
+| core/font/render | T-0195 | 1 | 596 (4-row accounting delta from W5's 592; denominator unchanged) |
+| **Total wave 1** | | **36** | |
 
 ## 3. Coverage on the 4,828 denominator
 
-_PENDING final wave counts._
+| Layer | Entry W6 | Closed in W6 | After W6 | Percent |
+|---|---:|---:|---:|---:|
+| All in-scope | 2,673 | +36 after wave 1 (final pending) | 2,709 / 4,828 after wave 1 | 56.1% |
+
+Gate remains 4,346 (90%); shortfall after wave 1 is 1,637 blocks.
+Final coverage and the precise card-owned remainder are filled after wave 2.
 
 ## 4. Redefined-gate table
 
