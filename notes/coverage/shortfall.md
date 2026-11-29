@@ -406,9 +406,10 @@ kitty/C card T-0194 and are not in this B2 bucket.
 These are the A1 allocator rows: the `FailingAllocator.fail_index` branch is
 unrepresentable on the thin Rust seam because `Vec` growth is infallible and
 `terminal::Allocator` is a zero-sized stand-in (W3-B2 D1). They are **not
-waived**: they are a proposal to `notes/coverage/second-ledger.md` for USER
-approval, with one-line justifications and compensating evidence. If the user
-declines, they become an explicit orchestrator fallible-seam card instead.
+waived**: they were proposed to `notes/coverage/second-ledger.md` and
+**APPROVED BY THE USER 2026-11-29** as 28 structural deviations, with one-line
+justifications and compensating evidence. The denominator stays 4,828 and the
+90% gate 4,346; no fallible-seam card was opened.
 
 | # | Upstream block | Code |
 |---:|---|---|
@@ -445,8 +446,8 @@ declines, they become an explicit orchestrator fallible-seam card instead.
 
 - Start: 2,400 / 4,828 (49.7%).
 - (a) 180 rows ported 1:1 -> 2,580 / 4,828 (53.4%) if every card lands.
-- (b) 28 rows proposed for structural-deviation approval; they are NOT counted
-  as ported and the denominator is NOT changed by this card. Even if the user
-  approves, the standing instruction keeps 4,828 / 4,346.
+- (b) 28 rows APPROVED 2026-11-29 as structural deviations (second ledger);
+  they are NOT counted as ported and the denominator is NOT changed. The
+  standing instruction keeps 4,828 / 4,346.
 - The 90% gate (4,346) still needs the B1 cards T-0192..T-0195 (2,220 rows).
   Decomposition itself changes no coverage number.

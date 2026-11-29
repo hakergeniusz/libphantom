@@ -4,10 +4,12 @@
 <!-- Upstream: src/terminal/dcs.zig @ c4b980bff796ec248a395241593779c5bfa08a29 -->
 <!-- Upstream: src/terminal/PageList.zig @ c4b980bff796ec248a395241593779c5bfa08a29 -->
 <!-- Upstream: src/terminal/c/terminal.zig @ c4b980bff796ec248a395241593779c5bfa08a29 -->
-# Second structural-deviation ledger (B2 remainder) - PROPOSAL ONLY
+# Second structural-deviation ledger (B2 remainder) - APPROVED
 
-Status: **SUBMITTED FOR USER APPROVAL, NOT APPROVED**. This card does not
-self-approve. Upstream pinned at `c4b980bff796ec248a395241593779c5bfa08a29`
+Status: **APPROVED BY USER 2026-11-29** (explicit ruling in the W5 kickoff:
+"Second ledger: APPROVE"). The 28 rows below are accepted structural
+deviations; no row is waived and the denominator stays 4,828 with the 90% gate
+4,346. This card did not self-approve. Upstream pinned at `c4b980bff796ec248a395241593779c5bfa08a29`
 (read-only, never rebased). Source: `notes/decisions/W3-B2.md` Decision 1,
 `notes/coverage/T-0184.md` appendix A (28 A1 rows). No block is waived; if
 approval is withheld, every row below becomes an explicit fallible-seam body
@@ -80,11 +82,12 @@ aborts)**, not a behavior difference in implemented paths.
 
 ## Approval mechanics
 
-- USER decision required: APPROVE (28 structural deviations; the denominator
-  stays 4,828 and the gate 4,346 under the standing W4 instruction) or DECLINE
-  (open one orchestrator card adding an explicit fallible seam and porting all
-  28 blocks 1:1).
+- USER decision: **APPROVE**, recorded 2026-11-29. Consequence: 28 structural
+  deviations; the denominator stays 4,828 and the gate 4,346 under the
+  standing instruction. DECLINE was not taken, so no fallible-seam card is
+  opened.
 - Condition on approval: evidence items 1-3 must remain green in every W4
   phase gate; if a compensating test is removed, the affected row lapses and
   returns to the queue (B3 precedent in `notes/coverage/shortfall.md`).
-- This file is a REQUEST. Do not mark APPROVED without an explicit user ruling.
+- Approval was granted by the user, not self-approval; this file was changed
+  from REQUEST to APPROVED only after that explicit ruling.
