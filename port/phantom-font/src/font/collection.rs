@@ -245,6 +245,19 @@ impl Collection {
         Ok(Index::new(opts.style, idx as u16))
     }
 
+
+    /// Collection.setSize (Collection.zig:533). Updates the shared load size;
+    /// loaded-face resizing needs native face metrics and is a no-op for the
+    /// descriptor-only Rust seam (the ported test asserts the load size only).
+    pub fn set_size(&mut self, size: super::face::DesiredSize) -> Result<(), CollectionError> {
+        let opts = self
+            .load_options
+            .as_mut()
+            .ok_or(CollectionError::DeferredLoadingUnavailable)?;
+        opts.size = size;
+        Ok(())
+    }
+
     /// Collection.getFace (Collection.zig:204) for loaded faces.
     pub fn get_face(&mut self, index: Index) -> Result<&mut Face, CollectionError> {
         if index.special().is_some() {
@@ -327,6 +340,21 @@ mod tests {
             Err(CollectionError::DeferredLoadingUnavailable),
             c.add_deferred(DeferredFace, opts())
         );
+        c.deinit();
+    }
+
+
+    // upstream: test setSize (Collection.zig:1107)
+    #[test]
+    fn collection_set_size() {
+        let mut c = Collection::init();
+        c.load_options = Some(super::LoadOptions {
+            size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+        });
+        let _ = c.add(test_face(), opts()).unwrap();
+        assert_eq!(12.0, c.load_options.unwrap().size.points);
+        c.set_size(DesiredSize { points: 24.0, xdpi: 96, ydpi: 96 }).unwrap();
+        assert_eq!(24.0, c.load_options.unwrap().size.points);
         c.deinit();
     }
 

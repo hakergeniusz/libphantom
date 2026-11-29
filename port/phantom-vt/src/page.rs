@@ -2260,6 +2260,67 @@ impl PageList {
     }
 }
 
+
+impl PageList {
+    /// Upstream promptIterator with an inclusive limit pin. The Rust seam
+    /// returns the whole Vec of prompt pins, so the limit is applied by
+    /// filtering absolute screen rows.
+    pub fn prompt_pins_limited(
+        &self,
+        direction: Direction,
+        tag: PointTag,
+        x: CellCountInt,
+        limit: Coordinate,
+    ) -> Vec<Pin> {
+        self.prompt_pins(direction, tag, x)
+            .into_iter()
+            .filter(|p| {
+                let absolute: usize = self.pages[..p.node.min(self.pages.len())]
+                    .iter()
+                    .map(|page| page.size.rows as usize)
+                    .sum::<usize>()
+                    .saturating_add(p.y as usize);
+                if direction == Direction::RightDown {
+                    absolute <= limit.y as usize
+                } else {
+                    absolute >= limit.y as usize
+                }
+            })
+            .collect()
+    }
+
+    /// Upstream PageIterator with a .count limit (inclusive row count).
+    pub fn page_chunks_count(&self, start: Pin, count: usize, direction: Direction) -> Vec<PageChunk> {
+        let mut chunks = Vec::new();
+        let mut remaining = count;
+        if remaining == 0 { return chunks; }
+        if direction == Direction::RightDown {
+            for node in start.node..self.pages.len() {
+                let rows = self.pages[node].size.rows as usize;
+                let from = if node == start.node { start.y as usize } else { 0 };
+                let to = rows.min(from + remaining);
+                if to > from {
+                    chunks.push(PageChunk { node, start: from, end: to });
+                    remaining -= to - from;
+                }
+                if remaining == 0 { break; }
+            }
+        } else {
+            for node in (0..=start.node.min(self.pages.len().saturating_sub(1))).rev() {
+                let rows = self.pages[node].size.rows as usize;
+                let to = if node == start.node { (start.y as usize + 1).min(rows) } else { rows };
+                let from = to.saturating_sub(remaining);
+                if to > from {
+                    chunks.push(PageChunk { node, start: from, end: to });
+                    remaining -= to - from;
+                }
+                if remaining == 0 { break; }
+            }
+        }
+        chunks
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -3945,5 +4006,62 @@ mod tests {
             Some(Coordinate { x: 0, y: 35 }),
         );
         assert_eq!(26, cloned.totalRows());
+    }
+
+    // Upstream test: "PageList promptIterator right_down limit inclusive"
+    // (PageList.zig:14091).
+    #[test]
+    fn PageList_promptIterator_right_down_limit_inclusive() {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 20, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].rows[5].setSemanticPrompt(1);
+        s.pages[0].rows[10].setSemanticPrompt(1);
+        let prompts = s.prompt_pins_limited(Direction::RightDown, PointTag::Screen, 0, Coordinate { x: 0, y: 5 });
+        let ys: Vec<_> = prompts.iter().map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y).collect();
+        assert_eq!(vec![5], ys);
+    }
+
+    // Upstream test: "PageList promptIterator left_up limit inclusive"
+    // (PageList.zig:14123).
+    #[test]
+    fn PageList_promptIterator_left_up_limit_inclusive() {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 20, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].rows[5].setSemanticPrompt(1);
+        s.pages[0].rows[10].setSemanticPrompt(1);
+        let prompts = s.prompt_pins_limited(Direction::LeftUp, PointTag::Screen, 0, Coordinate { x: 0, y: 10 });
+        let ys: Vec<_> = prompts.iter().map(|p| s.pointFromPin(PointTag::Screen, *p).unwrap().coord().y).collect();
+        assert_eq!(vec![10], ys);
+    }
+
+    // Upstream test: "PageList PageIterator reverse count includes row zero"
+    // (PageList.zig:13725).
+    #[test]
+    fn PageList_PageIterator_reverse_count_includes_row_zero() {
+        let s = PageList::init(PageListOptions { cols: 2, rows: 2, ..Default::default() }).unwrap();
+        let start = Pin { node: 0, y: 0, x: 0, serial: 0, garbage: false };
+        let chunks = s.page_chunks_count(start, 1, Direction::LeftUp);
+        assert_eq!(1, chunks.len());
+        assert_eq!(PageChunk { node: 0, start: 0, end: 1 }, chunks[0]);
+    }
+
+    // Upstream test: "PageList PageIterator count crosses page boundaries"
+    // (PageList.zig:13743).
+    #[test]
+    fn PageList_PageIterator_count_crosses_page_boundaries() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let cap_rows = s.pages[0].capacity.rows;
+        while s.pages[0].size.rows < cap_rows { assert_eq!(None, s.grow()); }
+        assert!(s.grow().is_some());
+        let first_rows = s.pages[0].size.rows as usize;
+        let start = Pin { node: 0, y: (first_rows - 1) as CellCountInt, x: 0, serial: 0, garbage: false };
+        let down = s.page_chunks_count(start, 2, Direction::RightDown);
+        assert_eq!(vec![
+            PageChunk { node: 0, start: first_rows - 1, end: first_rows },
+            PageChunk { node: 1, start: 0, end: 1 },
+        ], down);
+        let up = s.page_chunks_count(Pin { node: 1, y: 0, x: 0, serial: 0, garbage: false }, 2, Direction::LeftUp);
+        assert_eq!(vec![
+            PageChunk { node: 1, start: 0, end: 1 },
+            PageChunk { node: 0, start: first_rows - 1, end: first_rows },
+        ], up);
     }
 }

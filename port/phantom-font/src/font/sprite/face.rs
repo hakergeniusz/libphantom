@@ -91,6 +91,92 @@ impl Face {
     }
 }
 
+
+
+use super::super::atlas::Atlas;
+use super::canvas::{Canvas, COLOR_OFF, COLOR_ON};
+
+/// font.Glyph (Glyph.zig), the fields returned by sprite renderGlyph.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Glyph {
+    pub width: u32,
+    pub height: u32,
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub atlas_x: u32,
+    pub atlas_y: u32,
+}
+
+/// The three full-height cursor draw functions from draw/special.zig
+/// (cursor_rect:282, cursor_hollow_rect:300, cursor_bar:325).
+fn draw_special(cp: u32, canvas: &mut Canvas, width: u32, height: u32, cursor_thickness: u32) {
+    match cp {
+        CURSOR_RECT => canvas.rect(0, 0, width as i32, height as i32, COLOR_ON),
+        CURSOR_HOLLOW_RECT => {
+            canvas.rect(0, 0, width as i32, height as i32, COLOR_ON);
+            canvas.rect(
+                cursor_thickness as i32,
+                cursor_thickness as i32,
+                (width.saturating_sub(cursor_thickness * 2)) as i32,
+                (height.saturating_sub(cursor_thickness * 2)) as i32,
+                COLOR_OFF,
+            );
+        }
+        CURSOR_BAR => {
+            canvas.rect(
+                -(((cursor_thickness + 1) / 2) as i32),
+                0,
+                cursor_thickness as i32,
+                height as i32,
+                COLOR_ON,
+            );
+        }
+        _ => {}
+    }
+}
+
+const CURSOR_RECT: u32 = Sprite::CursorRect.codepoint();
+const CURSOR_HOLLOW_RECT: u32 = Sprite::CursorHollowRect.codepoint();
+const CURSOR_BAR: u32 = Sprite::CursorBar.codepoint();
+
+impl Face {
+    /// Sprite.Face.renderGlyph (sprite/Face.zig:174), specialized to the
+    /// rectangle-drawing cursor sprites exercised by the portable tests.
+    pub fn render_glyph(
+        &self,
+        atlas: &mut Atlas,
+        cp: u32,
+        cell_width: Option<u32>,
+    ) -> Glyph {
+        let metrics = self.metrics;
+        let width = match cell_width.unwrap_or(1) {
+            0 | 1 => metrics.cell_width,
+            w => metrics.cell_width * w,
+        };
+        let height = match cp {
+            CURSOR_RECT | CURSOR_HOLLOW_RECT | CURSOR_BAR => metrics.cursor_height,
+            _ => metrics.cell_height,
+        };
+        let padding_x = width / 4;
+        let padding_y = height / 4;
+        let mut canvas = Canvas::init(width, height, padding_x, padding_y);
+        draw_special(cp, &mut canvas, width, height, metrics.cursor_thickness);
+        let region = canvas.write_atlas(atlas).unwrap();
+        let offset_x = canvas.clip_left as i32 - padding_x as i32;
+        let offset_y = (region.height + canvas.clip_bottom) as i32
+            - padding_y as i32
+            + (metrics.cell_height as i32 - height as i32) / 2;
+        Glyph {
+            width: region.width,
+            height: region.height,
+            offset_x,
+            offset_y,
+            atlas_x: region.x,
+            atlas_y: region.y,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -102,6 +188,46 @@ mod tests {
         assert!(has_draw_fn(0x2500));
         assert!(has_draw_fn(0x2800));
         assert!(!has_draw_fn(0x2600));
+    }
+
+
+    // upstream: test "full height cursor sprites respect cursor height metric"
+    // (sprite/Face.zig:564). Asserts geometry only; no pixel comparison.
+    #[test]
+    fn full_height_cursor_sprites_respect_cursor_height_metric() {
+        use super::super::super::atlas::{Atlas, Format};
+        use super::super::super::metrics::{calc, FaceMetrics};
+
+        let mut atlas = Atlas::init(128, Format::Grayscale).unwrap();
+        let mut face = Face {
+            metrics: calc(FaceMetrics {
+                px_per_em: 16.0,
+                cell_width: 8.0,
+                ascent: 12.0,
+                descent: -4.0,
+                line_gap: 0.0,
+                underline_position: None,
+                underline_thickness: None,
+                strikethrough_position: None,
+                strikethrough_thickness: None,
+                cap_height: None,
+                ex_height: None,
+                ascii_height: None,
+                ic_width: None,
+            }),
+        };
+        assert_eq!(16, face.metrics.cell_height);
+
+        for (cursor_height, expected_height, expected_offset_y) in
+            [(12, 12, 14), (16, 16, 16), (20, 20, 18)]
+        {
+            face.metrics.cursor_height = cursor_height;
+            for cp in [CURSOR_BAR, CURSOR_RECT, CURSOR_HOLLOW_RECT] {
+                let glyph = face.render_glyph(&mut atlas, cp, None);
+                assert_eq!(expected_height, glyph.height);
+                assert_eq!(expected_offset_y, glyph.offset_y);
+            }
+        }
     }
 
     // upstream anonymous test (sprite/Face.zig:660): refAllDecls(@This()).

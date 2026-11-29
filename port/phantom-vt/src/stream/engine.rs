@@ -407,6 +407,10 @@ impl<H: Handler> Stream<H> {
                 let bel = matches!(self.parser.osc_parser.terminator, crate::osc::Terminator::Bel);
                 Action::KittyClipboard(KittyClipboardRequest { protocol, bel })
             }
+            Command::Unknown(u) => {
+                let bel = matches!(self.parser.osc_parser.terminator, crate::osc::Terminator::Bel);
+                Action::OscUnknown(super::OscUnknown { content: u.data, bel })
+            }
             _ => return Ok(()),
         };
         self.handler.vt(a)

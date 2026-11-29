@@ -4,6 +4,7 @@
 //! Special codepoints used for sprites rather than text.
 
 pub mod face;
+pub mod canvas;
 
 /// Sprites are special codepoints outside the Unicode range. Unicode maxes
 /// out at U+10FFFF (21 bits); the high 11 bits hide our special characters.
@@ -28,7 +29,7 @@ impl Sprite {
     pub const START: u32 = 0x10_FFFF + 1;
     pub const END: u32 = u32::MAX;
 
-    pub fn codepoint(self) -> u32 {
+    pub const fn codepoint(self) -> u32 {
         self as u32
     }
 }

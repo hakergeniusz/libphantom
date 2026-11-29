@@ -85,6 +85,9 @@ mod clipboard_effects_tests;
 // W7 wave-2: upstream stream_terminal.zig paste and fault-injection blocks.
 #[cfg(test)]
 mod paste_effects_tests;
+// W7 wave 3: upstream unknown APC/OSC effect callbacks.
+#[cfg(test)]
+mod unknown_effects_tests;
 
 pub use engine::Stream;
 
@@ -255,6 +258,20 @@ impl PasteContents {
     }
 }
 
+/// Upstream `Handler.UnknownSequence` (stream_terminal.zig:2529/2579).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnknownSequenceEvent {
+    Apc { content: Vec<u8>, truncated: bool },
+    Osc { content: Vec<u8>, bel: bool },
+}
+
+/// Upstream stream.Action.osc_unknown, with the OSC terminator carried.
+#[derive(Debug, Clone)]
+pub struct OscUnknown {
+    pub content: String,
+    pub bel: bool,
+}
+
 /// Upstream stream.Action.kitty_clipboard plus its OSC terminator.
 #[derive(Debug, Clone)]
 pub struct KittyClipboardRequest {
@@ -389,7 +406,7 @@ pub enum Action {
     KittyClipboard(KittyClipboardRequest),
     KittyDnd(crate::osc::KittyDndProtocol),
     ResizeWindow(ResizeWindow),
-    OscUnknown(crate::osc::Unknown),
+    OscUnknown(OscUnknown),
     MouseShapeReset,
     RequestXtChecksum(crate::terminal::XtChecksumRequest),
     XtChecksumExtension(XtChecksumExtension),
@@ -509,6 +526,8 @@ pub struct Effects {
     pub clipboard_write: Option<fn(&mut TerminalHandler<'_>, &clipboard_io::Write<'_>)>,
     /// Upstream `Effects.clipboard_read` (stream_terminal.zig:293).
     pub clipboard_read: Option<fn(&mut TerminalHandler<'_>, &clipboard_io::Read<'_>)>,
+    /// Upstream `Effects.unknown_sequence` (stream_terminal.zig:283-302).
+    pub unknown_sequence: Option<fn(&mut TerminalHandler<'_>, &UnknownSequenceEvent)>,
 }
 
 impl Default for Effects {
@@ -524,7 +543,7 @@ impl Effects {
             pwd_changed: None, progress_report: None, program_status: None,
             semantic_prompt: None, reset: None, resize_window: None, xtversion: None,
             render_hold: None,
-            clipboard_write: None, clipboard_read: None,
+            clipboard_write: None, clipboard_read: None, unknown_sequence: None,
         }
     }
 }
@@ -655,6 +674,11 @@ pub struct TerminalHandler<'a> {
     /// readonly seam's unknown-sequence callback (D11).
     pub apc_active: bool,
     pub apc_buf: Vec<u8>,
+    /// Upstream osc/apc unknown-capture bounds (0 disables capture). Kept on
+    /// the handler so the generic Stream literal in c/terminal.rs is stable.
+    pub osc_unknown_max_bytes: usize,
+    pub apc_unknown_max_bytes: usize,
+    pub apc_unknown_truncated: bool,
     /// Test-only fault point at the central `vtFallible` boundary (T-0184).
     /// Stands in for upstream forcing an allocation failure with
     /// `testing.FailingAllocator` while handling a terminal-owned update.
@@ -691,6 +715,9 @@ impl<'a> TerminalHandler<'a> {
             kitty_keyboard: KittyKeyboardState::default(),
             apc_active: false,
             apc_buf: Vec::new(),
+            osc_unknown_max_bytes: 0,
+            apc_unknown_max_bytes: 0,
+            apc_unknown_truncated: false,
             fail_next_vt: false,
             kitty_clipboard_write: None,
             kitty_clipboard_grants: clipboard_io::Grants::default(),
@@ -708,11 +735,18 @@ impl<'a> TerminalHandler<'a> {
     fn apc_start(&mut self) {
         self.apc_active = true;
         self.apc_buf.clear();
+        self.apc_unknown_truncated = false;
     }
 
     fn apc_put(&mut self, byte: u8) {
-        if self.apc_active && self.apc_buf.len() < 65 * 1024 * 1024 {
+        if !self.apc_active { return; }
+        let cap = if self.apc_unknown_max_bytes > 0 {
+            self.apc_unknown_max_bytes
+        } else { 65 * 1024 * 1024 };
+        if self.apc_buf.len() < cap {
             self.apc_buf.push(byte);
+        } else if self.apc_unknown_max_bytes > 0 {
+            self.apc_unknown_truncated = true;
         }
     }
 
@@ -732,9 +766,19 @@ impl<'a> TerminalHandler<'a> {
         }
         self.apc_active = false;
         let buf = std::mem::take(&mut self.apc_buf);
-        if !terminated || buf.first() != Some(&b'G') {
+        if !terminated { return; }
+        let is_known = buf.first() == Some(&b'G') ||
+            buf.starts_with(crate::stream::apc_handler::GLYPH_IDENTIFIER);
+        if !is_known {
+            if self.apc_unknown_max_bytes > 0 && !buf.is_empty() {
+                let truncated = self.apc_unknown_truncated;
+                if let Some(cb) = self.effects.unknown_sequence {
+                    cb(self, &UnknownSequenceEvent::Apc { content: buf, truncated });
+                }
+            }
             return;
         }
+        if buf.first() != Some(&b'G') { return; }
         let mut parser = crate::kitty::graphics_command::Parser::init(65 * 1024 * 1024);
         let cmd = match parser.feed_slice(&buf[1..]).and_then(|_| parser.complete()) {
             Ok(cmd) => cmd,
@@ -2001,7 +2045,16 @@ impl Handler for TerminalHandler<'_> {
                 if let Some(cmd) = self.dcs_handler.unhook() { self.dcs_command(cmd); }
                 Ok(())
             }
-            Action::OscUnknown(_) => Ok(()), // unknown_sequence callback absent
+            Action::OscUnknown(u) => {
+                if self.osc_unknown_max_bytes > 0 {
+                    if let Some(cb) = self.effects.unknown_sequence {
+                        let mut content = u.content.into_bytes();
+                        content.truncate(self.osc_unknown_max_bytes);
+                        cb(self, &UnknownSequenceEvent::Osc { content, bel: u.bel });
+                    }
+                }
+                Ok(())
+            }
             Action::SizeReport(_)
             | Action::TitlePush(_)
             | Action::TitlePop(_)

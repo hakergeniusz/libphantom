@@ -881,6 +881,28 @@ impl Screen {
         self.pages.pool.pin(x, y.min(u16::MAX as u32) as u16)
     }
 
+    /// Upstream pin(.active) resolution: active coordinates start at the
+    /// first visible row, not at the top of scrollback.
+    pub fn active_pin(&self, x: u16, y: u32) -> Option<crate::page::Pin> {
+        let active_top = self.pages.total_rows.saturating_sub(self.pages.opts.rows as usize);
+        let absolute = active_top.saturating_add(y as usize);
+        let mut remaining = absolute;
+        for (node, page) in self.pages.pages.iter().enumerate() {
+            let rows = page.size.rows as usize;
+            if remaining < rows {
+                return Some(crate::page::Pin {
+                    node,
+                    y: remaining as crate::page::CellCountInt,
+                    x,
+                    serial: self.pages.pool.nodes.get(node).map_or(0, |n| n.serial),
+                    garbage: false,
+                });
+            }
+            remaining -= rows;
+        }
+        None
+    }
+
     /// Absolute row/column of a pin in the whole scrollback.
     fn pin_screen_coord(&self, pin: crate::page::Pin) -> (usize, usize) {
         let row: usize = self.pages.pages[..pin.node.min(self.pages.pages.len())]
@@ -1031,6 +1053,57 @@ impl Screen {
     /// Upstream Screen.eraseActive (Screen.zig:4839).
     pub fn eraseActive(&mut self, n: usize) {
         self.pages.erase_active(n);
+    }
+
+    /// Upstream Screen.lineIterator (Screen.zig:11433): one selection per
+    /// written line starting at the given pin. Soft-wrap joins are not part
+    /// of this simple form; each contiguous written row is one line.
+    pub fn line_iterator(&self, start: crate::page::Pin) -> Vec<Selection> {
+        let (start_row, _) = self.pin_screen_coord(start);
+        let cols = self.pages.opts.cols as usize;
+        let total = self.pages.totalRows();
+        let mut out = Vec::new();
+        let mut row = start_row;
+        while row < total {
+            let mut first = None;
+            let mut last = None;
+            for x in 0..cols {
+                if self.screen_cell(row, x) != 0 {
+                    if first.is_none() { first = Some(x); }
+                    last = Some(x);
+                }
+            }
+            if let (Some(a), Some(b)) = (first, last) {
+                if let (Some(p0), Some(p1)) = (self.screen_pin(a as u16, row as u32), self.screen_pin(b as u16, row as u32)) {
+                    out.push(Selection::init(p0, p1, false));
+                }
+            }
+            row += 1;
+        }
+        out
+    }
+
+    /// Upstream Screen.selectWord (Screen.zig:10341). The boundary codepoints
+    /// are supplied by the caller exactly as upstream does.
+    pub fn selectWord(&self, pin: crate::page::Pin, boundaries: &[u32]) -> Option<Selection> {
+        let (row, start_x) = self.pin_screen_coord(pin);
+        let cols = self.pages.opts.cols as usize;
+        let cp = |x: usize| self.screen_cell(row, x);
+        let is_boundary = |value: u32| value == 0 || boundaries.contains(&value);
+        let mut first = start_x;
+        let mut last = start_x;
+        if is_boundary(cp(start_x)) {
+            while first > 0 && is_boundary(cp(first - 1)) { first -= 1; }
+            while last + 1 < cols && is_boundary(cp(last + 1)) { last += 1; }
+        } else {
+            while first > 0 && !is_boundary(cp(first - 1)) { first -= 1; }
+            while last + 1 < cols && !is_boundary(cp(last + 1)) { last += 1; }
+        }
+        Some(Selection::init(
+            self.screen_pin(first as u16, row as u32)?,
+            self.screen_pin(last as u16, row as u32)?,
+            false,
+        ))
     }
 }
 
@@ -1613,5 +1686,81 @@ mod tests {
         write_text(&mut s, "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore");
         let sel = Selection::init(s.screen_pin(12, 0).unwrap(), s.screen_pin(26, 4).unwrap(), true);
         assert_eq!("dolor\nnsectetur\nlit, sed do\nor incididunt\n dolore", s.selectionString(&sel, true));
+    }
+
+    // Upstream test: "Screen: selectWord" (Screen.zig:10341).
+    #[test]
+    fn Screen_selectWord() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "ABC  DEF\n 123\n456");
+        let boundaries: [u32; 4] = [0, b' ' as u32, b'\t' as u32, b'\'' as u32];
+        let cases = [(0u16, 0u32, 0u16, 0u32, 2u16, 0u32), (2, 0, 0, 0, 2, 0), (1, 0, 0, 0, 2, 0),
+                     (3, 0, 3, 0, 4, 0), (0, 1, 0, 1, 0, 1), (1, 2, 0, 2, 2, 2)];
+        for (x, y, sx, sy, ex, ey) in cases {
+            let pin = s.screen_pin(x, y).unwrap();
+            let sel = s.selectWord(pin, &boundaries).unwrap();
+            let start = s.pages.pointFromPin(crate::page::PointTag::Screen, sel.start()).unwrap().coord();
+            let end = s.pages.pointFromPin(crate::page::PointTag::Screen, sel.end()).unwrap().coord();
+            assert_eq!(crate::page::Coordinate { x: sx, y: sy }, start);
+            assert_eq!(crate::page::Coordinate { x: ex, y: ey }, end);
+        }
+    }
+
+    // Upstream test: "Screen: selectWord at hard line breaks" (Screen.zig:10466).
+    #[test]
+    fn Screen_selectWord_at_hard_line_breaks() {
+        for (cols, text) in [(5u16, "abcde\nfghij"), (5, "     \n     "), (1, "a\nb"), (1, " \n ")] {
+            let mut s = Screen::init(ScreenOptions { cols, rows: 2, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+            write_text(&mut s, text);
+            for y in 0..2u32 {
+                for x in 0..cols {
+                    let sel = s.selectWord(s.screen_pin(x, y).unwrap(), &[0, b' ' as u32]).unwrap();
+                    let start = s.pages.pointFromPin(crate::page::PointTag::Screen, sel.start()).unwrap().coord();
+                    let end = s.pages.pointFromPin(crate::page::PointTag::Screen, sel.end()).unwrap().coord();
+                    assert_eq!(crate::page::Coordinate { x: 0, y }, start);
+                    assert_eq!(crate::page::Coordinate { x: cols - 1, y }, end);
+                }
+            }
+        }
+    }
+
+    // Upstream test: "Screen: selectionString wide char" (Screen.zig:11134).
+    #[test]
+    fn Screen_selectionString_wide_char() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 3, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1A⚡");
+        assert_eq!("1A⚡", s.selectionString(&sel(&s, 0, 0, 3, 0), true));
+    }
+
+    // Upstream test: "Screen: selectionString with zero width joiner"
+    // (Screen.zig:11251).
+    #[test]
+    fn Screen_selectionString_with_zero_width_joiner() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 1, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "👨\u{200d}");
+        assert_eq!("👨\u{200d}", s.selectionString(&sel(&s, 0, 0, 1, 0), true));
+    }
+
+    // Upstream test: "Screen: selectionString multi-page" (Screen.zig:11398).
+    #[test]
+    fn Screen_selectionString_multi_page() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 3, max_scrollback_bytes: Some(2048), ..ScreenOptions::default }).unwrap();
+        let cap_rows = s.pages.pages[0].capacity.rows;
+        for _ in 0..cap_rows - 1 { write_text(&mut s, "\n"); }
+        write_text(&mut s, "123456789\n!@#$%^&*(\n123456789");
+        let a = s.active_pin(0, 0).unwrap();
+        let b = s.active_pin(2, 2).unwrap();
+        assert_eq!("123456789\n!@#$%^&*(\n123", s.selectionString(&Selection::init(a, b, false), true));
+    }
+
+    // Upstream test: "Screen: lineIterator" (Screen.zig:11433).
+    #[test]
+    fn Screen_lineIterator() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH");
+        let lines = s.line_iterator(s.screen_pin(0, 0).unwrap());
+        assert_eq!(2, lines.len());
+        assert_eq!("1ABCD", s.selectionString(&lines[0], false));
+        assert_eq!("2EFGH", s.selectionString(&lines[1], false));
     }
 }
