@@ -42,7 +42,19 @@ Operational note: T-0302 must run WITHOUT the pinned-libs env; pinned HarfBuzz
 
 ## 3. S2 sequential batch leasing
 
-_PENDING S2 result._
+**S2a (committed `2161e28`):** lane A held the exclusive lease on `screen*`/
+`page*`. The agent stopped before reporting; the orchestrator verified its
+tree, fixed three guard regressions 1:1 and counted only named upstream
+tests: T-0193 21 (17 highlight + 4 jump), T-0192 2 (`cursorIsAtPrompt` and
+alternate screen), T-0326 1 (`set unknown_sequence callback`) = **24 blocks**.
+Regressions fixed 1:1: APC capture state persisted across split `vt_write`;
+all six upstream default modes enabled with the stale C-API assertion updated;
+OSC unknown truncation propagated; event-path `semanticPrompt` now sets cursor
+semantic content. Workspace 2,957 / 0 / 46, T-0300 251/251, CLI 35/35, examples
+exit 0.
+
+**S2b:** reciprocal lease on `terminal*`/`stream*` to lane B for T-0193
+cursor/selection seams, lane A idle. _PENDING result._
 
 ## 4. Secondary unblocked rows
 
@@ -72,7 +84,15 @@ _PENDING final counts._
 
 ## 7. Guards
 
-_PENDING per-phase evidence._
+| Phase | Workspace | T-0300 | T-0302 | Examples |
+|---|---|---|---|---|
+| S1 native seam | 2,932 / 0 / 46 | 251/251 | 35/35 (no pinned env) | exit 0 |
+| S2a leased screen/page | 2,957 / 0 / 46 | 251/251 | 35/35 (no pinned env) | exit 0 |
+| S2b leased terminal/stream | _pending_ | _pending_ | _pending_ | _pending_ |
+| Secondary | _pending_ | _pending_ | _pending_ | _pending_ |
+
+All guards use snapshot + global lock + /usr/bin/nice + /usr/bin/ionice +
+fallback CARGO target dir; zcache-fs never probed.
 
 ## 8. Redefined-gate table
 
