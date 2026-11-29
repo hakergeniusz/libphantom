@@ -31,15 +31,28 @@ Wave 1 (commit `8d9ea19`), four parallel lanes, guards green after the batch:
 All blocks carry 1:1 upstream tests; no `#[ignore]`, waiver, or
 comparator/dump/tolerance change. External file-mode churn was detected and
 handled by setting local `core.fileMode false`; no content was reverted or
-mass-chmodded. Waves 2 and 3 continue from these notes.
+mass-chmodded.
+
+Wave 2 (commit `548c3ea`), four lanes, guards green after the batch:
+
+| Lane | Cards | New unique blocks | Ledger notes |
+|---|---|---:|---|
+| A | T-0192, T-0323/0324 | 16 | 17 ledger rows; upstream block 2735 re-counted in T-0323 and T-0324 |
+| B | T-0193 | 19 | 6 continuation codecs + 13 Screen selection/dump/clear |
+| C | T-0194, T-0326 | 5 | T-0194 2 + T-0326 3; the 3 C-effects rows counted only in T-0326 |
+| D | T-0195 | 7 | font Collection/CodepointResolver/sprite bodies |
+| **Total wave 2** | | **47** | |
+
+Cumulative after wave 2: **152 unique blocks**. Each wave starts from the
+current notes and closes NEW blocks; no recounting.
 
 ## 3. Coverage with counting basis per card
 
 | Layer | Entry W7 | Closed in W7 | After W7 | Percent |
 |---|---:|---:|---:|---:|
-| All in-scope | 2,744 | +105 after wave 1 (final pending) | 2,849 / 4,828 after wave 1 | 59.0% |
+| All in-scope | 2,744 | +105 wave 1 + 47 wave 2 (wave 3 pending) | 2,896 / 4,828 after wave 2 | 60.0% |
 
-Gate is 4,346; shortfall after wave 1 is 1,497 blocks.
+Gate is 4,346; shortfall after wave 2 is 1,450 blocks.
 
 | Card | Full owned ledger | Ported after wave 1 | Remaining | Counting basis |
 |---|---:|---:|---:|---|
@@ -69,6 +82,10 @@ _PENDING authoritative parallel gate into fresh w7-final* dirs._
 | Wave 1 B | 2,859 / 0 / 46 | 251/251 | 35/35 | exit 0 |
 | Wave 1 C | 2,840 / 0 / 46 | 251/251 | 35/35 | exit 0 |
 | Wave 1 D | 2,775 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 A | 2,899 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 B | 2,899 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 C | 2,899 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 2 D | 2,899 / 0 / 46 | 251/251 | 35/35 | exit 0 |
 
 A late lane-A re-run failed on a sibling lane's in-flight `page.rs` error;
 lane A documented it and did not retry-loop or kill foreign processes, and
