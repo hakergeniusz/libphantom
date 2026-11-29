@@ -18,11 +18,44 @@ agents per wave, three waves. No push.
 
 ## 2. Waves and blocks closed
 
-_PENDING wave results._
+Wave 1 (commit `8d9ea19`), four parallel lanes, guards green after the batch:
+
+| Lane | Cards | New blocks | Remaining after wave 1 |
+|---|---|---:|---|
+| A | T-0192, T-0324 | 22 (13 + 9) | T-0192 498; T-0324 15 |
+| B | T-0193 | 60 | 614 |
+| C | T-0194 | 10 | 168 (T-0326 28 unchanged) |
+| D | T-0195 | 13 | 581 (T-0322 3 unchanged) |
+| **Total wave 1** | | **105** | |
+
+All blocks carry 1:1 upstream tests; no `#[ignore]`, waiver, or
+comparator/dump/tolerance change. External file-mode churn was detected and
+handled by setting local `core.fileMode false`; no content was reverted or
+mass-chmodded. Waves 2 and 3 continue from these notes.
 
 ## 3. Coverage with counting basis per card
 
-_PENDING wave results._
+| Layer | Entry W7 | Closed in W7 | After W7 | Percent |
+|---|---:|---:|---:|---:|
+| All in-scope | 2,744 | +105 after wave 1 (final pending) | 2,849 / 4,828 after wave 1 | 59.0% |
+
+Gate is 4,346; shortfall after wave 1 is 1,497 blocks.
+
+| Card | Full owned ledger | Ported after wave 1 | Remaining | Counting basis |
+|---|---:|---:|---:|---|
+| T-0192 | 542 | 44 | 498 | card ledger, W4/W5/W6/W7 waves |
+| T-0193 | 756 | 142 | 614 | W6 section 3 basis (snapshot rows included) |
+| T-0194 | 274 | 106 | 168 | C/kitty ledger |
+| T-0195 | 680 | 99 | 581 | full owned ledger; W5's 592 superseded |
+| T-0322 | 30 | 27 | 3 | B2 ledger rows |
+| T-0323 | 38 | 0 | 38 | B2 ledger rows |
+| T-0324 | 37 | 22 | 15 | B2 ledger rows (W5 13 + W7 9) |
+| T-0325 | 20 | 0 | 20 | B2 ledger rows |
+| T-0326 | 28 | 0 | 28 | B2 ledger rows |
+
+Per-card ledgers include legacy re-counted rows, so their sum is not the
+4,828-denominator shortfall; the authoritative shortfall is the denominator
+number. Final coverage is filled after wave 3.
 
 ## 4. Redefined-gate table
 
@@ -30,7 +63,17 @@ _PENDING authoritative parallel gate into fresh w7-final* dirs._
 
 ## 5. Guards
 
-_PENDING per-batch evidence._
+| Batch | Workspace | T-0300 | T-0302 | Examples |
+|---|---|---|---|---|
+| Wave 1 A | 2,840 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 1 B | 2,859 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 1 C | 2,840 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+| Wave 1 D | 2,775 / 0 / 46 | 251/251 | 35/35 | exit 0 |
+
+A late lane-A re-run failed on a sibling lane's in-flight `page.rs` error;
+lane A documented it and did not retry-loop or kill foreign processes, and
+its authoritative guard run was green. All runs used /usr/bin/nice +
+/usr/bin/ionice, flock, snapshot and the fallback CARGO target dir.
 
 ## 6. New deviation requests
 
