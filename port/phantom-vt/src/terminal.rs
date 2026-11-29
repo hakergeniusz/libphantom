@@ -1106,6 +1106,8 @@ pub struct SavedCursorState {
     pub x: crate::page::CellCountInt,
     pub y: u32,
     pub style: crate::screen::CursorStyle,
+    /// Upstream `Screen.Cursor.style` (text pen) saved by DECSC.
+    pub style_id: crate::screen::StyleId,
     pub protected: bool,
     pub pending_wrap: bool,
     pub origin: bool,
@@ -1118,6 +1120,7 @@ impl Default for SavedCursorState {
             x: 0,
             y: 0,
             style: crate::screen::CursorStyle::Block,
+            style_id: crate::screen::default_id,
             protected: false,
             pending_wrap: false,
             origin: false,
@@ -1444,6 +1447,7 @@ impl Terminal {
             x: screen.cursor.x,
             y: screen.cursor.y,
             style: screen.cursor.style,
+            style_id: screen.cursor.style_id,
             protected: screen.cursor.protected,
             pending_wrap: screen.cursor.pending_wrap,
             origin: self.modes.get(crate::stream::Mode::origin),
@@ -1457,6 +1461,7 @@ impl Terminal {
         let saved = self.saved_cursors[idx].clone().unwrap_or_default();
         if let Some(screen) = self.screens.activeScreenMut() {
             screen.cursor.style = saved.style;
+            screen.cursor.style_id = saved.style_id;
             screen.cursor.protected = saved.protected;
             screen.cursor.pending_wrap = saved.pending_wrap;
         }
@@ -2282,6 +2287,8 @@ mod cell_ops_tests;
 mod margin_erase_tests;
 #[cfg(test)]
 mod delete_scroll_tests;
+#[cfg(test)]
+mod display_state_tests;
 
 #[cfg(test)]
 mod root_tests {

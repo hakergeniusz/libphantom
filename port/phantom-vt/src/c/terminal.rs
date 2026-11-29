@@ -1253,6 +1253,39 @@ pub fn resize(
 }
 
 
+/// Upstream c/terminal.zig:1433-1453 compression_activity / compress
+/// invalid-argument prefix. The Rust Terminal has compressionActivity
+/// (constant 0) but no compress body, so a valid compress request reports
+/// unsupported instead of inventing compression semantics.
+pub fn compression_activity(terminal: Terminal, out: Option<*mut u64>) -> Result {
+    let wrapper = match TerminalWrapper::from_ptr(terminal) {
+        Some(wrapper) => wrapper,
+        None => return Result::invalid_value,
+    };
+    let out = match out {
+        Some(out) if !out.is_null() => out,
+        _ => return Result::invalid_value,
+    };
+    unsafe { *out = wrapper.terminal.compressionActivity() };
+    Result::success
+}
+
+pub fn compress(terminal: Terminal, mode: i32, out: Option<*mut i32>) -> Result {
+    let out = match out {
+        Some(out) if !out.is_null() => out,
+        _ => return Result::invalid_value,
+    };
+    if TerminalWrapper::from_ptr(terminal).is_none() {
+        return Result::invalid_value;
+    }
+    if !(0..=1).contains(&mode) {
+        return Result::invalid_value;
+    }
+    // No Rust compress body on this seam; CompressionResult.unsupported = 0.
+    unsafe { *out = 0 };
+    Result::unsupported
+}
+
 /// Upstream `scroll_viewport` (c/terminal.zig:1820).
 pub fn scroll_viewport(terminal: Terminal, behavior: CScrollViewport) -> Result {
     let scroll = match behavior.tag {
@@ -4256,4 +4289,23 @@ mod tests {
         free(t);
     }
 
+    #[test] // upstream test: "get invalid"
+    fn get_invalid() {
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, get(t, TerminalData::INVALID, None));
+        free(t);
+    }
+
+    #[test] // upstream test: "compression invalid arguments"
+    fn compression_invalid_arguments() {
+        let mut activity: u64 = 0;
+        let mut result: i32 = -1;
+        assert_eq!(Result::invalid_value, compression_activity(std::ptr::null_mut(), Some(&mut activity)));
+        assert_eq!(Result::invalid_value, compress(std::ptr::null_mut(), 0, Some(&mut result)));
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, compression_activity(t, None));
+        assert_eq!(Result::invalid_value, compress(t, 0, None));
+        assert_eq!(Result::invalid_value, compress(t, -1, Some(&mut result)));
+        free(t);
+    }
 }

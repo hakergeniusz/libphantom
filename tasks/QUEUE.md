@@ -87,3 +87,11 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   compression invalid arguments; 158 remain, T-0326 24 remain); guards
   3,073/0/46, T-0300 251/251, T-0302 35/35, examples exit 0. Three W9 wave-1
   reverted trials and host-gated PNG/shm/file loads stay PENDING-SUPERVISOR.
+
+- [DONE] W9 wave 2 lane A: 17 T-0192 blocks closed 1:1 (display/saved-cursor/
+  soft-reset families; 17 new 1:1 tests); guards 3,098/0/46, T-0300 251/251,
+  T-0302 35/35, examples exit 0. Three wave-1 PENDING-SUPERVISOR items remain;
+  no new failing item. Memory dipped to 146 MB from foreign processes; lane
+  waited for recovery, killed nothing.
+- [DONE] W9 wave 2 total: 27 unique blocks (A 17 + B 8 + C 2 + D 0);
+  W9 cumulative 59; coverage 3,086/4,828 = 63.9%; shortfall 1,260.

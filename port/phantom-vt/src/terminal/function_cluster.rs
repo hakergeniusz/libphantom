@@ -2022,14 +2022,17 @@ impl Terminal {
         };
         if let Some(s) = self.screens.activeScreenMut() {
             s.cursor.pending_wrap = false;
+            s.cursor.style_id = crate::screen::default_id;
+            s.cursor.protected = false;
         }
+        // Upstream DECSTR returns the status display to the main screen.
+        self.status_display = crate::stream::ansi::StatusDisplay::Main;
         self.flags.dirty.clear = true;
         // Upstream `Terminal.softReset`: DECSTR restores the configured
         // checksum variant (T-0192, Terminal.zig:5983-6010).
         self.flags.xt_checksum = self.default_xt_checksum;
-        // T-0180: DECSTR clears the active screen's saved cursor, resets
-        // charsets and the text pen. Protected mode stays waived: it lives
-        // on `screen::Cursor`, owned by a sibling card.
+        // DECSTR clears the active screen's saved cursor and resets
+        // charsets and the text pen.
         self.saved_cursors[self.screens.active_key.index()] = None;
         self.charset = crate::terminal::CharsetState::default();
         self.text_pen_style = crate::screen::default_id;

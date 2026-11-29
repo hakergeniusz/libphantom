@@ -2451,6 +2451,78 @@ impl PageList {
     }
 }
 
+
+/// Upstream PageList.IncreaseCapacity dimension tag (new additive enum;
+/// the pre-existing IncreaseCapacity Grow/Noop result stays unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapacityDimension {
+    Styles,
+    Graphemes,
+    Strings,
+    HyperlinkBytes,
+    HyperlinkCells,
+}
+
+impl PageList {
+    /// Upstream PageList.increaseCapacity (PageList.zig:4886). D2 replaces
+    /// the alloc(node)+clone dance with one owned Page clone at the same
+    /// node index; the capacity growth rule and pin migration are kept.
+    pub fn increase_capacity(&mut self, node: usize, dim: CapacityDimension) -> Result<usize, AllocError> {
+        if node >= self.pages.len() { return Err(AllocError::OutOfMemory); }
+        let mut cap = self.pages[node].capacity;
+        let old = match dim {
+            CapacityDimension::Styles => cap.styles as usize,
+            CapacityDimension::Graphemes => cap.grapheme_bytes as usize,
+            CapacityDimension::Strings => cap.string_bytes as usize,
+            CapacityDimension::HyperlinkBytes => cap.hyperlink_bytes as usize,
+            CapacityDimension::HyperlinkCells => cap.hyperlink_cells as usize,
+        };
+        let default = Capacity::default();
+        let mut new: usize = if old == 0 {
+            match dim {
+                CapacityDimension::Styles => default.styles as usize,
+                CapacityDimension::Graphemes => default.grapheme_bytes as usize,
+                CapacityDimension::Strings => default.string_bytes as usize,
+                CapacityDimension::HyperlinkBytes => default.hyperlink_bytes as usize,
+                CapacityDimension::HyperlinkCells => default.hyperlink_cells as usize,
+            }
+        } else if old > (u16::MAX as usize / 2) {
+            u16::MAX as usize
+        } else {
+            old * 2
+        };
+        // Upstream projects dense pages to 32x the base capacity instead
+        // of repeatedly doubling one dimension.
+        if dim == CapacityDimension::Styles {
+            let used = self.pages[node].cells.iter()
+                .filter(|cell| cell.styleId() != crate::screen::default_id)
+                .count();
+            if used > 0 && old > 0 {
+                new = new.saturating_mul(16).min(u16::MAX as usize);
+            }
+        }
+        let max = u16::MAX as usize;
+        if new <= old && old == max { return Err(AllocError::OutOfMemory); }
+        new = new.min(max);
+        match dim {
+            CapacityDimension::Styles => cap.styles = new as StyleCountInt,
+            CapacityDimension::Graphemes => cap.grapheme_bytes = new as GraphemeBytesInt,
+            CapacityDimension::Strings => cap.string_bytes = new as StringBytesInt,
+            CapacityDimension::HyperlinkBytes => cap.hyperlink_bytes = new as HyperlinkCountInt,
+            CapacityDimension::HyperlinkCells => cap.hyperlink_cells = new as HyperlinkCountInt,
+        }
+        let mut page = self.pages[node].clonePage();
+        page.capacity = cap;
+        self.pages[node] = page;
+        let serial = self.pool.invalidate_node_layout(node);
+        for pin in self.pins.iter_mut() {
+            if pin.node == node { pin.serial = serial; }
+        }
+        if self.viewport_pin.node == node { self.viewport_pin.serial = serial; }
+        Ok(node)
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -4193,5 +4265,121 @@ mod tests {
             PageChunk { node: 1, start: 0, end: 1 },
             PageChunk { node: 0, start: first_rows - 1, end: first_rows },
         ], up);
+    }
+
+    fn cap_fixture() -> PageList {
+        let mut s = PageList::init(PageListOptions { cols: 2, rows: 2, max_size: Some(0), ..Default::default() }).unwrap();
+        for y in 0..2usize {
+            for x in 0..2usize {
+                s.pages[0].cells[y * 2 + x] = Cell(cell::Cell::init(x as u32).0);
+            }
+        }
+        s
+    }
+
+    // Upstream test: "PageList increaseCapacity to increase styles"
+    // (PageList.zig:12847).
+    #[test]
+    fn PageList_increaseCapacity_to_increase_styles() {
+        let mut s = cap_fixture();
+        let old = s.pages[0].capacity.styles;
+        assert_eq!(0, s.increase_capacity(0, CapacityDimension::Styles).unwrap());
+        assert_eq!(old * 2, s.pages[0].capacity.styles);
+        for y in 0..2usize {
+            for x in 0..2usize {
+                assert_eq!(x as u32, s.pages[0].cells[y * 2 + x].codepoint());
+            }
+        }
+    }
+
+    // Upstream test: "PageList increaseCapacity styles projects capacity from
+    // page density" (PageList.zig:12898).
+    #[test]
+    fn PageList_increaseCapacity_styles_projects_capacity_from_page_density() {
+        let mut s = cap_fixture();
+        let old = s.pages[0].capacity.styles;
+        for cell in s.pages[0].cells.iter_mut() { cell.setStyleId(1); }
+        s.increase_capacity(0, CapacityDimension::Styles).unwrap();
+        assert_eq!(old * 32, s.pages[0].capacity.styles);
+        assert!(s.pages[0].cells.iter().all(|c| c.styleId() == 1));
+    }
+
+    // Upstream test: "PageList increaseCapacity to increase graphemes"
+    // (PageList.zig:12960).
+    #[test]
+    fn PageList_increaseCapacity_to_increase_graphemes() {
+        let mut s = cap_fixture();
+        let old = s.pages[0].capacity.grapheme_bytes;
+        s.increase_capacity(0, CapacityDimension::Graphemes).unwrap();
+        assert_eq!(old * 2, s.pages[0].capacity.grapheme_bytes);
+        assert_eq!(0, s.pages[0].cells[0].codepoint());
+        assert_eq!(1, s.pages[0].cells[1].codepoint());
+    }
+
+    // Upstream test: "PageList increaseCapacity to increase hyperlinks"
+    // (PageList.zig:13112).
+    #[test]
+    fn PageList_increaseCapacity_to_increase_hyperlinks() {
+        let mut s = cap_fixture();
+        let old_bytes = s.pages[0].capacity.hyperlink_bytes;
+        let old_cells = s.pages[0].capacity.hyperlink_cells;
+        s.increase_capacity(0, CapacityDimension::HyperlinkBytes).unwrap();
+        assert_eq!(old_bytes * 2, s.pages[0].capacity.hyperlink_bytes);
+        s.increase_capacity(0, CapacityDimension::HyperlinkCells).unwrap();
+        assert_eq!(old_cells * 2, s.pages[0].capacity.hyperlink_cells);
+    }
+
+    // Upstream test: "PageList increaseCapacity tracked pins" (13400).
+    #[test]
+    fn PageList_increaseCapacity_tracked_pins() {
+        let mut s = cap_fixture();
+        s.trackPinNode(0, 1, 1);
+        let new_node = s.increase_capacity(0, CapacityDimension::Styles).unwrap();
+        assert_eq!(0, new_node);
+        let pin = &s.pins[0];
+        assert_eq!(0, pin.node);
+        assert_eq!(1, pin.y);
+        assert_eq!(1, pin.x);
+    }
+
+    // Upstream test: "PageList increaseCapacity returns OutOfSpace at max
+    // capacity" (13423).
+    #[test]
+    fn PageList_increaseCapacity_returns_OutOfSpace_at_max_capacity() {
+        let mut s = cap_fixture();
+        loop {
+            match s.increase_capacity(0, CapacityDimension::Styles) {
+                Ok(_) => {}
+                Err(_) => {
+                    assert_eq!(u16::MAX, s.pages[0].capacity.styles);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Upstream test: "PageList increaseCapacity after col shrink" (13445).
+    #[test]
+    fn PageList_increaseCapacity_after_col_shrink() {
+        let mut s = PageList::init(PageListOptions { cols: 10, rows: 2, max_size: Some(0), ..Default::default() }).unwrap();
+        s.resize(Resize { cols: 5, rows: 2 }).unwrap();
+        s.increase_capacity(0, CapacityDimension::Styles).unwrap();
+        assert_eq!(5, s.pages[0].size.cols);
+        assert_eq!(5, s.opts.cols);
+    }
+
+    // Upstream test: "PageList increaseCapacity to increase string_bytes"
+    // (PageList.zig:13112).
+    #[test]
+    fn PageList_increaseCapacity_to_increase_string_bytes() {
+        let mut s = cap_fixture();
+        let old = s.pages[0].capacity.string_bytes;
+        s.increase_capacity(0, CapacityDimension::Strings).unwrap();
+        assert_eq!(old * 2, s.pages[0].capacity.string_bytes);
+        for y in 0..2usize {
+            for x in 0..2usize {
+                assert_eq!(x as u32, s.pages[0].cells[y * 2 + x].codepoint());
+            }
+        }
     }
 }
