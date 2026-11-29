@@ -29,6 +29,7 @@ pub mod codepoint_map;
 pub mod codepoint_resolver;
 pub mod glyph;
 pub mod glyf_rasterize;
+pub mod collection;
 pub mod shared_grid;
 pub mod shared_grid_set;
 pub mod nerd_font_attributes;

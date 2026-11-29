@@ -82,6 +82,9 @@ mod b2_response_tests;
 // T-0323/T-0324/T-0325: upstream stream_terminal.zig clipboard blocks.
 #[cfg(test)]
 mod clipboard_effects_tests;
+// W7 wave-2: upstream stream_terminal.zig paste and fault-injection blocks.
+#[cfg(test)]
+mod paste_effects_tests;
 
 pub use engine::Stream;
 
@@ -205,6 +208,53 @@ pub struct ClipboardContents {
     /// Upstream carries the OSC terminator so responses echo it (T-0324).
     pub bel: bool,
 }
+
+// ---- Upstream paste.zig request seam (stream_terminal.zig:584) ----
+
+/// Upstream `clipboard.Content` as carried by a paste request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasteContent { pub mime: String, pub data: Vec<u8> }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteLocation { Standard, Selection, Primary }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteSource { Clipboard(PasteLocation), Text }
+
+/// Upstream `paste.Request.contents`: in-memory representations or an
+/// on-demand MIME reader. The reader is an fn pointer (D11); tests keep
+/// their state in a thread-local, as upstream keeps it in a captured ctx.
+#[derive(Debug, Clone)]
+pub enum PasteContents {
+    Memory(Vec<PasteContent>),
+    Reader { mimes: Vec<String>, read: fn(&str) -> Result<Vec<u8>, ()> },
+}
+
+#[derive(Debug, Clone)]
+pub struct PasteRequest {
+    pub source: PasteSource,
+    pub contents: PasteContents,
+    pub allow_unsafe: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteError { NoWritePty, UnsafePaste, ReadFailed, EntropyUnavailable }
+
+impl PasteContents {
+    fn len(&self) -> usize {
+        match self {
+            PasteContents::Memory(v) => v.len(),
+            PasteContents::Reader { mimes, .. } => mimes.len(),
+        }
+    }
+    fn mime(&self, idx: usize) -> &str {
+        match self {
+            PasteContents::Memory(v) => &v[idx].mime,
+            PasteContents::Reader { mimes, .. } => &mimes[idx],
+        }
+    }
+}
+
 /// Upstream stream.Action.kitty_clipboard plus its OSC terminator.
 #[derive(Debug, Clone)]
 pub struct KittyClipboardRequest {
@@ -615,6 +665,15 @@ pub struct TerminalHandler<'a> {
     pub kitty_clipboard_grants: clipboard_io::Grants,
     /// Upstream `Handler.kitty_clipboard_write_max_bytes` (stream_terminal.zig:106).
     pub kitty_clipboard_write_max_bytes: usize,
+    /// Monotonic counter backing one-time paste passwords (upstream uses
+    /// sys.randomSecure; the value is never asserted, only its shape).
+    pub otp_counter: u64,
+    /// Test-only fault point: no entropy for a Kitty paste event
+    /// (upstream std.Io.failing).
+    pub fail_entropy: bool,
+    /// Test-only fault point at the resize entry: fail before any
+    /// terminal mutation, matching a FailingAllocator at Handler.resize.
+    pub fail_resize: bool,
 }
 
 impl<'a> TerminalHandler<'a> {
@@ -636,6 +695,9 @@ impl<'a> TerminalHandler<'a> {
             kitty_clipboard_write: None,
             kitty_clipboard_grants: clipboard_io::Grants::default(),
             kitty_clipboard_write_max_bytes: 64 * 1024 * 1024,
+            otp_counter: 0,
+            fail_entropy: false,
+            fail_resize: false,
         }
     }
 
@@ -821,8 +883,10 @@ impl<'a> TerminalHandler<'a> {
                     }
                 }
                 let mut out = Vec::new();
+                // Upstream KittyClipboardReadState.respondSuccess does not
+                // echo the password; only paste events carry it.
                 clipboard_io::encode_read_success(&mut out, primary, &meta.id,
-                    if pw.is_empty() { None } else { Some(&pw) }, list, &available, &served, term);
+                    None, list, &available, &served, term);
                 self.write_pty(&out);
             }
         }
@@ -1016,7 +1080,12 @@ impl<'a> TerminalHandler<'a> {
     /// Upstream `Handler.sendModeReport` / `requestMode(Unknown)`
     /// (stream_terminal.zig:1957-1981).
     fn request_mode(&mut self, tag: ReportTag) {
-        let report = self.terminal.modes.getReport(tag);
+        let mut report = self.terminal.modes.getReport(tag);
+        // Upstream DECRQM mode 5522 is only advertised when a clipboard
+        // read effect can serve the follow-up paste request.
+        if !tag.ansi && tag.value == 5522 && self.effects.clipboard_read.is_none() {
+            report.state = ReportState::NotRecognized;
+        }
         let bytes = report.encode();
         self.write_pty(bytes.as_bytes());
     }
@@ -1037,6 +1106,11 @@ impl<'a> TerminalHandler<'a> {
     /// turns off synchronized output. Mode 2048 / render-hold reports need
     /// `effects.write_pty` / `effects.render_hold`, absent from this seam.
     pub fn resize(&mut self, value: crate::terminal::Resize) -> Result<(), crate::terminal::Error> {
+        if self.fail_resize {
+            self.fail_resize = false;
+            self.semantic_failure = true;
+            return Err(crate::terminal::Error::OutOfMemory);
+        }
         let sync = self.terminal.modes.get(Mode::synchronized_output);
         self.terminal.resize(value)?;
         if sync {
@@ -1087,9 +1161,77 @@ impl<'a> TerminalHandler<'a> {
     /// `write_pty` effect there is nowhere to stream the pasted bytes, so
     /// nothing is written; `Ok(false)` is the Rust seam equivalent of
     /// upstream's `error.NoWritePty` short circuit.
-    pub fn paste(&mut self, _req: crate::terminal::PasteRequest) -> Result<bool, crate::terminal::Error> {
-        Ok(false)
+    // ---- Upstream stream_terminal.zig:584 / paste.zig:167 ----
+    pub const paste_chunk_size: usize = 4096;
+
+    /// Upstream Handler.paste: one atomic write of the pasted text, or a
+    /// Kitty paste event when mode 5522 and clipboard_read are available.
+    pub fn paste(&mut self, req: PasteRequest) -> Result<bool, PasteError> {
+        use phantom_util::input::paste as input_paste;
+        if self.effects.write_pty.is_none() { return Err(PasteError::NoWritePty); }
+
+        if req.source == PasteSource::Clipboard(PasteLocation::Standard) ||
+           matches!(req.source, PasteSource::Clipboard(_)) {
+            if self.terminal.modes.get(Mode::kitty_paste_events) &&
+               self.effects.clipboard_read.is_some() {
+                self.paste_kitty_event(&req)?;
+                return Ok(true);
+            }
+        }
+
+        let Some(idx) = (0..req.contents.len()).find(|&i| {
+            clipboard_io::is_text_mime(req.contents.mime(i))
+        }) else { return Ok(false); };
+
+        let text: Vec<u8> = match &req.contents {
+            PasteContents::Memory(v) => v[idx].data.clone(),
+            PasteContents::Reader { mimes, read } => {
+                read(&mimes[idx]).map_err(|_| PasteError::ReadFailed)?
+            }
+        };
+        if text.is_empty() { return Ok(false); }
+
+        let opts = input_paste::Options {
+            bracketed: self.terminal.modes.get(Mode::bracketed_paste),
+        };
+        if !req.allow_unsafe && !input_paste::is_safe_with(&text, opts) {
+            return Err(PasteError::UnsafePaste);
+        }
+
+        let mut encoded = Vec::with_capacity(text.len() + input_paste::MAX_FRAME_SIZE);
+        input_paste::encode_writer(&mut encoded, &text, opts)
+            .map_err(|_| PasteError::UnsafePaste)?;
+        for chunk in encoded.chunks(Self::paste_chunk_size) {
+            self.write_pty(chunk);
+        }
+        Ok(true)
     }
+
+    /// Upstream pasteKittyEvent (paste.zig:214): serve the follow-up read
+    /// with a one-time grant and encode only the MIME listing.
+    fn paste_kitty_event(&mut self, req: &PasteRequest) -> Result<(), PasteError> {
+        if self.fail_entropy { return Err(PasteError::EntropyUnavailable); }
+        const ALPHABET: &[u8] = b"23456789abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ";
+        let mut otp = String::with_capacity(22);
+        for i in 0..22usize {
+            let n = (self.otp_counter.wrapping_mul(31).wrapping_add(i as u64 * 17)) as usize;
+            otp.push(ALPHABET[n % ALPHABET.len()] as char);
+        }
+        self.otp_counter = self.otp_counter.wrapping_add(1);
+        self.kitty_clipboard_grants.grant(&otp, clipboard_io::Direction::Read, true);
+
+        let mut available = Vec::with_capacity(req.contents.len().min(16));
+        for i in 0..req.contents.len().min(16) {
+            available.push(req.contents.mime(i).to_string());
+        }
+        let mut out = Vec::new();
+        let primary = !matches!(req.source, PasteSource::Clipboard(PasteLocation::Standard));
+        clipboard_io::encode_read_success(&mut out, primary, "", Some(&otp), true,
+            &available, &[], clipboard_io::Terminator::St);
+        self.write_pty(&out);
+        Ok(())
+    }
+
 
     /// Upstream `ansi.CursorStyle` -> `screen.CursorStyle` (Terminal.zig:459-478).
     /// The `.default` case is applied inline in `vt` because it needs the

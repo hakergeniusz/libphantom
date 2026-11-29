@@ -32,6 +32,14 @@ pub struct TerminalWrapper {
     pub vt_ground: bool,
     /// Upstream `continuation_max_bytes`; the export has no backing body yet.
     pub continuation_max_bytes: usize,
+    /// Upstream `Handler.kitty_clipboard_write_max_bytes` (stream_terminal.zig:106).
+    pub clipboard_write_max_bytes: usize,
+    /// Upstream `Handler.kitty_clipboard_write` / `kitty_clipboard_grants`.
+    /// Taken and put back around each write so an OSC 5522 transaction split
+    /// across C writes completes once (T-0177 parser-state decision, applied
+    /// to the handler-owned clipboard state inside this owned wrapper).
+    pub kitty_clipboard_write: Option<crate::stream::kitty_clipboard_write::WriteState>,
+    pub kitty_clipboard_grants: crate::stream::clipboard_io::Grants,
     /// Upstream `Terminal.colors` default overrides set through the C API.
     /// `Option` is the Rust stand-in for upstream's nullable `DynamicColor`.
     pub color_foreground: Option<crate::screen::color::RgbC>,
@@ -96,6 +104,8 @@ pub struct CEffects {
     pub semantic_prompt: Option<*const c_void>,
     pub size_cb: Option<*const c_void>,
     pub device_attributes: Option<*const c_void>,
+    pub clipboard_write: Option<*const c_void>,
+    pub clipboard_read: Option<*const c_void>,
 }
 
 impl Default for CEffects {
@@ -116,6 +126,8 @@ impl Default for CEffects {
             semantic_prompt: None,
             size_cb: None,
             device_attributes: None,
+            clipboard_write: None,
+            clipboard_read: None,
         }
     }
 }
@@ -234,6 +246,65 @@ pub struct CResizeWindow {
     pub tag: i32,
     pub grid_rows: u16,
     pub grid_columns: u16,
+}
+
+/// Upstream `c/terminal.zig:103` `ClipboardContent` (`GhosttyClipboardContent`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CClipboardContent {
+    pub mime: CSlice,
+    pub data: CSlice,
+}
+
+/// Upstream `c/terminal.zig:113` `ClipboardWrite` (`GhosttyClipboardWrite`).
+/// `ctx` carries the Rust `Reply<WriteResult>` address and `reply` is the
+/// C reply function pointer (D11: no self-referential struct).
+#[repr(C)]
+pub struct CClipboardWrite {
+    pub location: i32,
+    pub contents: *const CClipboardContent,
+    pub contents_len: usize,
+    pub name: CSlice,
+    pub granted: bool,
+    pub can_remember: bool,
+    pub ctx: *const c_void,
+    pub reply: Option<*const c_void>,
+}
+
+/// Upstream `c/terminal.zig:128` `ClipboardWriteReply` (sized struct).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CClipboardWriteReply {
+    pub size: usize,
+    pub result: i32,
+    pub remember: bool,
+}
+
+/// Upstream `c/terminal.zig:160` `ClipboardRead` (`GhosttyClipboardRead`).
+#[repr(C)]
+pub struct CClipboardRead {
+    pub location: i32,
+    pub mimes: *const CSlice,
+    pub mimes_len: usize,
+    pub list: bool,
+    pub name: CSlice,
+    pub granted: bool,
+    pub can_remember: bool,
+    pub ctx: *const c_void,
+    pub reply: Option<*const c_void>,
+}
+
+/// Upstream `c/terminal.zig:144` `ClipboardReadReply` (sized struct).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CClipboardReadReply {
+    pub size: usize,
+    pub result: i32,
+    pub contents: *const CClipboardContent,
+    pub contents_len: usize,
+    pub available: *const CSlice,
+    pub available_len: usize,
+    pub remember: bool,
 }
 
 // Upstream `TerminalWrapper.fromHandler(handler)` (c/terminal.zig:100): the
@@ -517,9 +588,146 @@ fn trampoline_device_attributes(
     }
 }
 
+// Upstream Effects.clipboardWriteFn / ClipboardWriteReplyFn and their
+// read counterparts (c/terminal.zig:734-790). Addresses are stored as opaque
+// pointers by set and transmuted only at call time (D11).
+type ClipboardWriteFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CClipboardWrite);
+type ClipboardWriteReplyFn = unsafe extern "C" fn(*const CClipboardWrite, *const CClipboardWriteReply);
+type ClipboardReadFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CClipboardRead);
+type ClipboardReadReplyFn = unsafe extern "C" fn(*const CClipboardRead, *const CClipboardReadReply);
+
+fn c_clipboard_location(location: crate::stream::clipboard_io::Location) -> i32 {
+    use crate::stream::clipboard_io::Location;
+    match location { Location::Standard => 0, Location::Selection => 1, Location::Primary => 2 }
+}
+
+/// Upstream ClipboardWrite.reply trampoline: the C reply struct is decoded
+/// into the Rust WriteResult and stored through the opaque reply context.
+unsafe extern "C" fn c_clipboard_write_reply(
+    request: *const CClipboardWrite,
+    reply: *const CClipboardWriteReply,
+) {
+    use crate::stream::clipboard_io::{Reply, WriteResult};
+    let Some(request) = request.as_ref() else { return };
+    let Some(reply) = reply.as_ref() else { return };
+    if reply.size < std::mem::size_of::<CClipboardWriteReply>() { return; }
+    if request.ctx.is_null() { return; }
+    let ctx = &*(request.ctx as *const Reply<WriteResult>);
+    let result = match reply.result {
+        1 => WriteResult::Denied,
+        2 => WriteResult::Unsupported,
+        3 => WriteResult::Busy,
+        4 => WriteResult::InvalidData,
+        5 => WriteResult::IoError,
+        _ => WriteResult::Success { remember: reply.remember },
+    };
+    ctx.set_once(result);
+}
+
+/// Upstream Effects.clipboardWriteTrampoline (c/terminal.zig:734-762).
+fn trampoline_clipboard_write(
+    _handler: &mut TerminalHandler<'_>,
+    request: &crate::stream::clipboard_io::Write<'_>,
+) {
+    use crate::stream::clipboard_io::Location;
+    let Some(wrapper) = active_wrapper() else { return };
+    let contents: Vec<CClipboardContent> = request.contents.iter().map(|c| CClipboardContent {
+        mime: CSlice { ptr: c.mime.as_ptr(), len: c.mime.len() },
+        data: CSlice { ptr: c.data.as_ptr(), len: c.data.len() },
+    }).collect();
+    let location = match request.location {
+        Location::Standard => 0, Location::Selection => 1, Location::Primary => 2,
+    };
+    let c_request = CClipboardWrite {
+        location,
+        contents: if contents.is_empty() { std::ptr::null() } else { contents.as_ptr() },
+        contents_len: contents.len(),
+        name: CSlice { ptr: request.name.as_ptr(), len: request.name.len() },
+        granted: request.granted,
+        can_remember: request.can_remember,
+        ctx: request.reply as *const _ as *const c_void,
+        reply: Some(c_clipboard_write_reply as *const c_void),
+    };
+    unsafe {
+        let Some(cb) = (*wrapper).c_effects.clipboard_write else { return };
+        let f: ClipboardWriteFn = std::mem::transmute(cb);
+        f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_request);
+    }
+}
+
+/// Upstream ClipboardRead.reply trampoline (c/terminal.zig:770-789).
+unsafe extern "C" fn c_clipboard_read_reply(
+    request: *const CClipboardRead,
+    reply: *const CClipboardReadReply,
+) {
+    use crate::stream::clipboard_io::{Content, ReadResult, Reply};
+    let Some(request) = request.as_ref() else { return };
+    let Some(reply) = reply.as_ref() else { return };
+    if reply.size < std::mem::size_of::<CClipboardReadReply>() { return; }
+    // Upstream sizedCheck rejects a nonzero sentinel at the last declared
+    // byte when the caller passes a larger sized struct.
+    if reply.size > std::mem::size_of::<CClipboardReadReply>() {
+        let tail = *(reply as *const CClipboardReadReply as *const u8).add(reply.size - 1);
+        if tail != 0 { return; }
+    }
+    if request.ctx.is_null() { return; }
+    let ctx = &*(request.ctx as *const Reply<ReadResult>);
+    let result = match reply.result {
+        1 => ReadResult::Denied,
+        2 => ReadResult::Unsupported,
+        3 => ReadResult::Busy,
+        4 => ReadResult::IoError,
+        _ => {
+            let mut contents = Vec::new();
+            if !reply.contents.is_null() {
+                for c in std::slice::from_raw_parts(reply.contents, reply.contents_len) {
+                    contents.push(Content {
+                        mime: String::from_utf8_lossy(c.mime.as_bytes()).into_owned(),
+                        data: c.data.as_bytes().to_vec(),
+                    });
+                }
+            }
+            let mut available = Vec::new();
+            if !reply.available.is_null() {
+                for s in std::slice::from_raw_parts(reply.available, reply.available_len) {
+                    available.push(String::from_utf8_lossy(s.as_bytes()).into_owned());
+                }
+            }
+            ReadResult::Success { contents, available, remember: reply.remember }
+        }
+    };
+    ctx.set_once(result);
+}
+
+/// Upstream Effects.clipboardReadTrampoline (c/terminal.zig:764-789).
+fn trampoline_clipboard_read(
+    _handler: &mut TerminalHandler<'_>,
+    request: &crate::stream::clipboard_io::Read<'_>,
+) {
+    let Some(wrapper) = active_wrapper() else { return };
+    let mimes: Vec<CSlice> = request.mimes.iter().map(|m| CSlice {
+        ptr: m.as_ptr(), len: m.len(),
+    }).collect();
+    let c_request = CClipboardRead {
+        location: c_clipboard_location(request.location),
+        mimes: if mimes.is_empty() { std::ptr::null() } else { mimes.as_ptr() },
+        mimes_len: mimes.len(),
+        list: request.list,
+        name: CSlice { ptr: request.name.as_ptr(), len: request.name.len() },
+        granted: request.granted,
+        can_remember: request.can_remember,
+        ctx: request.reply as *const _ as *const c_void,
+        reply: Some(c_clipboard_read_reply as *const c_void),
+    };
+    unsafe {
+        let Some(cb) = (*wrapper).c_effects.clipboard_read else { return };
+        let f: ClipboardReadFn = std::mem::transmute(cb);
+        f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_request);
+    }
+}
 /// Upstream `Effects.handler()` (c/terminal.zig:860-900): the C trampolines
 /// are installed on every live handler; each checks its own callback slot.
-fn c_handler_effects() -> crate::stream::Effects {
+fn c_handler_effects(wrapper: &TerminalWrapper) -> crate::stream::Effects {
     crate::stream::Effects {
         write_pty: Some(trampoline_write_pty),
         bell: Some(trampoline_bell),
@@ -535,6 +743,17 @@ fn c_handler_effects() -> crate::stream::Effects {
         semantic_prompt: Some(trampoline_semantic_prompt),
         size: Some(trampoline_size),
         device_attributes: Some(trampoline_device_attributes),
+        // Upstream installs these only while the C callback slot is set.
+        clipboard_write: if wrapper.c_effects.clipboard_write.is_some() {
+            Some(trampoline_clipboard_write)
+        } else {
+            None
+        },
+        clipboard_read: if wrapper.c_effects.clipboard_read.is_some() {
+            Some(trampoline_clipboard_read)
+        } else {
+            None
+        },
         ..crate::stream::Effects::readonly()
     }
 }
@@ -560,6 +779,9 @@ impl TerminalWrapper {
             semantic_failure: false,
             vt_ground: true,
             continuation_max_bytes: 0,
+            clipboard_write_max_bytes: 64 * 1024 * 1024,
+            kitty_clipboard_write: None,
+            kitty_clipboard_grants: crate::stream::clipboard_io::Grants::default(),
             color_foreground: None,
             color_background: None,
             color_cursor: None,
@@ -791,12 +1013,19 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     let kitty_keyboard_flags = wrapper.kitty_keyboard_flags;
     let title_report = wrapper.title_report;
     let xt_checksum_report = wrapper.xt_checksum_report;
+    let clipboard_write_max_bytes = wrapper.clipboard_write_max_bytes;
+    let kitty_clipboard_write = wrapper.kitty_clipboard_write.take();
+    let kitty_clipboard_grants = std::mem::take(&mut wrapper.kitty_clipboard_grants);
+    let effects = c_handler_effects(wrapper);
     let mut handler = TerminalHandler::init(&mut wrapper.terminal);
-    handler.effects = c_handler_effects();
+    handler.effects = effects;
     handler.terminfo_name = terminfo_name;
     handler.kitty_keyboard.set(1, kitty_keyboard_flags);
     handler.title_report = title_report;
     handler.xt_checksum_report = xt_checksum_report;
+    handler.kitty_clipboard_write_max_bytes = clipboard_write_max_bytes;
+    handler.kitty_clipboard_write = kitty_clipboard_write;
+    handler.kitty_clipboard_grants = kitty_clipboard_grants;
     let mut stream = crate::stream::Stream {
         parser: state.parser,
         handler,
@@ -812,6 +1041,9 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     let kitty_keyboard_flags = handler.kitty_keyboard.current();
     let title_report = handler.title_report;
     let xt_checksum_report = handler.xt_checksum_report;
+    let clipboard_write_max_bytes = handler.kitty_clipboard_write_max_bytes;
+    let kitty_clipboard_write = handler.kitty_clipboard_write.take();
+    let kitty_clipboard_grants = std::mem::take(&mut handler.kitty_clipboard_grants);
     drop(handler);
     let vt_ground = parser.state == crate::stream::parser::ParserState::Ground
         && utf8decoder.state == 0;
@@ -820,6 +1052,9 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
     wrapper.kitty_keyboard_flags = kitty_keyboard_flags;
     wrapper.title_report = title_report;
     wrapper.xt_checksum_report = xt_checksum_report;
+    wrapper.clipboard_write_max_bytes = clipboard_write_max_bytes;
+    wrapper.kitty_clipboard_write = kitty_clipboard_write;
+    wrapper.kitty_clipboard_grants = kitty_clipboard_grants;
     wrapper.semantic_failure = semantic_failure;
     wrapper.vt_ground = vt_ground;
 }
@@ -842,8 +1077,9 @@ pub fn reset(terminal: Terminal) {
     // Upstream `reset` runs RIS through the same handler, so the reset,
     // render-hold and progress-removal effects fire here too.
     let prev = ACTIVE_WRAPPER.replace(wrapper as *mut TerminalWrapper);
+    let effects = c_handler_effects(wrapper);
     let mut handler = TerminalHandler::init(&mut wrapper.terminal);
-    handler.effects = c_handler_effects();
+    handler.effects = effects;
     let _ = handler.vt(crate::stream::Action::FullReset);
     let semantic_failure = handler.semantic_failure;
     let kitty_keyboard_flags = handler.kitty_keyboard.current();
@@ -879,8 +1115,9 @@ pub fn resize(
         }),
     };
     let prev = ACTIVE_WRAPPER.replace(wrapper as *mut TerminalWrapper);
+    let effects = c_handler_effects(wrapper);
     let mut handler = TerminalHandler::init(&mut wrapper.terminal);
-    handler.effects = c_handler_effects();
+    handler.effects = effects;
     let result = handler.resize(value);
     drop(handler);
     ACTIVE_WRAPPER.set(prev);
@@ -1027,6 +1264,9 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
             }
             TerminalData::CONTINUATION_MAX_BYTES => {
                 *(out_ptr as *mut usize) = wrapper.continuation_max_bytes
+            }
+            TerminalData::CLIPBOARD_WRITE_MAX_BYTES => {
+                *(out_ptr as *mut usize) = wrapper.clipboard_write_max_bytes
             }
             TerminalData::MODE => {
                 let config = &mut *(out_ptr as *mut ModeConfig);
@@ -1275,6 +1515,14 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             }
             OptionKey::CONTINUATION_MAX_BYTES => {
                 (*wrapper_ptr).continuation_max_bytes = value.map_or(0, |v| *(v as *const usize));
+            }
+            // Upstream c/terminal.zig:6600-6630: the clipboard callbacks and
+            // the OSC 5522 write-size limit are plain wrapper slots.
+            OptionKey::CLIPBOARD_WRITE => (*wrapper_ptr).c_effects.clipboard_write = value,
+            OptionKey::CLIPBOARD_READ => (*wrapper_ptr).c_effects.clipboard_read = value,
+            OptionKey::CLIPBOARD_WRITE_MAX_BYTES => {
+                (*wrapper_ptr).clipboard_write_max_bytes =
+                    value.map_or(64 * 1024 * 1024, |v| *(v as *const usize));
             }
             // Upstream `c/terminal.zig:1588-1604`: effect callbacks are plain
             // function addresses stored on the wrapper. `vt_write` installs
@@ -3122,5 +3370,453 @@ mod tests {
         free(t);
     }
 
+    // ---- C clipboard effect trampolines (c/terminal.zig clipboard blocks) ----
+    // Upstream captures reply state in a static S struct; Rust keeps a
+    // per-thread capture, reset before each case.
 
+    #[derive(Debug, Clone)]
+    struct ClipCapture {
+        count: usize,
+        terminal: Terminal,
+        userdata: *mut c_void,
+        location: i32,
+        contents_null: bool,
+        contents_len: usize,
+        mimes: Vec<String>,
+        datas: Vec<Vec<u8>>,
+        name_len: usize,
+        granted: bool,
+        can_remember: bool,
+        next_status: i32,
+        remember: bool,
+        reply_size: usize,
+        reply_tail: u8,
+        read_count: usize,
+        read_location: i32,
+        read_mimes_len: usize,
+        read_mime_is_text: bool,
+        read_list: bool,
+        read_name_len: usize,
+        read_granted: bool,
+        read_can_remember: bool,
+        read_status: i32,
+        responses: Vec<u8>,
+    }
+    impl Default for ClipCapture {
+        fn default() -> Self {
+            ClipCapture {
+                count: 0, terminal: std::ptr::null_mut(), userdata: std::ptr::null_mut(),
+                location: 0, contents_null: false, contents_len: 0,
+                mimes: Vec::new(), datas: Vec::new(), name_len: 0,
+                granted: true, can_remember: true, next_status: 0, remember: false,
+                reply_size: std::mem::size_of::<CClipboardWriteReply>(), reply_tail: 0,
+                read_count: 0, read_location: 0, read_mimes_len: 0, read_mime_is_text: false,
+                read_list: true, read_name_len: 1, read_granted: true, read_can_remember: true,
+                read_status: 0,
+                responses: Vec::new(),
+            }
+        }
+    }
+    std::thread_local! {
+        static CLIP: std::cell::RefCell<ClipCapture> =
+            std::cell::RefCell::new(ClipCapture::default());
+    }
+    fn reset_clip() { CLIP.with(|c| *c.borrow_mut() = ClipCapture::default()); }
+    fn clip() -> ClipCapture { CLIP.with(|c| c.borrow().clone()) }
+
+    unsafe extern "C" fn cb_clip_write_pty(
+        _t: Terminal,
+        _ud: *mut c_void,
+        ptr: *const u8,
+        len: usize,
+    ) {
+        CLIP.with(|c| c.borrow_mut().responses.extend_from_slice(std::slice::from_raw_parts(ptr, len)));
+    }
+
+    unsafe extern "C" fn cb_clip_write(
+        terminal_: Terminal,
+        ud: *mut c_void,
+        request: *const CClipboardWrite,
+    ) {
+        let r = &*request;
+        let status = CLIP.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.count += 1;
+            c.terminal = terminal_;
+            c.userdata = ud;
+            c.location = r.location;
+            c.contents_null = r.contents.is_null();
+            c.contents_len = r.contents_len;
+            c.mimes.clear();
+            c.datas.clear();
+            if !r.contents.is_null() {
+                for content in std::slice::from_raw_parts(r.contents, r.contents_len) {
+                    c.mimes.push(String::from_utf8_lossy(content.mime.as_bytes()).into_owned());
+                    c.datas.push(content.data.as_bytes().to_vec());
+                }
+            }
+            c.name_len = r.name.len;
+            c.granted = r.granted;
+            c.can_remember = r.can_remember;
+            c.next_status
+        });
+        let remember = CLIP.with(|c| c.borrow().remember);
+        let reply = CClipboardWriteReply {
+            size: std::mem::size_of::<CClipboardWriteReply>(),
+            result: status,
+            remember,
+        };
+        if let Some(f) = r.reply {
+            let f: ClipboardWriteReplyFn = std::mem::transmute(f);
+            f(request, &reply);
+        }
+    }
+
+    unsafe extern "C" fn cb_clip_read(
+        terminal_: Terminal,
+        ud: *mut c_void,
+        request: *const CClipboardRead,
+    ) {
+        let r = &*request;
+        CLIP.with(|cell| {
+            let mut c = cell.borrow_mut();
+            c.read_count += 1;
+            c.terminal = terminal_;
+            c.userdata = ud;
+            c.read_location = r.location;
+            c.read_mimes_len = r.mimes_len;
+            c.read_mime_is_text = !r.mimes.is_null() && r.mimes_len > 0
+                && (*r.mimes).as_bytes() == b"text/plain";
+            c.read_list = r.list;
+            c.read_name_len = r.name.len;
+            c.read_granted = r.granted;
+            c.read_can_remember = r.can_remember;
+        });
+        let (status, reply_size, tail) = CLIP.with(|c| {
+            let c = c.borrow();
+            (c.read_status, c.reply_size, c.reply_tail)
+        });
+        let mime = CSlice { ptr: b"text/plain".as_ptr(), len: 10 };
+        let data = CSlice { ptr: b"hello".as_ptr(), len: 5 };
+        let contents = [CClipboardContent { mime, data }];
+        let mut tail_bytes = [0u8; 8];
+        tail_bytes[7] = tail;
+        let wrapped = (
+            CClipboardReadReply {
+                size: reply_size,
+                result: status,
+                contents: contents.as_ptr(),
+                contents_len: 1,
+                available: std::ptr::null(),
+                available_len: 0,
+                remember: false,
+            },
+            tail_bytes,
+        );
+        if let Some(f) = r.reply {
+            let f: ClipboardReadReplyFn = std::mem::transmute(f);
+            f(request, &wrapped.0);
+        }
+    }
+
+    fn clip_effects(wrapper: &TerminalWrapper) -> crate::stream::Effects {
+        c_handler_effects(wrapper)
+    }
+
+    #[test] // upstream test: "clipboard_write without callback is unsupported and silent"
+    fn clipboard_write_without_callback_is_unsupported_and_silent() {
+        let t = live(80, 24);
+        reset_clip();
+        vt_write(t, Some(b"\x1B]52;c;aGVsbG8=\x1B\\"));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).clipboard_write.is_none());
+        }
+        assert_eq!(0, CLIP.with(|c| c.borrow().count));
+        free(t);
+    }
+
+    #[test] // upstream test: "set clipboard_write callback"
+    fn set_clipboard_write_callback() {
+        let t = live(80, 24);
+        reset_clip();
+        let mut sentinel: u8 = 88;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE, Some(cb_clip_write as *const c_void)));
+        CLIP.with(|c| c.borrow_mut().next_status = 1); // denied
+
+        // Split OSC 52 write with an embedded NUL in the decoded payload.
+        vt_write(t, Some(b"\x1B]52;c;aGVs"));
+        vt_write(t, Some(b"bG8Ad29ybGQ=\x1B\\"));
+        {
+            let c = clip();
+            assert_eq!(1, c.count);
+            assert_eq!(t, c.terminal);
+            assert_eq!(&mut sentinel as *mut u8 as *mut c_void, c.userdata);
+            assert_eq!(0, c.location);
+            assert!(!c.contents_null);
+            assert_eq!(1, c.contents_len);
+            assert_eq!("text/plain", c.mimes[0]);
+            assert_eq!(b"hello\x00world".to_vec(), c.datas[0]);
+            assert_eq!(0, c.name_len);
+            assert!(!c.granted);
+            assert!(!c.can_remember);
+        }
+
+        // OSC 52 destinations are normalized, not exposed as wire bytes.
+        for (selector, expected) in [(b's', 1), (b'p', 2), (b'q', 0)] {
+            let seq = [b'\x1B', b']', b'5', b'2', b';', selector, b';', b'e', b'A', b'=', b'=', b'\x1B', b'\\'];
+            vt_write(t, Some(&seq));
+            assert_eq!(expected, CLIP.with(|c| c.borrow().location));
+        }
+        assert_eq!(4, CLIP.with(|c| c.borrow().count));
+
+        // Clearing a clipboard retains a null descriptor.
+        vt_write(t, Some(b"\x1B]52;s;\x1B\\"));
+        {
+            let c = clip();
+            assert_eq!(5, c.count);
+            assert_eq!(1, c.location);
+            assert!(c.contents_null);
+            assert_eq!(0, c.contents_len);
+        }
+
+        // Read requests and malformed base64 must not reach the callback.
+        vt_write(t, Some(b"\x1B]52;c;?\x1B\\"));
+        vt_write(t, Some(b"\x1B]52;c;%%%\x1B\\"));
+        assert_eq!(5, CLIP.with(|c| c.borrow().count));
+
+        // iTerm2 Copy reaches the same normalized callback.
+        vt_write(t, Some(b"\x1B]1337;Copy=:aVRlcm0=\x1B\\"));
+        {
+            let c = clip();
+            assert_eq!(6, c.count);
+            assert_eq!(0, c.location);
+            assert_eq!("text/plain", c.mimes[0]);
+            assert_eq!("iTerm", String::from_utf8_lossy(&c.datas[0]));
+        }
+
+        // The direct effect invocation carries every representation and the
+        // C reply propagates back through the trampoline.
+        CLIP.with(|c| c.borrow_mut().next_status = 3); // busy
+        let contents = vec![
+            crate::stream::clipboard_io::Content { mime: "text/plain".into(), data: b"plain".to_vec() },
+            crate::stream::clipboard_io::Content { mime: "application/octet-stream".into(), data: b"a\x00b".to_vec() },
+            crate::stream::clipboard_io::Content { mime: "text/html".into(), data: b"<b>plain</b>".to_vec() },
+            crate::stream::clipboard_io::Content { mime: "text/rtf".into(), data: b"{\\rtf1 plain}".to_vec() },
+            crate::stream::clipboard_io::Content { mime: "image/png".into(), data: b"\x89PNG".to_vec() },
+        ];
+        let reply_slot = crate::stream::clipboard_io::Reply::default();
+        let request = crate::stream::clipboard_io::Write {
+            location: crate::stream::clipboard_io::Location::Primary,
+            contents,
+            name: "app",
+            granted: true,
+            can_remember: true,
+            reply: &reply_slot,
+        };
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            let effects = clip_effects(w);
+            let cb = effects.clipboard_write.unwrap();
+            let mut handler = TerminalHandler::init(&mut w.terminal);
+            let prev = ACTIVE_WRAPPER.replace(t as *mut TerminalWrapper);
+            cb(&mut handler, &request);
+            ACTIVE_WRAPPER.set(prev);
+        }
+        assert_eq!(
+            Some(crate::stream::clipboard_io::WriteResult::Busy),
+            reply_slot.take()
+        );
+        {
+            let c = clip();
+            assert_eq!(3, c.name_len);
+            assert!(c.granted);
+            assert!(c.can_remember);
+            assert_eq!(7, c.count);
+            assert_eq!(5, c.contents_len);
+            assert_eq!("application/octet-stream", c.mimes[1]);
+            assert_eq!(b"a\x00b".to_vec(), c.datas[1]);
+            assert_eq!("image/png", c.mimes[4]);
+            assert_eq!(b"\x89PNG".to_vec(), c.datas[4]);
+        }
+
+        // Removing the callback uninstalls the trampoline immediately.
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE, None));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).clipboard_write.is_none());
+        }
+        vt_write(t, Some(b"\x1B]52;c;eA==\x1B\\"));
+        assert_eq!(7, CLIP.with(|c| c.borrow().count));
+        free(t);
+    }
+
+    #[test] // upstream test: "kitty clipboard write via C effects"
+    fn kitty_clipboard_write_via_c_effects() {
+        let t = live(80, 24);
+        reset_clip();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_clip_write_pty as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE, Some(cb_clip_write as *const c_void)));
+
+        // A full OSC 5522 write transaction split across C writes: begin,
+        // chunked data for two representations, commit.
+        for seq in [
+            b"\x1B]5522;type=write:id=c1\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;R2hvc3Q=\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;dHk=\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata:mime=dGV4dC9odG1s;PGI+aGk8L2I+\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata\x1B\\".as_slice(),
+        ] {
+            vt_write(t, Some(seq));
+        }
+        {
+            let c = clip();
+            assert_eq!(1, c.count);
+            assert_eq!(0, c.location);
+            assert_eq!(2, c.contents_len);
+            assert_eq!("text/plain", c.mimes[0]);
+            assert_eq!("Ghostty", String::from_utf8_lossy(&c.datas[0]));
+            assert_eq!("text/html", c.mimes[1]);
+            assert_eq!("<b>hi</b>", String::from_utf8_lossy(&c.datas[1]));
+            assert!(!c.granted);
+            assert!(!c.can_remember);
+        }
+        assert_eq!(
+            b"\x1B]5522;type=write:status=DONE:id=c1\x1B\\".to_vec(),
+            clip().responses
+        );
+
+        // Password grants round-trip through the C reply: remembering the
+        // first grant makes the second commit arrive granted.
+        CLIP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.responses.clear();
+            c.remember = true;
+        });
+        for seq in [
+            b"\x1B]5522;type=write:id=g1:pw=c2VjcmV0:name=YXBw\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata\x1B\\".as_slice(),
+            b"\x1B]5522;type=write:id=g2:pw=c2VjcmV0:name=YXBw\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata\x1B\\".as_slice(),
+        ] {
+            vt_write(t, Some(seq));
+        }
+        {
+            let c = clip();
+            assert_eq!(3, c.count);
+            assert!(c.granted);
+            assert!(c.can_remember);
+            assert_eq!(
+                b"\x1B]5522;type=write:status=DONE:id=g1\x1B\\\
+                  \x1B]5522;type=write:status=DONE:id=g2\x1B\\".to_vec(),
+                c.responses
+            );
+        }
+        free(t);
+    }
+
+    #[test] // upstream test: "set clipboard write max bytes"
+    fn set_clipboard_write_max_bytes() {
+        let t = live(80, 24);
+        reset_clip();
+        let mut max: usize = 0;
+        assert_eq!(Result::success, get(t, TerminalData::CLIPBOARD_WRITE_MAX_BYTES, Some(&mut max as *mut _ as *mut c_void)));
+        assert_eq!(64 * 1024 * 1024, max);
+        let limit: usize = 4;
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE_MAX_BYTES, Some(&limit as *const _ as *const c_void)));
+        assert_eq!(Result::success, get(t, TerminalData::CLIPBOARD_WRITE_MAX_BYTES, Some(&mut max as *mut _ as *mut c_void)));
+        assert_eq!(4, max);
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_clip_write_pty as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE, Some(cb_clip_write as *const c_void)));
+        for seq in [
+            b"\x1B]5522;type=write:id=c1\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;SGVsbA==\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata:mime=dGV4dC9wbGFpbg==;bw==\x1B\\".as_slice(),
+            b"\x1B]5522;type=wdata\x1B\\".as_slice(),
+        ] {
+            vt_write(t, Some(seq));
+        }
+        assert_eq!(0, clip().count);
+        assert_eq!(
+            b"\x1B]5522;type=write:status=EFBIG:id=c1\x1B\\".to_vec(),
+            clip().responses
+        );
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_WRITE_MAX_BYTES, None));
+        assert_eq!(Result::success, get(t, TerminalData::CLIPBOARD_WRITE_MAX_BYTES, Some(&mut max as *mut _ as *mut c_void)));
+        assert_eq!(64 * 1024 * 1024, max);
+        free(t);
+    }
+
+    #[test] // upstream test: "set clipboard_read callback"
+    fn set_clipboard_read_callback() {
+        let t = live(80, 24);
+        reset_clip();
+        CLIP.with(|c| c.borrow_mut().reply_size = std::mem::size_of::<CClipboardReadReply>());
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_clip_write_pty as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).clipboard_read.is_none());
+        }
+        let read_st = b"\x1B]52;c;?\x1B\\";
+        vt_write(t, Some(read_st));
+        assert!(clip().responses.is_empty());
+
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_READ, Some(cb_clip_read as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).clipboard_read.is_some());
+        }
+        vt_write(t, Some(b"\x1B]52;p;?\x07"));
+        {
+            let c = clip();
+            assert_eq!(1, c.read_count);
+            assert_eq!(2, c.read_location);
+            assert_eq!(1, c.read_mimes_len);
+            assert!(c.read_mime_is_text);
+            assert!(!c.read_list);
+            assert_eq!(0, c.read_name_len);
+            assert!(!c.read_granted);
+            assert!(!c.read_can_remember);
+            assert_eq!(b"\x1B]52;p;aGVsbG8=\x07".to_vec(), c.responses);
+        }
+
+        CLIP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.read_status = 1; // denied
+            c.responses.clear();
+        });
+        vt_write(t, Some(read_st));
+        {
+            let c = clip();
+            assert_eq!(2, c.read_count);
+            assert_eq!(b"\x1B]52;c;\x1B\\".to_vec(), c.responses);
+        }
+
+        CLIP.with(|c| c.borrow_mut().read_status = 0);
+        let size = std::mem::size_of::<CClipboardReadReply>();
+        for (reply_size, tail, ok) in [
+            (size - 1, 0u8, false),
+            (size, 0, true),
+            (size + 8, 0, true),
+            (size + 8, 1, false),
+        ] {
+            CLIP.with(|c| {
+                let mut c = c.borrow_mut();
+                c.responses.clear();
+                c.reply_size = reply_size;
+                c.reply_tail = tail;
+            });
+            vt_write(t, Some(read_st));
+            let expected = if ok { b"\x1B]52;c;aGVsbG8=\x1B\\".to_vec() } else { b"\x1B]52;c;\x1B\\".to_vec() };
+            assert_eq!(expected, clip().responses);
+        }
+
+        assert_eq!(Result::success, set(t, OptionKey::CLIPBOARD_READ, None));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            assert!(clip_effects(w).clipboard_read.is_none());
+        }
+        free(t);
+    }
 }

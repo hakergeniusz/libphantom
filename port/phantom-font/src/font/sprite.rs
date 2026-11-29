@@ -3,6 +3,8 @@
 // Port date: 2026-11-28
 //! Special codepoints used for sprites rather than text.
 
+pub mod face;
+
 /// Sprites are special codepoints outside the Unicode range. Unicode maxes
 /// out at U+10FFFF (21 bits); the high 11 bits hide our special characters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

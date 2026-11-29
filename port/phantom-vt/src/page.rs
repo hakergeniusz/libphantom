@@ -1503,7 +1503,13 @@ impl PageList {
         let std_cap = layout::Capacity { cols, ..layout::STD_CAPACITY };
         let std_bytes = layout::layout(std_cap).total_size;
         let std_rows = layout::STD_CAPACITY.rows.max(1) as usize;
-        let min_bytes = std_bytes.saturating_mul(2);
+        // Upstream minMaxSize always fits the active area plus at least one
+        // history page; the active page may be larger than the standard
+        // page when its capacity carries extra metadata.
+        let active_bytes = self.pages.last().map_or(std_bytes, |p| {
+            layout::layout(full_capacity(p.capacity)).total_size
+        });
+        let min_bytes = active_bytes.max(std_bytes).saturating_add(std_bytes);
         let max_bytes = self.opts.max_size.map_or(usize::MAX, |m| m.max(min_bytes));
         let max_lines = self.opts.max_lines.map_or(usize::MAX, |m| m.max(std_rows));
         while self.pages.len() > 1 {
@@ -2109,6 +2115,148 @@ impl PageList {
             viewport_pin,
             viewport_pin_row_offset: None,
         }
+    }
+}
+
+
+impl PageList {
+    /// Upstream eraseHistory (PageList.zig:6297) removes every complete
+    /// history page and keeps the active area byte-identical. D2: the kept
+    /// rows are cloned into owned pages and pins are remapped/garbage-marked.
+    pub fn erase_history(&mut self) -> usize {
+        let active_top = self.total_rows.saturating_sub(self.opts.rows as usize);
+        let removed = active_top;
+        if removed == 0 { return 0; }
+        let mut kept: Vec<Page> = Vec::new();
+        let mut cursor = 0usize;
+        for page in &self.pages {
+            let rows = page.size.rows as usize;
+            let from = cursor.max(active_top);
+            let to = cursor + rows;
+            if to > from {
+                let count = to - from;
+                let mut cloned = Page {
+                    size: Size { rows: count as CellCountInt, cols: page.size.cols },
+                    capacity: page.capacity,
+                    rows: vec![Row(0); count],
+                    cells: vec![Cell(0); count * page.size.cols as usize],
+                    ..Default::default()
+                };
+                for y in from..to {
+                    cloned.cloneRowFrom(page, y - from, y - cursor).unwrap();
+                }
+                kept.push(cloned);
+            }
+            cursor += rows;
+        }
+        if kept.is_empty() {
+            kept.push(Page::init(self.opts.cols, self.opts.rows, 0));
+        }
+        self.pages = kept;
+        let absolutes: Vec<usize> = self.pins.iter()
+            .map(|p| self.pages_before(p.node) + p.y as usize)
+            .collect();
+        for (pin, absolute) in self.pins.iter_mut().zip(absolutes) {
+            if absolute < removed {
+                pin.node = 0;
+                pin.y = 0;
+                pin.x = 0;
+                pin.garbage = true;
+            } else {
+                pin.y = (absolute - removed).min(u16::MAX as usize) as CellCountInt;
+                pin.node = 0;
+                pin.serial = self.pool.nodes.first().map_or(0, |n| n.serial);
+            }
+        }
+        self.rebuild_pool_from_pages();
+        self.total_rows = self.pages.iter().map(|p| p.size.rows as usize).sum();
+        self.viewport = Viewport::Active;
+        self.viewport_pin_row_offset = None;
+        removed
+    }
+
+    /// Absolute row offset of a node in the owned page list.
+    fn pages_before(&self, node: usize) -> usize {
+        self.pages[..node.min(self.pages.len())]
+            .iter()
+            .map(|p| p.size.rows as usize)
+            .sum()
+    }
+
+    /// Rebuild the node model after a page-list rebuild (D2).
+    fn rebuild_pool_from_pages(&mut self) {
+        self.pool.nodes.clear();
+        for (i, page) in self.pages.iter().enumerate() {
+            self.pool.nodes.push(pool::Node {
+                cols: page.size.cols,
+                rows: page.size.rows,
+                serial: i as u64,
+            });
+        }
+        self.pool.page_serial = self.pages.len() as u64;
+        self.page_serial = self.pool.page_serial;
+        self.viewport_pin = Pin {
+            node: self.pages.len().saturating_sub(1),
+            y: 0,
+            x: 0,
+            serial: self.pool.nodes.last().map_or(0, |n| n.serial),
+            garbage: false,
+        };
+    }
+
+    /// Upstream eraseActive (PageList.zig:6306): drop n rows from the top
+    /// of the active area and grow the same number of blank rows at the
+    /// bottom. The total row count is unchanged.
+    pub fn erase_active(&mut self, n: usize) {
+        if n == 0 || self.pages.is_empty() { return; }
+        let active_rows = self.opts.rows as usize;
+        let n = n.min(active_rows);
+        let active_top = self.total_rows.saturating_sub(active_rows);
+        let mut kept: Vec<(usize, usize)> = Vec::new();
+        let mut cursor = 0usize;
+        for (i, page) in self.pages.iter().enumerate() {
+            let rows = page.size.rows as usize;
+            let from = cursor.max(active_top + n);
+            let to = cursor + rows;
+            if to > from {
+                kept.push((i, from.saturating_sub(cursor)));
+            }
+            cursor += rows;
+        }
+        let mut rows: Vec<(Row, Vec<Cell>)> = Vec::new();
+        for (i, local) in kept {
+            let page = &self.pages[i];
+            let cols = page.size.cols as usize;
+            rows.push((page.rows[local], page.cells[local * cols..(local + 1) * cols].to_vec()));
+        }
+        let cols = self.opts.cols as usize;
+        for _ in 0..n {
+            rows.push((Row(0), vec![Cell(0); cols]));
+        }
+        let mut page = Page {
+            size: Size { rows: rows.len() as CellCountInt, cols: self.opts.cols },
+            capacity: initial_capacity(self.opts.cols),
+            ..Default::default()
+        };
+        for (row, cells) in rows {
+            page.rows.push(row);
+            page.cells.extend(cells);
+        }
+        self.pages = vec![page];
+        for pin in self.pins.iter_mut() {
+            let absolute = active_top + pin.y as usize;
+            if absolute < active_top + n {
+                pin.y = 0;
+            } else {
+                pin.y = (absolute - active_top - n).min(u16::MAX as usize) as CellCountInt;
+            }
+            pin.node = 0;
+            pin.garbage = false;
+        }
+        self.rebuild_pool_from_pages();
+        self.total_rows = self.pages.iter().map(|p| p.size.rows as usize).sum();
+        self.viewport = Viewport::Active;
+        self.viewport_pin_row_offset = None;
     }
 }
 

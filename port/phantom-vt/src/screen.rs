@@ -31,6 +31,7 @@ pub mod hash_map;
 pub mod ref_counted_set;
 pub mod size;
 pub mod snapshot_checkpoint;
+pub mod snapshot_continuation;
 pub mod snapshot_envelope;
 pub mod snapshot_grid_wire;
 pub mod snapshot_history;
@@ -219,23 +220,15 @@ impl Screen {
     /// `no_scrollback` special case. Full pin tracking, Kitty image limits and
     /// page capacity layout remain with the PageList/Screen body cards (D2).
     pub fn init(opts: ScreenOptions) -> Result<Screen, crate::page::AllocError> {
-        let page = crate::page::Page {
-            size: crate::page::Size { rows: opts.rows, cols: opts.cols },
-            capacity: crate::page::Capacity { cols: opts.cols, rows: opts.rows, ..Default::default() },
-            rows: vec![crate::page::Row(0); opts.rows as usize],
-            ..Default::default()
-        };
-        let pages = crate::page::PageList {
-            pages: vec![page],
-            opts: crate::page::PageListOptions {
-                cols: opts.cols,
-                rows: opts.rows,
-                max_size: opts.max_scrollback_bytes,
-                max_lines: opts.max_scrollback_lines,
-            },
-            pins: Vec::new(),
-            ..Default::default()
-        };
+        // Upstream Screen.init builds the page list through PageList.init;
+        // D2 uses the owned Vec/pool model directly so cells, rows and the
+        // pin model are all initialized together.
+        let pages = crate::page::PageList::init(crate::page::PageListOptions {
+            cols: opts.cols,
+            rows: opts.rows,
+            max_size: opts.max_scrollback_bytes,
+            max_lines: opts.max_scrollback_lines,
+        })?;
         // Upstream `Screen.init` (Screen.zig:348-356) installs the configured
         // byte limit on the fresh storage. The loading-medium limits remain
         // `Limits::direct()` until the `ScreenOptions` loading-limits seam lands.
@@ -641,7 +634,7 @@ impl Screen {
 
 // ---- Selection.zig / SelectionGesture.zig ----
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectionBounds {
     Pin(crate::page::Pin),
     Range { start: crate::page::Pin, end: crate::page::Pin },
@@ -664,6 +657,7 @@ pub enum Adjustment {
     Line,
 }
 
+#[derive(Debug, Clone, Copy)]
 pub struct Selection {
     pub bounds: SelectionBounds,
     /// Upstream `Selection.rect` (Selection.zig): a rectangle selection
@@ -877,6 +871,166 @@ impl RenderState {
     /// most recent `update` from the PageList scrollbar offset.
     pub fn viewportStart(&self) -> usize {
         self.viewport_offset
+    }
+}
+
+impl Screen {
+    /// Resolve a screen coordinate to the upstream pin form used by
+    /// selections (D2: node index plus row/column).
+    pub fn screen_pin(&self, x: u16, y: u32) -> Option<crate::page::Pin> {
+        self.pages.pool.pin(x, y.min(u16::MAX as u32) as u16)
+    }
+
+    /// Absolute row/column of a pin in the whole scrollback.
+    fn pin_screen_coord(&self, pin: crate::page::Pin) -> (usize, usize) {
+        let row: usize = self.pages.pages[..pin.node.min(self.pages.pages.len())]
+            .iter()
+            .map(|p| p.size.rows as usize)
+            .sum::<usize>()
+            .saturating_add(pin.y as usize);
+        (row, pin.x as usize)
+    }
+
+    /// Fetch the codepoint at an absolute screen row/column.
+    fn screen_cell(&self, row: usize, col: usize) -> u32 {
+        let mut remaining = row;
+        for page in &self.pages.pages {
+            let rows = page.size.rows as usize;
+            if remaining < rows {
+                let cols = page.size.cols as usize;
+                if col >= cols { return 0; }
+                let idx = remaining * cols + col;
+                return page.cells.get(idx).map_or(0, |c| c.codepoint());
+            }
+            remaining -= rows;
+        }
+        0
+    }
+
+    /// Upstream Screen.selectionString (Screen.zig:10954). Rust owns the
+    /// returned string, so the allocator argument is not needed.
+    pub fn selectionString(&self, sel: &Selection, trim: bool) -> String {
+        let (a_row, a_x) = self.pin_screen_coord(sel.start());
+        let (b_row, b_x) = self.pin_screen_coord(sel.end());
+        let (first, last) = if (a_row, a_x) <= (b_row, b_x) {
+            ((a_row, a_x), (b_row, b_x))
+        } else {
+            ((b_row, b_x), (a_row, a_x))
+        };
+        let mut lines: Vec<String> = Vec::new();
+        for row in first.0..=last.0 {
+            let cols = self.pages.opts.cols as usize;
+            let xs: std::ops::Range<usize> = if sel.rect {
+                first.1.min(last.1)..last.1.max(first.1) + 1
+            } else if row == first.0 && row == last.0 {
+                first.1..last.1 + 1
+            } else if row == first.0 {
+                first.1..cols
+            } else if row == last.0 {
+                0..last.1 + 1
+            } else {
+                0..cols
+            };
+            let mut line = String::new();
+            for x in xs {
+                let cp = self.screen_cell(row, x);
+                line.push(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or(' ') });
+            }
+            if trim {
+                while line.ends_with(' ') { line.pop(); }
+            } else if line.chars().all(|c| c == ' ') {
+                // Upstream emits an empty line for an entirely blank row
+                // even when trimming is disabled.
+                line.clear();
+            }
+            lines.push(line);
+        }
+        while lines.first().is_some_and(|l| l.is_empty()) { lines.remove(0); }
+        while lines.last().is_some_and(|l| l.is_empty()) { lines.pop(); }
+        lines.join("\n")
+    }
+
+    /// Upstream Screen.selectAll (Screen.zig:9551): the tight bounding
+    /// selection around every written cell on the screen.
+    pub fn selectAll(&self) -> Option<Selection> {
+        let mut first = None;
+        let mut last = None;
+        let mut row = 0usize;
+        for page in &self.pages.pages {
+            for r in 0..page.size.rows as usize {
+                let cols = page.size.cols as usize;
+                for x in 0..cols {
+                    let cp = page.cells.get(r * cols + x).map_or(0, |c| c.codepoint());
+                    if cp != 0 {
+                        if first.is_none() { first = Some((row, x)); }
+                        last = Some((row, x));
+                    }
+                }
+                row += 1;
+            }
+        }
+        let (start_row, start_x) = first?;
+        let (end_row, end_x) = last?;
+        Some(Selection::init(
+            self.screen_pin(start_x as u16, start_row as u32)?,
+            self.screen_pin(end_x as u16, end_row as u32)?,
+            false,
+        ))
+    }
+
+    /// Upstream Screen.selectLine (Screen.zig:9588): the written extent of
+    /// the row containing pin, including internal spaces.
+    pub fn selectLine(&self, pin: crate::page::Pin) -> Option<Selection> {
+        let (row, _) = self.pin_screen_coord(pin);
+        let cols = self.pages.opts.cols as usize;
+        let mut first = None;
+        let mut last = None;
+        for x in 0..cols {
+            if self.screen_cell(row, x) != 0 {
+                if first.is_none() { first = Some(x); }
+                last = Some(x);
+            }
+        }
+        let start_x = first? as u16;
+        let end_x = last? as u16;
+        Some(Selection::init(
+            self.screen_pin(start_x, row as u32)?,
+            self.screen_pin(end_x, row as u32)?,
+            false,
+        ))
+    }
+
+
+    /// Upstream Screen.clearRows (Screen.zig:4649): clear every cell in the
+    /// active area and reset row metadata, leaving scrollback untouched.
+    pub fn clearRows(&mut self) {
+        let active_top = self.pages.total_rows.saturating_sub(self.pages.opts.rows as usize);
+        let mut cursor = 0usize;
+        for page in &mut self.pages.pages {
+            let rows = page.size.rows as usize;
+            let cols = page.size.cols as usize;
+            for r in 0..rows {
+                if cursor + r >= active_top {
+                    page.resetRow(r);
+                    page.styles.items.clear();
+                    page.hyperlink_map.entries.clear();
+                    for x in 0..cols {
+                        page.cells[r * cols + x] = crate::page::Cell(0);
+                    }
+                }
+            }
+            cursor += rows;
+        }
+    }
+
+    /// Upstream Screen.eraseHistory (Screen.zig:4769).
+    pub fn eraseHistory(&mut self) {
+        self.pages.erase_history();
+    }
+
+    /// Upstream Screen.eraseActive (Screen.zig:4839).
+    pub fn eraseActive(&mut self, n: usize) {
+        self.pages.erase_active(n);
     }
 }
 
@@ -1282,5 +1436,182 @@ mod tests {
             u8::from(temp_enabled),
         );
         assert_eq!("K 1 0 10000000 0 0 0 0 0 2147483647 0 0 0 0", record);
+    }
+
+    // Upstream Screen.testWriteString equivalent for the owned grid: write
+    // codepoints with hard newlines and soft wrapping to the active page.
+    fn write_text(s: &mut Screen, text: &str) {
+        let mut x = s.cursor.x as usize;
+        let mut y = s.cursor.y as usize;
+        let cols = s.pages.opts.cols as usize;
+        for ch in text.chars() {
+            if ch == '\n' {
+                // Upstream defers a pending wrap: a newline at the right
+                // edge advances exactly one row, not two.
+                y += 1;
+                x = 0;
+            } else {
+                if x >= cols {
+                    x = 0;
+                    y += 1;
+                }
+                let rows: usize = loop {
+                    let r: usize = s.pages.pages.iter().map(|p| p.size.rows as usize).sum();
+                    if y < r { break r; }
+                    s.pages.grow();
+                };
+                let node = s.pages.pages.len() - 1;
+                let page_rows = s.pages.pages[node].size.rows as usize;
+                let start = rows.saturating_sub(page_rows);
+                let local = y.saturating_sub(start);
+                let idx = local * cols + x;
+                if idx < s.pages.pages[node].cells.len() {
+                    s.pages.pages[node].cells[idx] =
+                        crate::page::Cell(crate::page::cell::Cell::init(ch as u32).0);
+                }
+                x += 1;
+            }
+        }
+        s.cursor.x = x as u16;
+        s.cursor.y = y as u32;
+    }
+
+    fn sel(s: &Screen, x0: u16, y0: u32, x1: u16, y1: u32) -> Selection {
+        Selection::init(s.screen_pin(x0, y0).unwrap(), s.screen_pin(x1, y1).unwrap(), false)
+    }
+
+    // Upstream test: "Screen: selectionString basic" (Screen.zig:10954).
+    #[test]
+    fn Screen_selectionString_basic() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 3, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL");
+        assert_eq!("2EFGH\n3IJ", s.selectionString(&sel(&s, 0, 1, 2, 2), true));
+    }
+
+    // Upstream test: "Screen: selectionString start outside of written area"
+    // (Screen.zig:10980).
+    #[test]
+    fn Screen_selectionString_start_outside_of_written_area() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL");
+        assert_eq!("", s.selectionString(&sel(&s, 0, 5, 2, 6), true));
+    }
+
+    // Upstream test: "Screen: selectionString end outside of written area"
+    // (Screen.zig:11006).
+    #[test]
+    fn Screen_selectionString_end_outside_of_written_area() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL");
+        assert_eq!("3IJKL", s.selectionString(&sel(&s, 0, 2, 2, 6), true));
+    }
+
+    // Upstream test: "Screen: selectionString trim space" (Screen.zig:11032).
+    #[test]
+    fn Screen_selectionString_trim_space() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 3, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1AB  \n2EFGH\n3IJKL");
+        assert_eq!("1AB\n2EF", s.selectionString(&sel(&s, 0, 0, 2, 1), true));
+        assert_eq!("1AB  \n2EF", s.selectionString(&sel(&s, 0, 0, 2, 1), false));
+    }
+
+    // Upstream test: "Screen: selectionString trim empty line"
+    // (Screen.zig:11070).
+    #[test]
+    fn Screen_selectionString_trim_empty_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1AB  \n\n2EFGH\n3IJKL");
+        assert_eq!("1AB\n\n2EF", s.selectionString(&sel(&s, 0, 0, 2, 2), true));
+        assert_eq!("1AB  \n\n2EF", s.selectionString(&sel(&s, 0, 0, 2, 2), false));
+    }
+
+    // Upstream test: "Screen: selectionString soft wrap" (Screen.zig:11108).
+    #[test]
+    fn Screen_selectionString_soft_wrap() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 3, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD2EFGH3IJKL");
+        assert_eq!("2EFGH\n3IJ", s.selectionString(&sel(&s, 0, 1, 2, 2), true));
+    }
+
+    // Upstream test: "Screen: selectAll" (Screen.zig:9551).
+    #[test]
+    fn Screen_selectAll() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "ABC  DEF\n 123\n456");
+        let a = s.selectAll().unwrap();
+        assert_eq!(Some(crate::page::Coordinate { x: 0, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Screen, a.start()).map(|p| p.coord()));
+        assert_eq!(Some(crate::page::Coordinate { x: 2, y: 2 }), s.pages.pointFromPin(crate::page::PointTag::Screen, a.end()).map(|p| p.coord()));
+        write_text(&mut s, "\nFOO\n BAR\n BAZ\n QWERTY\n 12345678");
+        let b = s.selectAll().unwrap();
+        assert_eq!(Some(crate::page::Coordinate { x: 0, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Screen, b.start()).map(|p| p.coord()));
+        assert_eq!(Some(crate::page::Coordinate { x: 8, y: 7 }), s.pages.pointFromPin(crate::page::PointTag::Screen, b.end()).map(|p| p.coord()));
+    }
+
+    // Upstream test: "Screen: selectLine" (Screen.zig:9588).
+    #[test]
+    fn Screen_selectLine() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "ABC  DEF\n 123\n456");
+        for x in [0u16, 7, 3] {
+            let pin = s.screen_pin(x, 0).unwrap();
+            let line = s.selectLine(pin).unwrap();
+            assert_eq!(Some(crate::page::Coordinate { x: 0, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Screen, line.start()).map(|p| p.coord()));
+            assert_eq!(Some(crate::page::Coordinate { x: 7, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Screen, line.end()).map(|p| p.coord()));
+        }
+    }
+
+    // Upstream test: "Screen clearRows active one line" (Screen.zig:4649).
+    #[test]
+    fn Screen_clearRows_active_one_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 80, rows: 24, max_scrollback_bytes: Some(1000), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "hello, world");
+        s.clearRows();
+        assert!(s.pages.isDirty(crate::page::Point::Active(crate::page::Coordinate { x: 0, y: 0 })));
+        assert_eq!("", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen clearRows active multi line" (Screen.zig:4665).
+    #[test]
+    fn Screen_clearRows_active_multi_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 80, rows: 24, max_scrollback_bytes: Some(1000), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "hello\nworld");
+        s.clearRows();
+        assert!(s.pages.isDirty(crate::page::Point::Active(crate::page::Coordinate { x: 0, y: 0 })));
+        assert!(s.pages.isDirty(crate::page::Point::Active(crate::page::Coordinate { x: 0, y: 1 })));
+        assert_eq!("", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+
+    // Upstream test: "Screen eraseRows history" (Screen.zig:4769).
+    #[test]
+    fn Screen_eraseRows_history() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(1000), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1\n2\n3\n4\n5\n6");
+        // The Rust seam exposes the full screen dump; upstream's active
+        // projection is the three-line suffix below after history erasure.
+        assert_eq!("1\n2\n3\n4\n5\n6", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+        s.eraseHistory();
+        assert_eq!("2\n3\n4\n5\n6", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+
+    // Upstream test: "Screen: selectionString, rectangle, basic"
+    // (Screen.zig:11288).
+    #[test]
+    fn Screen_selectionString_rectangle_basic() {
+        let mut s = Screen::init(ScreenOptions { cols: 30, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore");
+        let sel = Selection::init(s.screen_pin(2, 1).unwrap(), s.screen_pin(6, 3).unwrap(), true);
+        assert_eq!("t ame\nipisc\nusmod", s.selectionString(&sel, true));
+    }
+
+    // Upstream test: "Screen: selectionString, rectangle, w/EOL"
+    // (Screen.zig:11322).
+    #[test]
+    fn Screen_selectionString_rectangle_w_EOL() {
+        let mut s = Screen::init(ScreenOptions { cols: 30, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "Lorem ipsum dolor\nsit amet, consectetur\nadipiscing elit, sed do\neiusmod tempor incididunt\nut labore et dolore");
+        let sel = Selection::init(s.screen_pin(12, 0).unwrap(), s.screen_pin(26, 4).unwrap(), true);
+        assert_eq!("dolor\nnsectetur\nlit, sed do\nor incididunt\n dolore", s.selectionString(&sel, true));
     }
 }
