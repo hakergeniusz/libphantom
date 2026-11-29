@@ -78,3 +78,7 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   sections 18.2/18.4: 55 host-gated (PENDING-SUPERVISOR class REQUEST),
   49 cross-crate with ordered unblock plans and exact owners, 446 vt-side
   other lanes, 1 sprite PNG. T-0322 3 rows staged. Guards green 3,079/0/46.
+
+- [DONE] W9 wave 2 lane B: 8 T-0193 blocks closed 1:1 (PageList capacity/
+  increase_capacity family; 527 remain); real-tree guards 3,081/0/46,
+  T-0300 251/251, T-0302 35/35, examples exit 0. PENDING-SUPERVISOR empty.
