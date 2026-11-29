@@ -2148,6 +2148,10 @@ fn new_screen(opts: crate::screen::ScreenOptions) -> crate::screen::Screen {
             pending_wrap: false,
             ..Default::default()
         },
+        // W8-S2b seam: the fallback now carries the same selection and
+        // semantic click fields as Screen::init (terminal.rs full literal).
+        selection: None,
+        semantic_click: crate::screen::SemanticClick::None,
         protected_mode: crate::stream::ansi::ProtectedMode::Off,
         // T-0191: targeted field addition only; the fallback keeps the
         // upstream default storage (Screen.zig:78, Init at :348).

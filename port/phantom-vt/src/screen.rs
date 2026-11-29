@@ -202,9 +202,23 @@ pub struct MemoryUsage {
     pub bytes: usize,
 }
 
+/// Upstream Screen.SemanticPrompt.Click (OSC 133 click policy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SemanticClick {
+    #[default]
+    None,
+    ClickEvents,
+    ClLine,
+}
+
 pub struct Screen {
     pub pages: crate::page::PageList,
     pub cursor: Cursor,
+    /// Upstream `Screen.selection` (Selection.zig): the currently tracked
+    /// selection, whose pins are registered with the page list.
+    pub selection: Option<Selection>,
+    /// Upstream `Screen.semantic_prompt.click` (OSC 133 click policy).
+    pub semantic_click: SemanticClick,
     /// Upstream `Screen.protected_mode` (Screen.zig:72). `Off` is the init
     /// default; once ISO/DEC protection is selected, upstream never resets
     /// this field to `.off` (only `Screen.reset` does).
@@ -237,6 +251,8 @@ impl Screen {
         Ok(Screen {
             pages,
             cursor: Cursor { x: 0, y: 0, style: CursorStyle::Block, pending_wrap: false, ..Default::default() },
+            selection: None,
+            semantic_click: SemanticClick::None,
             protected_mode: crate::stream::ansi::ProtectedMode::Off,
             kitty_images,
         })
@@ -296,6 +312,7 @@ impl Screen {
         self.cursor.hyperlink_id = 0;
         self.cursor.semantic_content = body::SemanticContent::Output;
         self.cursor.semantic_content_clear_eol = false;
+        self.selection = None;
         // Upstream `Screen.reset` (Screen.zig:464-480): rebuild the storage,
         // carrying over the dirty counter, loading limits and byte limit so a
         // renderer that saw the old storage observes a changed counter.
@@ -323,6 +340,10 @@ impl Screen {
                 ..Default::default()
             },
             cursor: self.cursor,
+            // Upstream clone copies the semantic click policy but not the
+            // tracked selection (its pins belong to the source page list).
+            selection: None,
+            semantic_click: self.semantic_click,
             // Upstream `Screen.clone` (Screen.zig:525) starts with the
             // default protection mode rather than copying it.
             protected_mode: crate::stream::ansi::ProtectedMode::Off,
@@ -524,9 +545,9 @@ impl Screen {
     /// blank cells/rows are trimmed, and soft wraps optionally suppress the
     /// newline (upstream `dumpString`).
     fn dump(&self, unwrapped: bool) -> String {
-        let mut out = String::new();
-        let mut first_row = true;
-        for (pi, page) in self.pages.pages.iter().enumerate() {
+        let mut lines: Vec<String> = Vec::new();
+        let mut continuation: Vec<bool> = Vec::new();
+        for page in &self.pages.pages {
             for (ri, row) in page.rows.iter().enumerate() {
                 let start = ri * page.size.cols as usize;
                 if start.saturating_add(page.size.cols as usize) > page.cells.len() {
@@ -534,28 +555,27 @@ impl Screen {
                 }
                 let cells = &page.cells[start..start + page.size.cols as usize];
                 let last = cells.iter().rposition(|c| c.codepoint() != 0).map_or(0, |p| p + 1);
-                if last == 0 {
-                    continue;
-                }
-                if !first_row && !(unwrapped && row.wrapContinuation()) {
-                    out.push('\n');
-                }
+                let mut text = String::new();
                 for cell in &cells[..last] {
                     let cp = cell.codepoint();
-                    out.push(if cp == 0 {
-                        ' '
-                    } else {
-                        char::from_u32(cp).unwrap_or('\u{fffd}')
-                    });
+                    text.push(if cp == 0 { ' ' } else { char::from_u32(cp).unwrap_or('\u{fffd}') });
                 }
-                first_row = false;
+                lines.push(text);
+                continuation.push(row.wrapContinuation());
             }
-            if pi + 1 < self.pages.pages.len() {
-                first_row = false;
-            }
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+            continuation.pop();
+        }
+        let mut out = String::new();
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 && !(unwrapped && continuation[i]) { out.push('\n'); }
+            out.push_str(line);
         }
         out
     }
+
 
     /// Upstream `Screen.startHyperlink` (Screen.zig:2739/2794): intern the
     /// URI and record the active link on the cursor. It does NOT mark the
@@ -1053,6 +1073,93 @@ impl Screen {
     /// Upstream Screen.eraseActive (Screen.zig:4839).
     pub fn eraseActive(&mut self, n: usize) {
         self.pages.erase_active(n);
+    }
+
+    /// Upstream Screen.cursorScrollRegionUp (Screen.zig:5501) for a region
+    /// whose top row is row zero and whose bottom is the current cursor row.
+    /// Rows move up by n; the recycled bottom rows are reset to default
+    /// metadata, and tracked pins move with their rows.
+    pub fn cursorScrollRegionUp(&mut self, limit: crate::page::CellCountInt) -> Result<(), crate::page::AllocError> {
+        let bottom = self.cursor.y as usize;
+        let top = bottom.saturating_sub(limit as usize);
+        if top == bottom { return Ok(()); }
+        let node = self.pages.pages.len().saturating_sub(1);
+        let cols = self.pages.pages[node].size.cols as usize;
+        let saved: Vec<(crate::page::Row, Vec<crate::page::Cell>)> = (top..=bottom)
+            .map(|y| {
+                let row = self.pages.pages[node].rows[y];
+                let cells = self.pages.pages[node].cells[y * cols..(y + 1) * cols].to_vec();
+                (row, cells)
+            })
+            .collect();
+        for y in top..bottom {
+            let (row, cells) = &saved[y + 1 - top];
+            self.pages.pages[node].rows[y] = *row;
+            self.pages.pages[node].cells[y * cols..(y + 1) * cols].copy_from_slice(cells);
+        }
+        self.pages.pages[node].resetRow(bottom);
+        // Upstream releases styles whose only user was an erased row.
+        {
+            let page = &mut self.pages.pages[node];
+            let referenced: Vec<u16> = page.cells.iter()
+                .filter(|cell| cell.codepoint() != 0)
+                .map(|cell| cell.styleId())
+                .collect();
+            for (i, slot) in page.styles.items.iter_mut().enumerate() {
+                if i != 0 && slot.0 != 0 && slot.0 != STYLE_TOMBSTONE
+                    && !referenced.iter().any(|id| *id as usize == i)
+                {
+                    *slot = Style(STYLE_TOMBSTONE);
+                }
+            }
+        }
+        let _ = self.pages.pool.invalidate_node_layout(node);
+        for pin in self.pages.pins.iter_mut() {
+            if pin.node != node { continue; }
+            let y = pin.y as usize;
+            if y > top && y <= bottom {
+                pin.y = (y - 1) as crate::page::CellCountInt;
+            } else if y == top {
+                pin.y = bottom as crate::page::CellCountInt;
+            }
+            pin.serial = self.pages.pool.nodes[node].serial;
+        }
+        if let Some(sel) = self.selection.as_mut() {
+            let a = sel.start();
+            let b = sel.end();
+            let shift = |p: crate::page::Pin| -> crate::page::Pin {
+                if p.node != node { return p; }
+                let y = p.y as usize;
+                if y > top && y <= bottom {
+                    crate::page::Pin { y: (y - 1) as crate::page::CellCountInt, ..p }
+                } else if y == top {
+                    crate::page::Pin { y: bottom as crate::page::CellCountInt, ..p }
+                } else { p }
+            };
+            *sel = Selection::init(shift(a), shift(b), sel.rect);
+        }
+        Ok(())
+    }
+
+
+    /// Upstream Screen.select (Selection.zig): replace the tracked selection,
+    /// untracking the previous pins rather than leaking them.
+    pub fn select(&mut self, sel: Selection) {
+        if let Some(old) = self.selection {
+            let a = old.start();
+            let b = old.end();
+            self.pages.pins.retain(|p| {
+                let matches_a = p.node == a.node && p.y == a.y && p.x == a.x;
+                let matches_b = p.node == b.node && p.y == b.y && p.x == b.x;
+                !matches_a && !matches_b
+            });
+        }
+        self.selection = Some(sel);
+        for pin in [sel.start(), sel.end()] {
+            if let Some(point) = self.pages.pointFromPin(crate::page::PointTag::Screen, pin) {
+                let _ = self.pages.trackPin(point.coord());
+            }
+        }
     }
 
     /// Upstream Screen.lineIterator (Screen.zig:11433): one selection per
@@ -1762,5 +1869,129 @@ mod tests {
         assert_eq!(2, lines.len());
         assert_eq!("1ABCD", s.selectionString(&lines[0], false));
         assert_eq!("2EFGH", s.selectionString(&lines[1], false));
+    }
+
+    // Upstream test: "Screen: select replaces existing pins" (Screen.zig:9506).
+    #[test]
+    fn Screen_select_replaces_existing_pins() {
+        let mut s = Screen::init(ScreenOptions { cols: 10, rows: 10, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "ABC  DEF\n 123\n456");
+        let tracked = s.pages.countTrackedPins();
+        let a = Selection::init(s.screen_pin(0, 0).unwrap(), s.screen_pin(3, 0).unwrap(), false);
+        s.select(a);
+        assert_eq!(tracked + 2, s.pages.countTrackedPins());
+        let b = Selection::init(s.screen_pin(0, 1).unwrap(), s.screen_pin(2, 1).unwrap(), false);
+        s.select(b);
+        assert_eq!(tracked + 2, s.pages.countTrackedPins());
+    }
+
+    // Upstream test: "Screen clearRows active styled line" (Screen.zig:4682).
+    #[test]
+    fn Screen_clearRows_active_styled_line() {
+        let mut s = Screen::init(ScreenOptions { cols: 80, rows: 24, max_scrollback_bytes: Some(1000), ..ScreenOptions::default }).unwrap();
+        s.setAttribute(crate::stream::sgr::Attribute::Bold);
+        let id = s.cursor.style_id;
+        write_text(&mut s, "hello world");
+        // The real print path stamps the pen onto each printed cell; the
+        // owned test helper writes codepoints, so stamp the same bit here.
+        let page = &mut s.pages.pages[0];
+        for cell in page.cells.iter_mut() {
+            if cell.codepoint() != 0 { cell.setStyleId(id); }
+        }
+        page.rows[0].0 |= 1 << 35;
+        s.setAttribute(crate::stream::sgr::Attribute::Unset);
+        assert_eq!(1, style_count(&s));
+        s.clearRows();
+        assert_eq!(0, style_count(&s));
+        assert_eq!("", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen eraseRows active partial" (Screen.zig:4839).
+    #[test]
+    fn Screen_eraseRows_active_partial() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1\n2\n3");
+        assert_eq!("1\n2\n3", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+        s.eraseActive(1);
+        assert_eq!("3", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen: cursorScrollRegionUp simple" (Screen.zig:5501).
+    #[test]
+    fn Screen_cursorScrollRegionUp_simple() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL\n4MNOP\n5QRST");
+        s.cursorAbsolute(1, 2);
+        s.cursorScrollRegionUp(2).unwrap();
+        assert_eq!(1, s.cursor.x);
+        assert_eq!(2, s.cursor.y);
+        assert_eq!("2EFGH\n3IJKL\n\n4MNOP\n5QRST", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen: cursorScrollRegionUp recycled row has default
+    // metadata" (Screen.zig:12666).
+    #[test]
+    fn Screen_cursorScrollRegionUp_recycled_row_has_default_metadata() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL\n4MNOP\n5QRST");
+        s.pages.pages[0].rows[0].0 |= (1 << 32) | (1 << 33);
+        s.pages.pages[0].rows[0].setSemanticPrompt(1);
+        s.cursorAbsolute(1, 2);
+        s.cursorScrollRegionUp(2).unwrap();
+        let row = s.pages.pages[0].rows[2];
+        assert!(!row.wrap());
+        assert!(!row.wrapContinuation());
+        assert_eq!(0, row.semanticPrompt());
+        assert_eq!("2EFGH\n3IJKL\n\n4MNOP\n5QRST", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen: cursorScrollRegionUp renews page generation"
+    // (Screen.zig:5546).
+    #[test]
+    fn Screen_cursorScrollRegionUp_renews_page_generation() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL\n4MNOP\n5QRST");
+        s.cursorAbsolute(0, 2);
+        let node = s.pages.pages.len() - 1;
+        let serial = s.pages.pool.nodes[node].serial;
+        s.cursorScrollRegionUp(2).unwrap();
+        assert!(!s.pages.pool.node_is_valid(node, serial));
+    }
+
+    // Upstream test: "Screen: cursorScrollRegionUp moves selection"
+    // (Screen.zig:5585).
+    #[test]
+    fn Screen_cursorScrollRegionUp_moves_selection() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 5, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        write_text(&mut s, "1ABCD\n2EFGH\n3IJKL\n4MNOP\n5QRST");
+        s.select(Selection::init(s.screen_pin(0, 1).unwrap(), s.screen_pin(4, 1).unwrap(), false));
+        s.cursorAbsolute(0, 2);
+        s.cursorScrollRegionUp(2).unwrap();
+        let sel = s.selection.unwrap();
+        assert_eq!(Some(crate::page::Coordinate { x: 0, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Active, sel.start()).map(|p| p.coord()));
+        assert_eq!(Some(crate::page::Coordinate { x: 4, y: 0 }), s.pages.pointFromPin(crate::page::PointTag::Active, sel.end()).map(|p| p.coord()));
+        assert_eq!("2EFGH\n3IJKL\n\n4MNOP\n5QRST", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+    }
+
+    // Upstream test: "Screen: cursorScrollRegionUp with styled erased row"
+    // (Screen.zig:5694).
+    #[test]
+    fn Screen_cursorScrollRegionUp_with_styled_erased_row() {
+        let mut s = Screen::init(ScreenOptions { cols: 5, rows: 3, max_scrollback_bytes: Some(0), ..ScreenOptions::default }).unwrap();
+        s.setAttribute(crate::stream::sgr::Attribute::Bold);
+        let id = s.cursor.style_id;
+        write_text(&mut s, "1ABCD");
+        let page = &mut s.pages.pages[0];
+        for cell in page.cells.iter_mut() {
+            if cell.codepoint() != 0 { cell.setStyleId(id); }
+        }
+        page.rows[0].0 |= 1 << 35;
+        s.setAttribute(crate::stream::sgr::Attribute::Unset);
+        write_text(&mut s, "\n2EFGH\n3IJKL");
+        assert_eq!(1, style_count(&s));
+        s.cursorAbsolute(0, 2);
+        s.cursorScrollRegionUp(2).unwrap();
+        assert_eq!("2EFGH\n3IJKL", s.dumpStringAlloc(crate::terminal::Allocator::default()).unwrap());
+        assert_eq!(0, style_count(&s));
     }
 }

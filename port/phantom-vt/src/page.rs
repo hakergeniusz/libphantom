@@ -2218,7 +2218,9 @@ impl PageList {
     pub fn erase_active(&mut self, n: usize) {
         if n == 0 || self.pages.is_empty() { return; }
         let active_rows = self.opts.rows as usize;
-        let n = n.min(active_rows);
+        // Upstream eraseActive(y) is inclusive: row y and every row above
+        // it are physically removed from the active area.
+        let n = n.saturating_add(1).min(active_rows);
         let active_top = self.total_rows.saturating_sub(active_rows);
         let mut kept: Vec<(usize, usize)> = Vec::new();
         let mut cursor = 0usize;
@@ -2437,6 +2439,13 @@ impl PageList {
 mod highlight_tests;
 #[cfg(test)]
 mod jump_tests;
+
+impl PageList {
+    /// Upstream PageList.countTrackedPins (test helper).
+    pub fn countTrackedPins(&self) -> usize {
+        self.pins.len()
+    }
+}
 
 #[cfg(test)]
 #[allow(non_snake_case)]
