@@ -10,9 +10,9 @@ DEST="${1:-/var/cache/zstd5/libphantom-snapshots/${STAMP}}"
 mkdir -p "$DEST"
 
 cd "$ROOT"
-git rev-parse HEAD > "$DEST/HEAD.txt"
-git status --short > "$DEST/git-status.txt"
-git diff > "$DEST/uncommitted.patch"
+/usr/bin/git rev-parse HEAD > "$DEST/HEAD.txt"
+/usr/bin/git status --short > "$DEST/git-status.txt"
+/usr/bin/git diff > "$DEST/uncommitted.patch"
 
 tar --exclude='./.git' --exclude='./upstream' --exclude='./target' \
     --exclude='*/target' --exclude='*.png' -cf - . | tar -xf - -C "$DEST"
