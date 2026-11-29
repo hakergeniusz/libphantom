@@ -15,11 +15,12 @@ Wave 1, four lanes (lanes D and C reported; A and B still working):
 |---|---|---:|---|
 | D | done | 3 | `notes/coverage/T-0195.md` (126/680, 554 remain); guards 3,043/0/46 |
 | C | done | 1 | `notes/coverage/T-0194.md`, `T-0326.md` (160/24 remain); guards 3,043/0/46 |
-| A | pending | 0 counted | T-0192 / B2 terminal |
-| B | pending | 0 counted | T-0193 screen/page |
+| A | done | 20 | `notes/coverage/T-0192.md` (margin/erase/decaln 18, soft reset 2); real-tree workspace 3,071/0/46 |
+| B | done | 8 | `notes/coverage/T-0193.md` (soft-wrap prompt clicks; 535 remain) |
 
-Lane C staged three reverted 1:1 trials as PENDING-SUPERVISOR (uncounted);
-lane D staged no new failing item. `tasks/QUEUE.md` marks both done.
+Wave 1 total: **32 unique blocks** (A 20 + B 8 + D 3 + C 1). All four lanes
+are marked done in `tasks/QUEUE.md`; suite guards green in the real tree at
+3,071 passed / 0 failed / 46 ignored.
 
 ## 2. Coverage and counting bases
 
@@ -38,7 +39,14 @@ _PENDING per-batch evidence._
 New failing items go here only, with evidence links; never counted. The
 host-gated class REQUEST (84 rows) remains parked from W8 section 9.1.
 
-_PENDING new items._
+| Item | Reason | Evidence |
+|---|---|---|
+| Lane C: history ref to active, invalid OSC 22 mouse shape, scrollback_rows getter | 3 reverted 1:1 trials; cross-lane screen/mode seams | `notes/coverage/T-0194.md`, `T-0326.md` W9 section |
+| Lane A: scrollUp simple (10289), scrollDown simple (10803) | `screen::dumpStringAlloc` retains one history row upstream `plainString` excludes | `notes/coverage/T-0192.md` W9 section |
+| Lane A: deleteChars resets pending wrap (14644) | `fc_delete_chars` consumes an extra cell via pending-wrap handling | `notes/coverage/T-0192.md` W9 section |
+| Lane B: real-tree compile blocker (ScrollingRegion PartialEq) | resolved in lane A tree; real-tree workspace now green | `tasks/QUEUE.md` W9 wave 1 |
+
+No new item was counted; no waiver was added.
 
 ## 6. Verdict / classification
 
