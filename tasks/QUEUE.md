@@ -116,3 +116,14 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   T-0300 251/251, T-0302 35/35, examples exit 0. FULL classification of all
   523 rows in notes/coverage/T-0193.md: 423 seam-blocked-with-plan, 100
   PENDING-SUPERVISOR, 0 host-gated. No new failing item.
+
+- [DONE] W9 wave 3 lane A: 7 T-0192 blocks closed 1:1 (cursor-relative,
+  DECSTR modes, eraseDisplay, softReset palette; 386 remain); guards
+  3,109/0/46, T-0300 251/251, T-0302 35/35, examples exit 0. FULL
+  classification of all remaining T-0192/T-0323/T-0324/T-0325 rows with
+  fresh reasons and named owners in per-card notes.
+- [DONE] W9 wave 3 total: 11 unique blocks (A 7 + B 4 + C 0 + D 0).
+- [DONE] W9 total 70 unique blocks; coverage 3,097/4,828 = 64.1%; shortfall
+  1,249. Every remaining row is now classified (closed / PENDING-SUPERVISOR /
+  host-gated / oracle-limited / seam-blocked-with-plan). Stop condition met
+  by full row classification; 90% coverage NOT met.

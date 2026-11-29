@@ -2289,6 +2289,8 @@ mod margin_erase_tests;
 mod delete_scroll_tests;
 #[cfg(test)]
 mod display_state_tests;
+#[cfg(test)]
+mod cursor_relative_tests;
 
 #[cfg(test)]
 mod root_tests {

@@ -2010,9 +2010,14 @@ impl Terminal {
     }
 
     pub(crate) fn fc_soft_reset(&mut self) {
-        self.modes.set(Mode::insert, false);
-        self.modes.set(Mode::origin, false);
-        // Upstream DECSTR also resets DECLRMM (mode 69).
+        // Upstream DECSTR restores a fixed set of modes to their configured
+        // defaults (Terminal.zig:5983-6010) and leaves others (e.g. bracketed
+        // paste) untouched.
+        for mode in [Mode::insert, Mode::origin, Mode::wraparound, Mode::reverse_wrap,
+                     Mode::cursor_visible, Mode::cursor_keys, Mode::keypad_keys] {
+            let default = self.modes.getDefault(mode);
+            self.modes.set(mode, default);
+        }
         self.modes.set(Mode::enable_left_and_right_margin, false);
         self.scrolling_region = ScrollingRegion {
             top: 0,

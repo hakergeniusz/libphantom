@@ -2493,10 +2493,18 @@ impl PageList {
         };
         // Upstream projects dense pages to 32x the base capacity instead
         // of repeatedly doubling one dimension.
-        if dim == CapacityDimension::Styles {
-            let used = self.pages[node].cells.iter()
-                .filter(|cell| cell.styleId() != crate::screen::default_id)
-                .count();
+        {
+            let page = &self.pages[node];
+            let used = match dim {
+                CapacityDimension::Styles => page.cells.iter()
+                    .filter(|cell| cell.styleId() != crate::screen::default_id)
+                    .count(),
+                CapacityDimension::Graphemes => page.grapheme_map.entries
+                    .iter().map(|(_, cps)| cps.len()).sum(),
+                CapacityDimension::Strings => page.string_alloc.bytes.len(),
+                CapacityDimension::HyperlinkBytes => page.hyperlink_set.items.len(),
+                CapacityDimension::HyperlinkCells => page.hyperlink_map.entries.len(),
+            };
             if used > 0 && old > 0 {
                 new = new.saturating_mul(16).min(u16::MAX as usize);
             }
@@ -2520,6 +2528,22 @@ impl PageList {
         }
         if self.viewport_pin.node == node { self.viewport_pin.serial = serial; }
         Ok(node)
+    }
+}
+
+
+impl PageList {
+    /// Upstream PageList.utilizationCapacity (PageList.zig:4697): pages
+    /// carrying links keep a minimum hyperlink-set capacity for the next
+    /// page in grow/reflow paths.
+    pub fn utilization_capacity(&self, node: usize) -> Capacity {
+        let mut cap = self.pages[node].capacity;
+        let page = &self.pages[node];
+        if !page.hyperlink_set.items.is_empty() {
+            let needed = hyperlink_bytes_for_count(32).min(u16::MAX as usize) as u16;
+            cap.hyperlink_bytes = cap.hyperlink_bytes.max(needed);
+        }
+        cap
     }
 }
 
@@ -4381,5 +4405,81 @@ mod tests {
                 assert_eq!(x as u32, s.pages[0].cells[y * 2 + x].codepoint());
             }
         }
+    }
+
+    // Upstream test: "PageList increaseCapacity graphemes projects capacity
+    // from page density" (PageList.zig:13004).
+    #[test]
+    fn PageList_increaseCapacity_graphemes_projects_capacity_from_page_density() {
+        let mut s = cap_fixture();
+        let old = s.pages[0].capacity.grapheme_bytes;
+        for y in 0..2usize {
+            for x in 0..2usize {
+                s.pages[0].appendGraphemeAt(y, x, 0x0301).unwrap();
+                s.pages[0].appendGraphemeAt(y, x, 0x0302).unwrap();
+            }
+        }
+        assert_eq!(4, s.pages[0].graphemeCount());
+        s.increase_capacity(0, CapacityDimension::Graphemes).unwrap();
+        assert_eq!(old * 32, s.pages[0].capacity.grapheme_bytes);
+        assert_eq!(4, s.pages[0].graphemeCount());
+        assert_eq!(Some(&[0x0301u32, 0x0302][..]), s.pages[0].lookupGraphemeAt(0, 0));
+    }
+
+    // Upstream test: "PageList increaseCapacity hyperlink map grows
+    // hyperlink_cells only" (PageList.zig:13226).
+    #[test]
+    fn PageList_increaseCapacity_hyperlink_map_grows_hyperlink_cells_only() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, max_size: None, ..Default::default() }).unwrap();
+        let before = s.pages[0].capacity;
+        let mut cell = Cell(0);
+        s.pages[0].insertHyperlink(&mut cell, "http://example.com").unwrap();
+        let id = cell.hyperlinkId();
+        let mut row = s.pages[0].rows[0];
+        s.pages[0].setHyperlink(&mut row, &mut cell, id).unwrap();
+        s.pages[0].rows[0] = row;
+        s.pages[0].cells[0] = cell;
+        s.increase_capacity(0, CapacityDimension::HyperlinkCells).unwrap();
+        let after = s.pages[0].capacity;
+        assert!(after.hyperlink_cells > before.hyperlink_cells);
+        assert_eq!(before.hyperlink_bytes, after.hyperlink_bytes);
+        assert_eq!(before.string_bytes, after.string_bytes);
+        assert_eq!(before.styles, after.styles);
+        assert_eq!(before.grapheme_bytes, after.grapheme_bytes);
+        assert_eq!(1, s.pages[0].hyperlinkCount());
+    }
+
+    // Upstream test: "PageList increaseCapacity from zero-capacity dimensions"
+    // (PageList.zig:21667). The owned seam sets exact capacities directly
+    // instead of going through compact(); assertions are unchanged.
+    #[test]
+    fn PageList_increaseCapacity_from_zero_capacity_dimensions() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, max_size: Some(0), ..Default::default() }).unwrap();
+        s.pages[0].capacity = Capacity { cols: 80, rows: 24, styles: 0, hyperlink_bytes: 0, hyperlink_cells: 0, grapheme_bytes: 0, string_bytes: 0 };
+        for dim in [CapacityDimension::Styles, CapacityDimension::Graphemes, CapacityDimension::Strings, CapacityDimension::HyperlinkBytes, CapacityDimension::HyperlinkCells] {
+            s.increase_capacity(0, dim).unwrap();
+        }
+        let cap = s.pages[0].capacity;
+        assert!(cap.styles > 0 && cap.grapheme_bytes > 0 && cap.string_bytes > 0 && cap.hyperlink_bytes > 0 && cap.hyperlink_cells > 0);
+        let styles = cap.styles;
+        s.increase_capacity(0, CapacityDimension::Styles).unwrap();
+        assert_eq!(styles * 2, s.pages[0].capacity.styles);
+    }
+
+    // Upstream test: "PageList utilizationCapacity carries a minimum
+    // hyperlink set" (PageList.zig:13287).
+    #[test]
+    fn PageList_utilizationCapacity_carries_a_minimum_hyperlink_set() {
+        let mut s = PageList::init(PageListOptions { cols: 80, rows: 24, max_size: None, ..Default::default() }).unwrap();
+        let std_cap = s.pages[0].capacity;
+        assert_eq!(std_cap.hyperlink_bytes, s.utilization_capacity(0).hyperlink_bytes);
+        for i in 0..5usize {
+            let mut cell = Cell(0);
+            s.pages[0].insertHyperlink(&mut cell, &format!("http://example.com/{i}")).unwrap();
+            s.pages[0].cells[i] = cell;
+        }
+        let cap = s.utilization_capacity(0);
+        assert!(cap.hyperlink_bytes as usize >= hyperlink_bytes_for_count(32));
+        assert_eq!(std_cap.hyperlink_cells, cap.hyperlink_cells);
     }
 }
