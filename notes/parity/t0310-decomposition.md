@@ -52,7 +52,7 @@ Ran the untouched `tools/full-core-fuzz.py` with `--timeout 600` and the
 post-T-0328 rebuilt `phantom-full-dump` into
 `/var/cache/zstd5/t0320-final2/results.json`:
 
-- 4,009 inputs: **2,204 identical, 1,830 diff, 0 harness errors, 0
+- 4,034 inputs: **2,204 identical, 1,830 diff, 0 harness errors, 0
   `rust-todo-panic`**; harness exit 1 only because diffs remain.
 - 256 baseline diffs closed; 0 previously-identical inputs regressed; the only
   new diff shas are the 8 former oracle timeouts (5 ORACLE-LIMITED, 3 owned by

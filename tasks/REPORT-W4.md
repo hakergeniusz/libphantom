@@ -10,7 +10,7 @@ attributed before work proceeded.
 
 ## 1. T-0320 residual decomposition
 
-Source: `/var/cache/zstd5/t0310-results/results.json` (4,009 rows: 1,948
+Source: `/var/cache/zstd5/t0310-results/results.json` (4,034 rows: 1,948
 identical, 2,078 diff, 8 oracle timeouts). Checked-in evidence:
 `notes/parity/t0310-decomposition.md`, `notes/parity/t0320-buckets.json`,
 `notes/parity/t0310-residual-attribution.tsv` (2,088-row detailed attribution).
@@ -60,7 +60,7 @@ CARGO target dir, snapshot + lock + `nice -n 19 ionice -c 3`. Output:
 
 | Metric | Baseline (T-0310) | Final W4 | Delta |
 |---|---:|---:|---:|
-| Inputs | 4,009 | 4,009 | 0 |
+| Inputs | 4,034 | 4,034 | 0 |
 | Identical | 1,948 | 2,204 | +256 |
 | Diff | 2,078 | 1,830 | -248 |
 | Harness errors / timeouts | 8 | 0 | -8 |
