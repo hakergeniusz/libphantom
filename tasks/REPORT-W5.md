@@ -76,7 +76,28 @@ do not change the denominator.
 
 ## 4. Redefined-gate table
 
-_PENDING authoritative sequential harness run._
+Authoritative phase-end run (user override made it parallel):
+`tools/full-core-fuzz-parallel.py --workers 4 --no-resume --timeout 600`
+over all inputs, output `/var/cache/zstd5/w5-final-parallel2/results.json`.
+The driver was byte-identical to the untouched sequential harness on a
+16-input equivalence sample and keeps per-path rows for duplicate shas.
+
+| Metric | W4 authoritative | W5 authoritative | Delta |
+|---|---:|---:|---:|
+| Rows | 4,034 | 4,034 | 0 |
+| Identical | 2,204 | 2,523 | +319 |
+| Diff | 1,830 | 1,511 | -319 |
+| Harness errors / timeouts | 0 | 0 | 0 |
+| Rust `todo!()` panics | 0 | 0 | 0 |
+| Regressions from identical | - | 0 | - |
+| New diff rows | - | 0 | - |
+| Unexplained diffs | 0 | 0 | 0 |
+
+Reason histogram: CURSOR 1,001; GRID_CELLS 1,319; KITTY 768;
+SCROLLBACK_LEN 552; STYLE_RUNS 919; WIDTH_RECORDS 125.
+All 1,511 diff rows (1,510 unique sha256) map to checked-in attribution:
+T-0322 894, T-0324 448, T-0323 163, T-0310-harness 5. No comparator,
+dump record, reason bucket or tolerance was changed.
 
 ## 5. Guards
 
@@ -104,4 +125,18 @@ second-ledger rows approved by the user 2026-11-29. No request is self-approved.
 
 ## 7. Verdict / explicitly open
 
-_PENDING authoritative gate result._
+**Redefined gate: PASS.** Zero unexplained diffs, zero newly introduced
+divergence, zero regressions, zero harness/todo errors; every residual diff
+is attributed to a queued card or the oracle-limited class.
+
+**90% coverage gate: NOT MET.** Coverage is 2,673 / 4,828 = 55.4%, which is
+1,673 blocks below the 4,346 requirement. The remaining blocks are precisely
+queued with fresh structure-citing reasons in `notes/coverage/T-0192.md`..
+`T-0195.md` and `T-0322.md`..`T-0326.md`; none was waived, and the 28
+approved second-ledger rows are not counted as ported. W5 therefore delivers
+the parity gate and a large, honest reduction in residuals, but it does not
+deliver the 90% target. No W6 work was started and nothing was pushed.
+
+Still open: native font bindings, renderer image seams, GL pixel parity
+beyond 15 frames, macOS/Metal/wasm, and the host-gated CoreText/Metal/
+Oniguruma blocks.
