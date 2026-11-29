@@ -110,3 +110,9 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   with named owners, oracle-limited 10; row-by-row T-0326 classification and
   a ten-block group-sum discrepancy called out explicitly. Guards 3,100/0/46,
   T-0300 251/251, T-0302 35/35, examples exit 0.
+
+- [DONE] W9 wave 3 lane B: 4 T-0193 blocks closed 1:1 (dense grapheme/string/
+  hyperlink projection + utilization_capacity; 523 remain); guards 3,109/0/46,
+  T-0300 251/251, T-0302 35/35, examples exit 0. FULL classification of all
+  523 rows in notes/coverage/T-0193.md: 423 seam-blocked-with-plan, 100
+  PENDING-SUPERVISOR, 0 host-gated. No new failing item.
