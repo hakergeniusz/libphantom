@@ -27,6 +27,13 @@ kickoff; denominator and gate are unchanged.
 | D | T-0195 | 5 | `notes/coverage/T-0195.md` |
 | Orchestrator | reverse-index Kitty dirty | 0 | 1:1 test `reverse_index_at_top_marks_kitty_dirty`; minimal input `]\x1bM` now byte-identical |
 
+**User override (2026-11-29):** the phase-end authoritative gate is also
+parallelized. The sequential run was stopped by explicit user instruction and
+the gate was rerun with `tools/full-core-fuzz-parallel.py --workers 4
+--no-resume` over all 4,034 rows. No comparator, dump contract or tolerance
+changed; the parallel driver was previously proved byte-identical to the
+sequential harness on a 16-input sample.
+
 Intermediate sweep 1: `notes/parity/w5-interim-1.md` - of the 1,828 previously
 diff inputs, 31 now identical and 1,797 still diff; KITTY reasons fell
 807 -> 767. The sweep used the approved parallel driver and is evidence only;

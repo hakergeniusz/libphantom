@@ -50,8 +50,13 @@ below that write code only. Never kill foreign processes.
 
 - Intermediate parity sweeps: `tools/full-core-fuzz-parallel.py` (APPROVED),
   distinct output dirs, `--timeout 600 --workers 4`, kept as evidence only.
-- Phase-end authoritative gate: untouched `tools/full-core-fuzz.py`,
-  `--timeout 600`, rebuilt `phantom-full-dump`, snapshot + lock + nice/ionice.
+- Phase-end authoritative gate: **USER OVERRIDE 2026-11-29** - the user
+  explicitly made the phase-end gate parallel too. It now uses
+  `tools/full-core-fuzz-parallel.py` with `--workers 4 --no-resume` over the
+  full corpus, `--timeout 600`, rebuilt `phantom-full-dump`, snapshot + lock +
+  nice/ionice. The comparator is still the untouched harness's own
+  `reason_codes()`/classification logic; equivalence was proved byte-for-byte
+  on a 16-input sample. The earlier sequential requirement is superseded.
 - Redefined gate: zero unexplained diffs, zero newly introduced divergence,
   zero regressions; residual diffs must map to queued cards, approved
   deviations or oracle-limited classes.
