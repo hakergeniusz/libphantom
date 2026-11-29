@@ -415,8 +415,7 @@ impl Screen {
             return;
         }
         let Some(page) = self.pages.pages.last_mut() else { return };
-        // The bridge cell at the cursor is blank and only carries the ID for
-        // `fc_write_cell`; it is not a real style reference. Only printed
+        // The pen lives on `Cursor.style_id`, not on a cell, so only printed
         // (non-blank) cells keep a released style alive.
         if page
             .cells
@@ -427,29 +426,6 @@ impl Screen {
         }
         if let Some(slot) = page.styles.items.get_mut(id as usize) {
             *slot = Style(STYLE_TOMBSTONE);
-        }
-    }
-
-    /// Bridge the cursor pen to the live print path, which still reads the
-    /// style ID from the cell under the cursor (`fc_write_cell`). Allocate the
-    /// viewport grid first so an SGR before the first print is not lost.
-    fn stamp_cursor_cell(&mut self) {
-        let Some(page) = self.pages.pages.last_mut() else { return };
-        let need = page.size.rows as usize * page.size.cols as usize;
-        if page.cells.len() < need {
-            page.cells.resize(need, crate::page::Cell(0));
-        }
-        if page.rows.len() < page.size.rows as usize {
-            page.rows.resize(page.size.rows as usize, crate::page::Row(0));
-        }
-        let y = self.cursor.y as usize;
-        let x = self.cursor.x as usize;
-        if y >= page.size.rows as usize || x >= page.size.cols as usize {
-            return;
-        }
-        let idx = y * page.size.cols as usize + x;
-        if idx < page.cells.len() {
-            page.cells[idx].setStyleId(self.cursor.style_id);
         }
     }
 
@@ -465,7 +441,6 @@ impl Screen {
         self.release_pending_style(old_id);
         self.cursor.style_id = default_id;
         if self.cursor.pen.is_default() {
-            self.stamp_cursor_cell();
             return;
         }
         let bits = self.cursor.pen.bits();
@@ -489,7 +464,6 @@ impl Screen {
                 (slots.len() - 1) as StyleId
             }
         };
-        self.stamp_cursor_cell();
     }
 
     /// Upstream `Screen.setAttribute`.
@@ -601,6 +575,15 @@ impl Screen {
         let y = self.cursor.y as usize;
         let x = self.cursor.x as usize;
         let Some(page) = self.pages.pages.last_mut() else { return Ok(()) };
+        // Upstream `cursor.page_cell` always exists; the Rust page grid is
+        // lazily allocated, so materialize it before marking the link cell.
+        let need = page.size.rows as usize * page.size.cols as usize;
+        if page.cells.len() < need {
+            page.cells.resize(need, crate::page::Cell(0));
+        }
+        if page.rows.len() < page.size.rows as usize {
+            page.rows.resize(page.size.rows as usize, crate::page::Row(0));
+        }
         if y >= page.rows.len() {
             return Ok(());
         }

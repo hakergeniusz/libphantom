@@ -38,6 +38,505 @@ pub struct TerminalWrapper {
     pub color_background: Option<crate::screen::color::RgbC>,
     pub color_cursor: Option<crate::screen::color::RgbC>,
     pub color_palette: Option<crate::screen::color::PaletteC>,
+    /// Upstream `TerminalWrapper.stream` parser state. T-0177's decision is
+    /// applied to this handle exactly as upstream's owned `Stream` field is:
+    /// the parser, UTF-8 decoder and continuation tracker live with the
+    /// handle, so a C string split across `vt_write` calls parses once.
+    pub vt_state: VtParserState,
+    /// Upstream `TerminalWrapper.effects` (c/terminal.zig:340-360). Raw
+    /// addresses stand in for the C function pointers because `set` receives
+    /// them through `*const c_void` (D11 section 1).
+    pub c_effects: CEffects,
+    /// Upstream `Handler.terminfo_name` (stream_terminal.zig:160-165), copied
+    /// out of the caller's `lib.String` by `set` (c/terminal.zig:1650).
+    pub terminfo_name: Option<Vec<u8>>,
+    /// Upstream `Screen.kitty_keyboard` current flags, restored on each write.
+    pub kitty_keyboard_flags: u8,
+    /// Upstream `Handler.title_report` / `xt_checksum_report` opt-in gates.
+    pub title_report: bool,
+    pub xt_checksum_report: bool,
+}
+
+/// Upstream `Stream(Handler)` parser state owned by the C wrapper. Mirrors the
+/// T-0177 `VtParserState` decision without a `RefCell`: this handle is always
+/// reached through `&mut`, so the state is taken and put back by each write.
+pub struct VtParserState {
+    pub parser: crate::stream::parser::Parser,
+    pub utf8decoder: crate::stream::utf8_decoder::UTF8Decoder,
+    pub continuation: Option<crate::stream::Tracker>,
+}
+
+impl Default for VtParserState {
+    fn default() -> Self {
+        VtParserState {
+            parser: crate::stream::parser::Parser::init(),
+            utf8decoder: crate::stream::utf8_decoder::UTF8Decoder::default(),
+            continuation: None,
+        }
+    }
+}
+
+/// Upstream `c/terminal.zig:340-360` C callback state. The `*const c_void`
+/// slots hold the caller's `extern "C"` function addresses; a `None` slot is
+/// upstream's `null` callback and suppresses the effect.
+#[derive(Clone, Copy)]
+pub struct CEffects {
+    pub userdata: *mut c_void,
+    pub write_pty: Option<*const c_void>,
+    pub bell: Option<*const c_void>,
+    pub enquiry: Option<*const c_void>,
+    pub xtversion: Option<*const c_void>,
+    pub title_changed: Option<*const c_void>,
+    pub pwd_changed: Option<*const c_void>,
+    pub render_hold: Option<*const c_void>,
+    pub reset: Option<*const c_void>,
+    pub desktop_notification: Option<*const c_void>,
+    pub resize_window: Option<*const c_void>,
+    pub progress_report: Option<*const c_void>,
+    pub semantic_prompt: Option<*const c_void>,
+    pub size_cb: Option<*const c_void>,
+    pub device_attributes: Option<*const c_void>,
+}
+
+impl Default for CEffects {
+    fn default() -> Self {
+        CEffects {
+            userdata: std::ptr::null_mut(),
+            write_pty: None,
+            bell: None,
+            enquiry: None,
+            xtversion: None,
+            title_changed: None,
+            pwd_changed: None,
+            render_hold: None,
+            reset: None,
+            desktop_notification: None,
+            resize_window: None,
+            progress_report: None,
+            semantic_prompt: None,
+            size_cb: None,
+            device_attributes: None,
+        }
+    }
+}
+
+// Upstream `Effects.WritePtyFn`, `BellFn`, `EnquiryFn`, `XtversionFn`,
+// `TitleChangedFn`, `PwdChangedFn`, `RenderHoldFn` and `ResetFn`
+// (c/terminal.zig:369-430). The Rust side transmutes the stored address at
+// call time rather than at `set`, so the C ABI stays a plain opaque pointer.
+type WritePtyFn = unsafe extern "C" fn(Terminal, *mut c_void, *const u8, usize);
+type BellFn = unsafe extern "C" fn(Terminal, *mut c_void);
+type StringFn = unsafe extern "C" fn(Terminal, *mut c_void) -> CSlice;
+type BoolFn = unsafe extern "C" fn(Terminal, *mut c_void, bool);
+type DesktopNotificationFn =
+    unsafe extern "C" fn(Terminal, *mut c_void, *const CDesktopNotification);
+type ResizeWindowFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CResizeWindow);
+type ProgressReportFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CProgressReport);
+type SemanticPromptFn = unsafe extern "C" fn(Terminal, *mut c_void, *const CSemanticPrompt);
+type SizeFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut CSize) -> bool;
+type DeviceAttributesFn = unsafe extern "C" fn(Terminal, *mut c_void, *mut CDeviceAttributes) -> bool;
+
+/// Upstream `c/terminal.zig:451-471` `Effects.CDeviceAttributes`, field order
+/// and widths preserved so a C caller sees the frozen ABI layout.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CPrimaryAttributes {
+    pub conformance_level: u16,
+    pub features: [u16; 64],
+    pub num_features: usize,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CSecondaryAttributes {
+    pub device_type: u16,
+    pub firmware_version: u16,
+    pub rom_cartridge: u16,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CTertiaryAttributes {
+    pub unit_id: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CDeviceAttributes {
+    pub primary: CPrimaryAttributes,
+    pub secondary: CSecondaryAttributes,
+    pub tertiary: CTertiaryAttributes,
+}
+
+impl Default for CDeviceAttributes {
+    fn default() -> Self {
+        CDeviceAttributes {
+            primary: CPrimaryAttributes {
+                conformance_level: 0,
+                features: [0; 64],
+                num_features: 0,
+            },
+            secondary: CSecondaryAttributes {
+                device_type: 0,
+                firmware_version: 0,
+                rom_cartridge: 0,
+            },
+            tertiary: CTertiaryAttributes { unit_id: 0 },
+        }
+    }
+}
+
+/// Upstream `src/terminal/size_report.zig:20` `Size` (`lib.Struct` = C struct).
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CSize {
+    pub rows: u16,
+    pub columns: u16,
+    pub cell_width: u32,
+    pub cell_height: u32,
+}
+
+/// Upstream `c/terminal.zig:236-243` `SemanticPrompt`. Field order and the
+/// enum discriminants match `stream_terminal.Handler.SemanticPrompt` exactly.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CSemanticPrompt {
+    pub kind: i32,
+    pub prompt_kind: i32,
+    pub has_exit_code: bool,
+    pub exit_code: i32,
+    pub command: CSlice,
+    pub error: CSlice,
+}
+
+/// Upstream `c/terminal.zig:192-195` `ProgressReport` (`state: c_int`,
+/// `progress: i8`). Rust stores progress in a `u8`; a zero value stands for the
+/// upstream `null` progress and is reported to C as the `-1` sentinel.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CProgressReport {
+    pub state: i32,
+    pub progress: i8,
+}
+
+/// Upstream `c/terminal.zig:181-184` `DesktopNotification` (`lib.String`
+/// fields become the C slice encoder used everywhere in this module).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CDesktopNotification {
+    pub title: CSlice,
+    pub body: CSlice,
+}
+
+/// Upstream `c/terminal.zig:248-270` `ResizeWindow.C`: a tagged union whose
+/// first variant is `grid`. The payload keeps the two `u16` fields of
+/// `ResizeWindowGrid` in upstream order (rows, columns).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CResizeWindow {
+    pub tag: i32,
+    pub grid_rows: u16,
+    pub grid_columns: u16,
+}
+
+// Upstream `TerminalWrapper.fromHandler(handler)` (c/terminal.zig:100): the
+// trampolines need the wrapper that is currently feeding the parser. A short
+// thread-local scope around each `vt_write`/`reset` supplies it; no C ABI
+// signature, handler field or self-referential struct is introduced (T-0177).
+std::thread_local! {
+    static ACTIVE_WRAPPER: std::cell::Cell<*mut TerminalWrapper> =
+        std::cell::Cell::new(std::ptr::null_mut());
+}
+
+fn active_wrapper() -> Option<*mut TerminalWrapper> {
+    let ptr = ACTIVE_WRAPPER.get();
+    if ptr.is_null() { None } else { Some(ptr) }
+}
+
+/// Upstream `Effects.writePtyTrampoline` (c/terminal.zig:473-477).
+fn trampoline_write_pty(_handler: &mut TerminalHandler<'_>, bytes: &[u8]) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.write_pty {
+            let f: WritePtyFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, bytes.as_ptr(), bytes.len());
+        }
+    }
+}
+
+/// Upstream `Effects.bellTrampoline` (c/terminal.zig:479-483).
+fn trampoline_bell(_handler: &mut TerminalHandler<'_>) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.bell {
+            let f: BellFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata);
+        }
+    }
+}
+
+fn c_string(response: CSlice) -> String {
+    unsafe { String::from_utf8_lossy(response.as_bytes()).into_owned() }
+}
+
+/// Upstream `Effects.enquiryTrampoline` (c/terminal.zig:696-700).
+fn trampoline_enquiry(_handler: &mut TerminalHandler<'_>) -> String {
+    let Some(wrapper) = active_wrapper() else { return String::new() };
+    unsafe {
+        match (*wrapper).c_effects.enquiry {
+            Some(cb) => {
+                let f: StringFn = std::mem::transmute(cb);
+                c_string(f(wrapper as Terminal, (*wrapper).c_effects.userdata))
+            }
+            None => String::new(),
+        }
+    }
+}
+
+/// Upstream `Effects.xtversionTrampoline` (c/terminal.zig:704-708).
+fn trampoline_xtversion(_handler: &mut TerminalHandler<'_>) -> String {
+    let Some(wrapper) = active_wrapper() else { return String::new() };
+    unsafe {
+        match (*wrapper).c_effects.xtversion {
+            Some(cb) => {
+                let f: StringFn = std::mem::transmute(cb);
+                c_string(f(wrapper as Terminal, (*wrapper).c_effects.userdata))
+            }
+            None => String::new(),
+        }
+    }
+}
+
+/// Upstream `Effects.titleChangedTrampoline` (c/terminal.zig:712-715).
+fn trampoline_title_changed(_handler: &mut TerminalHandler<'_>) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.title_changed {
+            let f: BellFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata);
+        }
+    }
+}
+
+/// Upstream `Effects.pwdChangedTrampoline` (c/terminal.zig:724-727).
+fn trampoline_pwd_changed(_handler: &mut TerminalHandler<'_>) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.pwd_changed {
+            let f: BellFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata);
+        }
+    }
+}
+
+/// Upstream `Effects.renderHoldTrampoline` (c/terminal.zig:718-721).
+fn trampoline_render_hold(_handler: &mut TerminalHandler<'_>, held: bool) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.render_hold {
+            let f: BoolFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, held);
+        }
+    }
+}
+
+/// Upstream `Effects.resetTrampoline` (c/terminal.zig:790-793).
+fn trampoline_reset(_handler: &mut TerminalHandler<'_>) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.reset {
+            let f: BellFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata);
+        }
+    }
+}
+
+/// Upstream `Effects.desktopNotificationTrampoline` (c/terminal.zig:642-652).
+fn trampoline_desktop_notification(
+    _handler: &mut TerminalHandler<'_>,
+    notification: &crate::stream::ShowDesktopNotification,
+) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.desktop_notification {
+            let c_notification = CDesktopNotification {
+                title: CSlice { ptr: notification.title.as_ptr(), len: notification.title.len() },
+                body: CSlice { ptr: notification.body.as_ptr(), len: notification.body.len() },
+            };
+            let f: DesktopNotificationFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_notification);
+        }
+    }
+}
+
+/// Upstream `Effects.resizeWindowTrampoline` (c/terminal.zig:798-809).
+fn trampoline_resize_window(_handler: &mut TerminalHandler<'_>, request: crate::stream::ResizeWindow) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.resize_window {
+            let c_request = CResizeWindow {
+                tag: 0, // upstream `ResizeWindow.Tag.grid`
+                grid_rows: request.rows,
+                grid_columns: request.cols,
+            };
+            let f: ResizeWindowFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_request);
+        }
+    }
+}
+
+/// Upstream `Effects.progressReportTrampoline` (c/terminal.zig:732-740).
+fn trampoline_progress_report(_handler: &mut TerminalHandler<'_>, report: &crate::osc::ProgressReport) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.progress_report {
+            let c_report = CProgressReport {
+                state: report.state as i32,
+                progress: if report.progress == 0 { -1 } else { report.progress as i8 },
+            };
+            let f: ProgressReportFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_report);
+        }
+    }
+}
+
+/// Upstream `Effects.semanticPromptTrampoline` (c/terminal.zig:775-788).
+fn trampoline_semantic_prompt(
+    _handler: &mut TerminalHandler<'_>,
+    event: crate::stream::SemanticPromptEvent,
+) {
+    let Some(wrapper) = active_wrapper() else { return };
+    unsafe {
+        if let Some(cb) = (*wrapper).c_effects.semantic_prompt {
+            let c_event = CSemanticPrompt {
+                kind: event.kind as i32,
+                prompt_kind: event.prompt_kind as i32,
+                has_exit_code: event.exit_code.is_some(),
+                exit_code: event.exit_code.unwrap_or(0),
+                command: CSlice { ptr: event.command.as_ptr(), len: event.command.len() },
+                error: CSlice { ptr: event.err.as_ptr(), len: event.err.len() },
+            };
+            let f: SemanticPromptFn = std::mem::transmute(cb);
+            f(wrapper as Terminal, (*wrapper).c_effects.userdata, &c_event);
+        }
+    }
+}
+
+/// Upstream `Effects.sizeTrampoline` (c/terminal.zig:828-836).
+fn trampoline_size(
+    _handler: &mut TerminalHandler<'_>,
+) -> Option<crate::terminal::size_report::Size> {
+    let Some(wrapper) = active_wrapper() else { return None };
+    unsafe {
+        let cb = (*wrapper).c_effects.size_cb?;
+        let f: SizeFn = std::mem::transmute(cb);
+        let mut c_size = CSize::default();
+        if !f(wrapper as Terminal, (*wrapper).c_effects.userdata, &mut c_size) {
+            return None;
+        }
+        Some(crate::terminal::size_report::Size {
+            rows: c_size.rows,
+            columns: c_size.columns,
+            cell_width: c_size.cell_width,
+            cell_height: c_size.cell_height,
+        })
+    }
+}
+
+/// Upstream `Effects.deviceAttributesTrampoline` (c/terminal.zig:664-693).
+fn trampoline_device_attributes(
+    _handler: &mut TerminalHandler<'_>,
+) -> crate::stream::device_attributes::Attributes {
+    use crate::stream::device_attributes::{
+        Attributes, ConformanceLevel, DeviceType, Feature, Primary, Secondary, Tertiary,
+    };
+    let Some(wrapper) = active_wrapper() else { return Attributes::default() };
+    unsafe {
+        let Some(cb) = (*wrapper).c_effects.device_attributes else {
+            return Attributes::default();
+        };
+        let f: DeviceAttributesFn = std::mem::transmute(cb);
+        let mut c = CDeviceAttributes::default();
+        if !f(wrapper as Terminal, (*wrapper).c_effects.userdata, &mut c) {
+            return Attributes::default();
+        }
+        let level = match c.primary.conformance_level {
+            1 => ConformanceLevel::Vt100,
+            4 => ConformanceLevel::Vt132,
+            6 => ConformanceLevel::Vt102,
+            7 => ConformanceLevel::Vt131,
+            12 => ConformanceLevel::Vt125,
+            62 => ConformanceLevel::Level2,
+            63 => ConformanceLevel::Level3,
+            64 => ConformanceLevel::Level4,
+            65 => ConformanceLevel::Level5,
+            _ => ConformanceLevel::VT220,
+        };
+        let features = c.primary.features[..c.primary.num_features.min(64)]
+            .iter()
+            .filter_map(|&v| match v {
+                1 => Some(Feature::Columns132),
+                2 => Some(Feature::Printer),
+                3 => Some(Feature::Regis),
+                4 => Some(Feature::Sixel),
+                6 => Some(Feature::SelectiveErase),
+                8 => Some(Feature::UserDefinedKeys),
+                9 => Some(Feature::NationalReplacement),
+                15 => Some(Feature::TechnicalCharacters),
+                16 => Some(Feature::Locator),
+                17 => Some(Feature::TerminalState),
+                18 => Some(Feature::Windowing),
+                21 => Some(Feature::HorizontalScrolling),
+                22 => Some(Feature::AnsiColor),
+                28 => Some(Feature::RectangularEditing),
+                29 => Some(Feature::AnsiTextLocator),
+                52 => Some(Feature::Clipboard),
+                _ => None,
+            })
+            .collect();
+        let device_type = match c.secondary.device_type {
+            0 => DeviceType::Vt100,
+            1 => DeviceType::Vt220,
+            2 => DeviceType::Vt240,
+            18 => DeviceType::Vt330,
+            19 => DeviceType::Vt340,
+            24 => DeviceType::Vt320,
+            32 => DeviceType::Vt382,
+            41 => DeviceType::Vt420,
+            61 => DeviceType::Vt510,
+            64 => DeviceType::Vt520,
+            65 => DeviceType::Vt525,
+            _ => DeviceType::Vt220,
+        };
+        Attributes {
+            primary: Primary { conformance_level: level, features },
+            secondary: Secondary {
+                device_type,
+                firmware_version: c.secondary.firmware_version,
+                rom_cartridge: c.secondary.rom_cartridge,
+            },
+            tertiary: Tertiary { unit_id: c.tertiary.unit_id },
+        }
+    }
+}
+
+/// Upstream `Effects.handler()` (c/terminal.zig:860-900): the C trampolines
+/// are installed on every live handler; each checks its own callback slot.
+fn c_handler_effects() -> crate::stream::Effects {
+    crate::stream::Effects {
+        write_pty: Some(trampoline_write_pty),
+        bell: Some(trampoline_bell),
+        enquiry: Some(trampoline_enquiry),
+        xtversion: Some(trampoline_xtversion),
+        title_changed: Some(trampoline_title_changed),
+        pwd_changed: Some(trampoline_pwd_changed),
+        render_hold: Some(trampoline_render_hold),
+        reset: Some(trampoline_reset),
+        desktop_notification: Some(trampoline_desktop_notification),
+        resize_window: Some(trampoline_resize_window),
+        progress_report: Some(trampoline_progress_report),
+        semantic_prompt: Some(trampoline_semantic_prompt),
+        size: Some(trampoline_size),
+        device_attributes: Some(trampoline_device_attributes),
+        ..crate::stream::Effects::readonly()
+    }
 }
 
 impl TerminalWrapper {
@@ -65,6 +564,12 @@ impl TerminalWrapper {
             color_background: None,
             color_cursor: None,
             color_palette: None,
+            vt_state: VtParserState::default(),
+            c_effects: CEffects::default(),
+            terminfo_name: None,
+            kitty_keyboard_flags: 0,
+            title_report: false,
+            xt_checksum_report: false,
         })
     }
 
@@ -278,12 +783,45 @@ pub fn vt_write(terminal: Terminal, data: Option<&[u8]>) {
         (Some(wrapper), Some(bytes)) => (wrapper, bytes),
         _ => return,
     };
-    let handler = TerminalHandler::init(&mut wrapper.terminal);
-    let mut stream = crate::stream::Stream::init(handler);
-    if stream.write_slice(bytes).is_err() {
-        wrapper.semantic_failure = true;
-    }
-    wrapper.vt_ground = stream.ground();
+    let wrapper_ptr = wrapper as *mut TerminalWrapper;
+    // Upstream feeds one persistent `wrapper.stream`; take/put back here so
+    // the handler can borrow `wrapper.terminal` for the duration of a write.
+    let state = std::mem::take(&mut wrapper.vt_state);
+    let terminfo_name = wrapper.terminfo_name.take();
+    let kitty_keyboard_flags = wrapper.kitty_keyboard_flags;
+    let title_report = wrapper.title_report;
+    let xt_checksum_report = wrapper.xt_checksum_report;
+    let mut handler = TerminalHandler::init(&mut wrapper.terminal);
+    handler.effects = c_handler_effects();
+    handler.terminfo_name = terminfo_name;
+    handler.kitty_keyboard.set(1, kitty_keyboard_flags);
+    handler.title_report = title_report;
+    handler.xt_checksum_report = xt_checksum_report;
+    let mut stream = crate::stream::Stream {
+        parser: state.parser,
+        handler,
+        utf8decoder: state.utf8decoder,
+        continuation: state.continuation,
+    };
+    let prev = ACTIVE_WRAPPER.replace(wrapper_ptr);
+    let result = stream.write_slice(bytes);
+    ACTIVE_WRAPPER.set(prev);
+    let crate::stream::Stream { parser, mut handler, utf8decoder, continuation } = stream;
+    let semantic_failure = handler.semantic_failure || result.is_err();
+    let terminfo_name = handler.terminfo_name.take();
+    let kitty_keyboard_flags = handler.kitty_keyboard.current();
+    let title_report = handler.title_report;
+    let xt_checksum_report = handler.xt_checksum_report;
+    drop(handler);
+    let vt_ground = parser.state == crate::stream::parser::ParserState::Ground
+        && utf8decoder.state == 0;
+    wrapper.vt_state = VtParserState { parser, utf8decoder, continuation };
+    wrapper.terminfo_name = terminfo_name;
+    wrapper.kitty_keyboard_flags = kitty_keyboard_flags;
+    wrapper.title_report = title_report;
+    wrapper.xt_checksum_report = xt_checksum_report;
+    wrapper.semantic_failure = semantic_failure;
+    wrapper.vt_ground = vt_ground;
 }
 
 /// Upstream `free`: a NULL handle is a no-op; a live wrapper is dropped.
@@ -301,7 +839,18 @@ pub fn reset(terminal: Terminal) {
     let Some(wrapper) = TerminalWrapper::from_ptr(terminal) else {
         return;
     };
-    wrapper.terminal.fullReset();
+    // Upstream `reset` runs RIS through the same handler, so the reset,
+    // render-hold and progress-removal effects fire here too.
+    let prev = ACTIVE_WRAPPER.replace(wrapper as *mut TerminalWrapper);
+    let mut handler = TerminalHandler::init(&mut wrapper.terminal);
+    handler.effects = c_handler_effects();
+    let _ = handler.vt(crate::stream::Action::FullReset);
+    let semantic_failure = handler.semantic_failure;
+    let kitty_keyboard_flags = handler.kitty_keyboard.current();
+    drop(handler);
+    ACTIVE_WRAPPER.set(prev);
+    wrapper.semantic_failure = semantic_failure;
+    wrapper.kitty_keyboard_flags = kitty_keyboard_flags;
 }
 
 /// Upstream `resize`: NULL terminates with `invalid_value` before any body work.
@@ -329,7 +878,13 @@ pub fn resize(
             height: cell_height_px,
         }),
     };
-    match TerminalHandler::init(&mut wrapper.terminal).resize(value) {
+    let prev = ACTIVE_WRAPPER.replace(wrapper as *mut TerminalWrapper);
+    let mut handler = TerminalHandler::init(&mut wrapper.terminal);
+    handler.effects = c_handler_effects();
+    let result = handler.resize(value);
+    drop(handler);
+    ACTIVE_WRAPPER.set(prev);
+    match result {
         Ok(()) => Result::success,
         Err(TerminalError::InvalidValue) => Result::invalid_value,
         Err(_) => Result::out_of_memory,
@@ -412,7 +967,9 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
             TerminalData::CURSOR_VISIBLE => {
                 *(out_ptr as *mut bool) = t.modes.get(Mode::cursor_visible)
             }
-            TerminalData::KITTY_KEYBOARD_FLAGS => *(out_ptr as *mut u8) = 0,
+            TerminalData::KITTY_KEYBOARD_FLAGS => {
+                *(out_ptr as *mut u8) = wrapper.kitty_keyboard_flags
+            }
             TerminalData::MOUSE_TRACKING => {
                 *(out_ptr as *mut bool) = t.modes.get(Mode::mouse_event_x10)
                     || t.modes.get(Mode::mouse_event_normal)
@@ -550,7 +1107,9 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
     unsafe {
         match option {
             OptionKey::USERDATA => {
-                (*wrapper_ptr).userdata = value.unwrap_or(std::ptr::null_mut()) as *mut c_void;
+                let ud = value.unwrap_or(std::ptr::null_mut()) as *mut c_void;
+                (*wrapper_ptr).userdata = ud;
+                (*wrapper_ptr).c_effects.userdata = ud;
             }
             OptionKey::TITLE => {
                 let str = match value {
@@ -640,6 +1199,46 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             }
             OptionKey::CONTINUATION_MAX_BYTES => {
                 (*wrapper_ptr).continuation_max_bytes = value.map_or(0, |v| *(v as *const usize));
+            }
+            // Upstream `c/terminal.zig:1588-1604`: effect callbacks are plain
+            // function addresses stored on the wrapper. `vt_write` installs
+            // the matching C trampolines on the handler.
+            OptionKey::WRITE_PTY => (*wrapper_ptr).c_effects.write_pty = value,
+            OptionKey::BELL => (*wrapper_ptr).c_effects.bell = value,
+            OptionKey::ENQUIRY => (*wrapper_ptr).c_effects.enquiry = value,
+            OptionKey::XTVERSION => (*wrapper_ptr).c_effects.xtversion = value,
+            OptionKey::TITLE_CHANGED => (*wrapper_ptr).c_effects.title_changed = value,
+            OptionKey::PWD_CHANGED => (*wrapper_ptr).c_effects.pwd_changed = value,
+            OptionKey::RENDER_HOLD => (*wrapper_ptr).c_effects.render_hold = value,
+            OptionKey::RESET => (*wrapper_ptr).c_effects.reset = value,
+            OptionKey::DESKTOP_NOTIFICATION => {
+                (*wrapper_ptr).c_effects.desktop_notification = value;
+            }
+            OptionKey::RESIZE_WINDOW => (*wrapper_ptr).c_effects.resize_window = value,
+            OptionKey::PROGRESS_REPORT => (*wrapper_ptr).c_effects.progress_report = value,
+            OptionKey::SEMANTIC_PROMPT => (*wrapper_ptr).c_effects.semantic_prompt = value,
+            OptionKey::SIZE_CB => (*wrapper_ptr).c_effects.size_cb = value,
+            OptionKey::DEVICE_ATTRIBUTES => (*wrapper_ptr).c_effects.device_attributes = value,
+            OptionKey::TERMINFO_NAME => {
+                let name = match value {
+                    Some(v) => {
+                        let slice = (v as *const CSlice).read();
+                        let bytes = slice.as_bytes().to_vec();
+                        // Upstream `Handler.max_terminfo_name_bytes` = 128.
+                        if bytes.len() > 128 {
+                            return Result::invalid_value;
+                        }
+                        Some(bytes)
+                    }
+                    None => None,
+                };
+                (*wrapper_ptr).terminfo_name = name;
+            }
+            OptionKey::TITLE_REPORT => {
+                (*wrapper_ptr).title_report = value.map_or(false, |v| *(v as *const bool));
+            }
+            OptionKey::XT_CHECKSUM_REPORT => {
+                (*wrapper_ptr).xt_checksum_report = value.map_or(false, |v| *(v as *const bool));
             }
             // T-0194: Screen.kitty_images is now wired, so the Kitty storage
             // options in upstream c/terminal.zig:1678-1733 are portable.
@@ -1493,6 +2092,676 @@ mod tests {
             assert_eq!(Result::success, set(t, OptionKey::COLOR_FOREGROUND, Some(&fg as *const _ as *const c_void)));
             assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.flags.dirty.palette);
         });
+    }
+
+    // ---- C effect trampolines (upstream c/terminal.zig callback blocks) ----
+    // The upstream tests capture callback state in static `S` structs; Rust
+    // keeps the same per-thread capture, reset before each phase.
+
+    #[derive(Default)]
+    struct Capture {
+        bytes: Vec<u8>,
+        count: usize,
+        userdata: *mut c_void,
+        bools: Vec<bool>,
+        title: Vec<u8>,
+        body: Vec<u8>,
+        resize_rows: u16,
+        resize_cols: u16,
+        progress_state: i32,
+        progress_value: i8,
+        prompt_kind: i32,
+        prompt_prompt_kind: i32,
+        prompt_has_exit_code: bool,
+        prompt_exit_code: i32,
+        prompt_command: Vec<u8>,
+        prompt_error: Vec<u8>,
+        size_arrived: Option<CSize>,
+        da_arrived: Option<CDeviceAttributes>,
+    }
+    std::thread_local! {
+        static CAP: std::cell::RefCell<Capture> = const {
+            std::cell::RefCell::new(Capture {
+                bytes: Vec::new(), count: 0, userdata: std::ptr::null_mut(), bools: Vec::new(),
+                title: Vec::new(), body: Vec::new(), resize_rows: 0, resize_cols: 0,
+                progress_state: 0, progress_value: -1,
+                prompt_kind: 0, prompt_prompt_kind: 0, prompt_has_exit_code: false,
+                prompt_exit_code: 0, prompt_command: Vec::new(), prompt_error: Vec::new(),
+                size_arrived: None, da_arrived: None,
+            })
+        };
+    }
+    fn reset_cap() {
+        CAP.with(|c| *c.borrow_mut() = Capture::default());
+    }
+    unsafe extern "C" fn cb_write(_t: Terminal, ud: *mut c_void, p: *const u8, n: usize) {
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.bytes = std::slice::from_raw_parts(p, n).to_vec();
+            c.count += 1;
+            c.userdata = ud;
+        });
+    }
+    unsafe extern "C" fn cb_void(_t: Terminal, ud: *mut c_void) {
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.count += 1;
+            c.userdata = ud;
+        });
+    }
+    unsafe extern "C" fn cb_bool(_t: Terminal, ud: *mut c_void, value: bool) {
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.bools.push(value);
+            c.count += 1;
+            c.userdata = ud;
+        });
+    }
+    unsafe extern "C" fn cb_enquiry(_t: Terminal, _ud: *mut c_void) -> CSlice {
+        CSlice { ptr: b"OK".as_ptr(), len: 2 }
+    }
+    unsafe extern "C" fn cb_xtversion(_t: Terminal, _ud: *mut c_void) -> CSlice {
+        CSlice { ptr: b"myterm 1.0".as_ptr(), len: 10 }
+    }
+    unsafe extern "C" fn cb_desktop_notification(
+        _t: Terminal,
+        ud: *mut c_void,
+        notification: *const CDesktopNotification,
+    ) {
+        let n = &*notification;
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.count += 1;
+            c.userdata = ud;
+            c.title = n.title.as_bytes().to_vec();
+            c.body = n.body.as_bytes().to_vec();
+        });
+    }
+    unsafe extern "C" fn cb_resize_window(
+        _t: Terminal,
+        ud: *mut c_void,
+        request: *const CResizeWindow,
+    ) {
+        let r = &*request;
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.count += 1;
+            c.userdata = ud;
+            c.resize_rows = r.grid_rows;
+            c.resize_cols = r.grid_columns;
+        });
+    }
+    unsafe extern "C" fn cb_progress(_t: Terminal, ud: *mut c_void, report: *const CProgressReport) {
+        let r = &*report;
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.count += 1;
+            c.userdata = ud;
+            c.progress_state = r.state;
+            c.progress_value = r.progress;
+        });
+    }
+    unsafe extern "C" fn cb_semantic_prompt(
+        _t: Terminal,
+        ud: *mut c_void,
+        event: *const CSemanticPrompt,
+    ) {
+        let e = &*event;
+        CAP.with(|c| {
+            let mut c = c.borrow_mut();
+            c.count += 1;
+            c.userdata = ud;
+            c.prompt_kind = e.kind;
+            c.prompt_prompt_kind = e.prompt_kind;
+            c.prompt_has_exit_code = e.has_exit_code;
+            c.prompt_exit_code = e.exit_code;
+            c.prompt_command = e.command.as_bytes().to_vec();
+            c.prompt_error = e.error.as_bytes().to_vec();
+        });
+    }
+    unsafe extern "C" fn cb_size(_t: Terminal, _ud: *mut c_void, out: *mut CSize) -> bool {
+        CAP.with(|c| c.borrow_mut().size_arrived = Some(*out));
+        *out = CSize { rows: 24, columns: 80, cell_width: 8, cell_height: 16 };
+        true
+    }
+    unsafe extern "C" fn cb_da_primary(
+        _t: Terminal,
+        _ud: *mut c_void,
+        out: *mut CDeviceAttributes,
+    ) -> bool {
+        CAP.with(|c| c.borrow_mut().da_arrived = Some(*out));
+        let mut features = [0u16; 64];
+        features[0] = 22;
+        features[1] = 52;
+        *out = CDeviceAttributes {
+            primary: CPrimaryAttributes {
+                conformance_level: 64, features, num_features: 2,
+            },
+            secondary: CSecondaryAttributes {
+                device_type: 1, firmware_version: 10, rom_cartridge: 0,
+            },
+            tertiary: CTertiaryAttributes { unit_id: 0 },
+        };
+        true
+    }
+    unsafe extern "C" fn cb_da_secondary(
+        _t: Terminal,
+        _ud: *mut c_void,
+        out: *mut CDeviceAttributes,
+    ) -> bool {
+        let mut features = [0u16; 64];
+        features[0] = 22;
+        *out = CDeviceAttributes {
+            primary: CPrimaryAttributes {
+                conformance_level: 62, features, num_features: 1,
+            },
+            secondary: CSecondaryAttributes {
+                device_type: 1, firmware_version: 10, rom_cartridge: 0,
+            },
+            tertiary: CTertiaryAttributes { unit_id: 0 },
+        };
+        true
+    }
+    unsafe extern "C" fn cb_da_tertiary(
+        _t: Terminal,
+        _ud: *mut c_void,
+        out: *mut CDeviceAttributes,
+    ) -> bool {
+        *out = CDeviceAttributes {
+            primary: CPrimaryAttributes {
+                conformance_level: 62, features: [0; 64], num_features: 0,
+            },
+            secondary: CSecondaryAttributes {
+                device_type: 1, firmware_version: 0, rom_cartridge: 0,
+            },
+            tertiary: CTertiaryAttributes { unit_id: 0xAABBCCDD },
+        };
+        true
+    }
+    unsafe extern "C" fn cb_da_false(
+        _t: Terminal,
+        _ud: *mut c_void,
+        _out: *mut CDeviceAttributes,
+    ) -> bool {
+        false
+    }
+    fn cap_bytes() -> Vec<u8> { CAP.with(|c| c.borrow().bytes.clone()) }
+    fn cap_count() -> usize { CAP.with(|c| c.borrow().count) }
+    fn cap_userdata() -> *mut c_void { CAP.with(|c| c.borrow().userdata) }
+    fn cap_bools() -> Vec<bool> { CAP.with(|c| c.borrow().bools.clone()) }
+
+    #[test] // upstream test: "write_pty receives DECRQSS response"
+    fn write_pty_receives_decrqss_response() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        vt_write(t, Some(b"\x1B[1m\x1BP$qm\x1B\\"));
+        assert_eq!(b"\x1BP1$r0;1m\x1B\\".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "set write_pty without callback ignores queries"
+    fn set_write_pty_without_callback_ignores_queries() {
+        let t = live(80, 24);
+        reset_cap();
+        vt_write(t, Some(b"\x1B[?7$p"));
+        vt_write(t, Some(b"\x1B[4$p"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set write_pty null clears callback"
+    fn set_write_pty_null_clears_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, None));
+        vt_write(t, Some(b"\x1B[?7$p"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set bell callback"
+    fn set_bell_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 99;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::BELL, Some(cb_void as *const c_void)));
+        vt_write(t, Some(b"\x07"));
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        vt_write(t, Some(b"\x07\x07"));
+        assert_eq!(3, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "bell without callback is silent"
+    fn bell_without_callback_is_silent() {
+        let t = live(80, 24);
+        reset_cap();
+        vt_write(t, Some(b"\x07"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set enquiry callback"
+    fn set_enquiry_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::ENQUIRY, Some(cb_enquiry as *const c_void)));
+        vt_write(t, Some(b"\x05"));
+        assert_eq!(b"OK".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "enquiry without callback is silent"
+    fn enquiry_without_callback_is_silent() {
+        let t = live(80, 24);
+        reset_cap();
+        vt_write(t, Some(b"\x05"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set xtversion callback"
+    fn set_xtversion_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::XTVERSION, Some(cb_xtversion as *const c_void)));
+        vt_write(t, Some(b"\x1B[>q"));
+        assert_eq!(b"\x1BP>|myterm 1.0\x1B\\".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "xtversion without callback reports default"
+    fn xtversion_without_callback_reports_default() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        vt_write(t, Some(b"\x1B[>q"));
+        assert_eq!(b"\x1BP>|libghostty\x1B\\".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "set terminfo_name option"
+    fn set_terminfo_name_option() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        let query = b"\x1BP+q544E\x1B\\";
+        vt_write(t, Some(query));
+        assert!(cap_bytes().is_empty());
+        let co_query = b"\x1BP+q436F\x1B\\";
+        vt_write(t, Some(co_query));
+        assert_eq!(b"\x1BP1+r436F=323536\x1B\\".to_vec(), cap_bytes());
+        reset_cap();
+
+        let mut name = *b"xterm-256color";
+        let value = CSlice { ptr: name.as_ptr(), len: name.len() };
+        assert_eq!(Result::success, set(t, OptionKey::TERMINFO_NAME, Some(&value as *const CSlice as *const c_void)));
+        name.fill(b'z');
+        vt_write(t, Some(query));
+        assert_eq!(b"\x1BP1+r544E=787465726D2D323536636F6C6F72\x1B\\".to_vec(), cap_bytes());
+        reset_cap();
+
+        assert_eq!(Result::success, set(t, OptionKey::TERMINFO_NAME, None));
+        vt_write(t, Some(query));
+        assert!(cap_bytes().is_empty());
+        let long = [b'a'; 129];
+        let long_value = CSlice { ptr: long.as_ptr(), len: long.len() };
+        assert_eq!(Result::invalid_value, set(t, OptionKey::TERMINFO_NAME, Some(&long_value as *const CSlice as *const c_void)));
+        free(t);
+    }
+
+    #[test] // upstream test: "set title_changed callback"
+    fn set_title_changed_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 77;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::TITLE_CHANGED, Some(cb_void as *const c_void)));
+        vt_write(t, Some(b"\x1B]2;Hello\x1B\\"));
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        vt_write(t, Some(b"\x1B]2;World\x1B\\"));
+        assert_eq!(2, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "title_changed without callback is silent"
+    fn title_changed_without_callback_is_silent() {
+        let t = live(80, 24);
+        reset_cap();
+        vt_write(t, Some(b"\x1B]2;Hello\x1B\\"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set render_hold callback"
+    fn set_render_hold_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 0;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::RENDER_HOLD, Some(cb_bool as *const c_void)));
+        let frame = b"\x1b[?2026h\x1b[?2026hA\x1b[?2026l\x1b[?2026l";
+        vt_write(t, Some(frame));
+        assert_eq!(vec![true, false], cap_bools());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+
+        let begin = b"\x1b[?2026h";
+        reset_cap();
+        vt_write(t, Some(begin));
+        assert_eq!(Result::success, resize(t, 80, 24, 9, 18));
+        vt_write(t, Some(begin));
+        reset(t);
+        reset(t);
+        assert_eq!(vec![true, false, true, false], cap_bools());
+
+        reset_cap();
+        vt_write(t, Some(begin));
+        let off = ModeConfig { mode: 2026, value: false };
+        assert_eq!(Result::success, set(t, OptionKey::MODE, Some(&off as *const ModeConfig as *const c_void)));
+        assert_eq!(vec![true], cap_bools());
+
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::RENDER_HOLD, None));
+        vt_write(t, Some(frame));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set reset callback"
+    fn set_reset_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::RESET, Some(cb_void as *const c_void)));
+        vt_write(t, Some(b"\x1Bc"));
+        assert_eq!(1, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set pwd_changed callback"
+    fn set_pwd_changed_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::PWD_CHANGED, Some(cb_void as *const c_void)));
+        vt_write(t, Some(b"\x1B]7;file:///tmp/x\x1B\\"));
+        assert_eq!(1, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set desktop_notification callback"
+    fn set_desktop_notification_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 99;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::DESKTOP_NOTIFICATION, Some(cb_desktop_notification as *const c_void)));
+        // Split OSC 777 across writes to exercise the persistent VT parser.
+        let seq_a = b"\x1B]777;notify;Codex;";
+        let seq_b = b"Needs attention\x1B\\";
+        vt_write(t, Some(seq_a));
+        assert_eq!(0, cap_count());
+        vt_write(t, Some(seq_b));
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        assert_eq!(b"Codex".to_vec(), CAP.with(|c| c.borrow().title.clone()));
+        assert_eq!(b"Needs attention".to_vec(), CAP.with(|c| c.borrow().body.clone()));
+        // OSC 9 has no title and preserves its body.
+        vt_write(t, Some(b"\x1B]9;Build complete\x07"));
+        assert_eq!(2, cap_count());
+        assert!(CAP.with(|c| c.borrow().title.is_empty()));
+        assert_eq!(b"Build complete".to_vec(), CAP.with(|c| c.borrow().body.clone()));
+        assert_eq!(Result::success, set(t, OptionKey::DESKTOP_NOTIFICATION, None));
+        vt_write(t, Some(b"\x1B]9;Build complete\x07"));
+        assert_eq!(2, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set resize_window callback"
+    fn set_resize_window_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 44;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::RESIZE_WINDOW, Some(cb_resize_window as *const c_void)));
+        vt_write(t, Some(b"\x1B[8;30;100t"));
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        assert_eq!(30, CAP.with(|c| c.borrow().resize_rows));
+        assert_eq!(100, CAP.with(|c| c.borrow().resize_cols));
+        assert_eq!(Result::success, set(t, OptionKey::RESIZE_WINDOW, None));
+        vt_write(t, Some(b"\x1B[8;30;100t"));
+        assert_eq!(1, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set device_attributes callback primary"
+    fn set_device_attributes_callback_primary() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::DEVICE_ATTRIBUTES, Some(cb_da_primary as *const c_void)));
+        vt_write(t, Some(b"\x1B[c"));
+        assert_eq!(b"\x1b[?64;22;52c".to_vec(), cap_bytes());
+        assert_eq!(CDeviceAttributes::default(), CAP.with(|c| c.borrow().da_arrived.unwrap()));
+        free(t);
+    }
+
+    #[test] // upstream test: "set device_attributes callback secondary"
+    fn set_device_attributes_callback_secondary() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::DEVICE_ATTRIBUTES, Some(cb_da_secondary as *const c_void)));
+        vt_write(t, Some(b"\x1B[>c"));
+        assert_eq!(b"\x1b[>1;10;0c".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "set device_attributes callback tertiary"
+    fn set_device_attributes_callback_tertiary() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::DEVICE_ATTRIBUTES, Some(cb_da_tertiary as *const c_void)));
+        vt_write(t, Some(b"\x1B[=c"));
+        assert_eq!(b"\x1bP!|AABBCCDD\x1b\\".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "device_attributes without callback uses default"
+    fn device_attributes_without_callback_uses_default() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        vt_write(t, Some(b"\x1B[c"));
+        assert_eq!(b"\x1b[?62;22c".to_vec(), cap_bytes());
+        vt_write(t, Some(b"\x1B[>c"));
+        assert_eq!(b"\x1b[>1;0;0c".to_vec(), cap_bytes());
+        vt_write(t, Some(b"\x1B[=c"));
+        assert_eq!(b"\x1bP!|00000000\x1b\\".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "device_attributes callback returns false uses default"
+    fn device_attributes_callback_returns_false_uses_default() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::DEVICE_ATTRIBUTES, Some(cb_da_false as *const c_void)));
+        vt_write(t, Some(b"\x1B[c"));
+        assert_eq!(b"\x1b[?62;22c".to_vec(), cap_bytes());
+        free(t);
+    }
+
+    #[test] // upstream test: "set size callback"
+    fn set_size_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::SIZE_CB, Some(cb_size as *const c_void)));
+        vt_write(t, Some(b"\x1B[18t"));
+        assert_eq!(b"\x1b[8;24;80t".to_vec(), cap_bytes());
+        assert_eq!(CSize::default(), CAP.with(|c| c.borrow().size_arrived.unwrap()));
+        free(t);
+    }
+
+    #[test] // upstream test: "size without callback is silent"
+    fn size_without_callback_is_silent() {
+        let t = live(80, 24);
+        reset_cap();
+        vt_write(t, Some(b"\x1B[18t"));
+        assert_eq!(0, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "mode 2048 enable and disable use C callbacks"
+    fn mode_2048_enable_and_disable_use_c_callbacks() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::SIZE_CB, Some(cb_size as *const c_void)));
+        let enable = b"\x1B[?2048h";
+        vt_write(t, Some(enable));
+        vt_write(t, Some(enable));
+        assert_eq!(2, cap_count());
+        assert_eq!(b"\x1B[48;24;80;384;640t".to_vec(), cap_bytes());
+        vt_write(t, Some(b"\x1B[?2048l"));
+        assert_eq!(2, cap_count());
+        assert!(!TerminalWrapper::from_ptr(t).unwrap().terminal.modes.get(
+            crate::stream::Mode::in_band_size_reports
+        ));
+        free(t);
+    }
+
+    #[test] // upstream test: "mode 2048 enable tolerates missing C callbacks"
+    fn mode_2048_enable_tolerates_missing_c_callbacks() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        let sequence = b"\x1B[?2048h";
+        vt_write(t, Some(sequence));
+        assert_eq!(0, cap_count());
+        assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.modes.get(
+            crate::stream::Mode::in_band_size_reports
+        ));
+        let no_write = live(80, 24);
+        assert_eq!(Result::success, set(no_write, OptionKey::SIZE_CB, Some(cb_size as *const c_void)));
+        vt_write(no_write, Some(sequence));
+        assert!(CAP.with(|c| c.borrow().size_arrived.is_some()));
+        assert!(TerminalWrapper::from_ptr(no_write).unwrap().terminal.modes.get(
+            crate::stream::Mode::in_band_size_reports
+        ));
+        free(no_write);
+        free(t);
+    }
+
+    #[test] // upstream test: "set semantic_prompt callback"
+    fn set_semantic_prompt_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 100;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::SEMANTIC_PROMPT, Some(cb_semantic_prompt as *const c_void)));
+        vt_write(t, Some(b"\x1B]133;P;k=r\x07"));
+        assert_eq!(1, cap_count());
+        assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+        assert_eq!(1, CAP.with(|c| c.borrow().prompt_kind)); // prompt_start
+        assert_eq!(1, CAP.with(|c| c.borrow().prompt_prompt_kind)); // right
+        assert!(!CAP.with(|c| c.borrow().prompt_has_exit_code));
+
+        vt_write(t, Some(b"\x1B]133;B\x07"));
+        assert_eq!(2, cap_count());
+        assert_eq!(2, CAP.with(|c| c.borrow().prompt_kind)); // input_start
+        assert_eq!(0, CAP.with(|c| c.borrow().prompt_prompt_kind)); // primary
+
+        vt_write(t, Some(b"\x1B]133;C;cmdline_url=ls%20-la\x07"));
+        assert_eq!(3, cap_count());
+        assert_eq!(3, CAP.with(|c| c.borrow().prompt_kind)); // output_start
+        assert_eq!(b"ls -la".to_vec(), CAP.with(|c| c.borrow().prompt_command.clone()));
+
+        vt_write(t, Some(b"\x1B]133;D;-1;err=boom\x07"));
+        assert_eq!(4, cap_count());
+        assert_eq!(4, CAP.with(|c| c.borrow().prompt_kind)); // command_end
+        assert!(CAP.with(|c| c.borrow().prompt_has_exit_code));
+        assert_eq!(-1, CAP.with(|c| c.borrow().prompt_exit_code));
+        assert_eq!(b"boom".to_vec(), CAP.with(|c| c.borrow().prompt_error.clone()));
+        assert!(CAP.with(|c| c.borrow().prompt_command.is_empty()));
+
+        vt_write(t, Some(b"\x1B]133;D\x07"));
+        assert_eq!(5, cap_count());
+        assert!(!CAP.with(|c| c.borrow().prompt_has_exit_code));
+        assert_eq!(0, CAP.with(|c| c.borrow().prompt_exit_code));
+        assert!(CAP.with(|c| c.borrow().prompt_error.is_empty()));
+
+        assert_eq!(Result::success, set(t, OptionKey::SEMANTIC_PROMPT, None));
+        vt_write(t, Some(b"\x1B]133;P;k=r\x07"));
+        assert_eq!(5, cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "set progress_report callback"
+    fn set_progress_report_callback() {
+        let t = live(80, 24);
+        reset_cap();
+        let mut sentinel: u8 = 100;
+        assert_eq!(Result::success, set(t, OptionKey::USERDATA, Some(&mut sentinel as *mut u8 as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::PROGRESS_REPORT, Some(cb_progress as *const c_void)));
+        let cases: [(&[u8], i32, i8); 5] = [
+            (b"\x1B]9;4;0;\x1B\\", 0, -1),
+            (b"\x1B]9;4;1;42\x07", 1, 42),
+            (b"\x1B]9;4;2;7\x1B\\", 2, 7),
+            (b"\x1B]9;4;3\x1B\\", 3, -1),
+            (b"\x1B]9;4;4;75\x1B\\", 4, 75),
+        ];
+        for (i, (seq, state, progress)) in cases.iter().enumerate() {
+            let midpoint = seq.len() / 2;
+            vt_write(t, Some(&seq[..midpoint]));
+            assert_eq!(i, cap_count());
+            vt_write(t, Some(&seq[midpoint..]));
+            assert_eq!(i + 1, cap_count());
+            assert_eq!(&mut sentinel as *mut u8 as *mut c_void, cap_userdata());
+            assert_eq!(*state, CAP.with(|c| c.borrow().progress_state));
+            assert_eq!(*progress, CAP.with(|c| c.borrow().progress_value));
+        }
+        assert_eq!(Result::success, set(t, OptionKey::PROGRESS_REPORT, None));
+        vt_write(t, Some(b"\x1B]9;4;1;90\x1B\\"));
+        assert_eq!(cases.len(), cap_count());
+        free(t);
+    }
+
+    #[test] // upstream test: "vt_write split escape sequence"
+    fn vt_write_split_escape_sequence() {
+        let t = live(80, 24);
+        vt_write(t, Some(b"Hello \x1b"));
+        vt_write(t, Some(b"[1mBold\x1b[0m"));
+        let plain = TerminalWrapper::from_ptr(t).unwrap().terminal.plainString().unwrap();
+        assert_eq!("Hello Bold", plain);
+        free(t);
+    }
+
+    #[test] // upstream test: "title report requires explicit opt in"
+    fn title_report_requires_explicit_opt_in() {
+        let t = live(80, 24);
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::WRITE_PTY, Some(cb_write as *const c_void)));
+        vt_write(t, Some(b"\x1B]2;echo vulnerable\x1B\\"));
+        vt_write(t, Some(b"\x1B[21t"));
+        assert!(cap_bytes().is_empty());
+        let enabled = true;
+        assert_eq!(Result::success, set(t, OptionKey::TITLE_REPORT, Some(&enabled as *const bool as *const c_void)));
+        vt_write(t, Some(b"\x1B[21t"));
+        assert_eq!(b"\x1b]lecho vulnerable\x1b\\".to_vec(), cap_bytes());
+        reset_cap();
+        assert_eq!(Result::success, set(t, OptionKey::TITLE_REPORT, None));
+        vt_write(t, Some(b"\x1B[21t"));
+        assert!(cap_bytes().is_empty());
+        free(t);
     }
 
 }

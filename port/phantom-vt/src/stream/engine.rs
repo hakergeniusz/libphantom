@@ -387,6 +387,9 @@ impl<H: Handler> Stream<H> {
         let a = match cmd {
             Command::ChangeWindowTitle(title) => Action::WindowTitle(super::WindowTitle { title }),
             Command::ReportPwd { value } => Action::ReportPwd(super::ReportPwd { uri: value }),
+            Command::HyperlinkStart { id, uri } => {
+                Action::StartHyperlink(super::StartHyperlink { id, uri })
+            }
             Command::HyperlinkEnd => Action::EndHyperlink,
             Command::MouseShape { value } => Action::MouseShape(crate::terminal::MouseShape::Custom(value)),
             Command::ShowDesktopNotification { title, body } => {

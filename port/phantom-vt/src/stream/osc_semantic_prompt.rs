@@ -26,6 +26,24 @@ pub struct Command {
     pub options_unvalidated: String,
 }
 
+/// Recover the typed upstream `Command` from the OSC seam's action name and
+/// raw option string. Shared by the effect-event conversion and by the live
+/// terminal state path so OSC 133;A/N/P/B/I/C/D keep their distinct actions.
+pub fn parse_command(prompt: &crate::osc::SemanticPrompt) -> Option<Command> {
+    let action = match prompt.kind.as_str() {
+        "FreshLine" => Action::FreshLine,
+        "FreshLineNewPrompt" => Action::FreshLineNewPrompt,
+        "NewCommand" => Action::NewCommand,
+        "PromptStart" => Action::PromptStart,
+        "EndPromptStartInput" => Action::EndPromptStartInput,
+        "EndPromptStartInputTerminateEol" => Action::EndPromptStartInputTerminateEol,
+        "EndInputStartOutput" => Action::EndInputStartOutput,
+        "EndCommand" => Action::EndCommand,
+        _ => return None,
+    };
+    Some(Command { action, options_unvalidated: prompt.value.clone() })
+}
+
 impl Command {
     pub fn init(action: Action) -> Command {
         Command { action, options_unvalidated: String::new() }

@@ -7,10 +7,9 @@
 //! DECRQSS/DECRPSS response.
 //!
 //! T-0184 (DECRQSS lifetime decision): the returned slice is tied to the
-//! caller-owned `buf` with an explicit lifetime, not to `&mut self`. Upstream
-//! reads the active cursor pen; this seam has no pen field, so the pending
-//! style interned by `Screen::setAttribute(s)` at the cursor cell is used as
-//! the faithful stand-in (documented in T-0173).
+//! caller-owned `buf` with an explicit lifetime, not to `&mut self`. The SGR
+//! payload is taken from `Screen.Cursor.pen` exactly as upstream
+//! `Terminal.printAttributes` does (Terminal.zig:4799).
 
 use super::{Error, Terminal};
 use crate::screen::style::{Color, ColorValue, Flags, Underline};
@@ -23,28 +22,12 @@ pub(super) fn print_attributes<'a>(
     let mut end = 0usize;
     put(buf, &mut end, b'0')?;
 
+    // Upstream Terminal.zig:4799 reads the active cursor pen directly; it is
+    // not derived from the cell under the cursor (T-0192 pen fix).
     let style = terminal
         .screens
         .activeScreen()
-        .and_then(|s| s.pages.pages.last())
-        .and_then(|p| {
-            let x = s_cursor_x(terminal) as usize;
-            let y = s_cursor_y(terminal) as usize;
-            // A `Terminal` that has only seen SGR (no print yet) has no cell
-            // backing on this seam. The most recently interned style is the
-            // faithful stand-in for upstream's cursor pen in that case.
-            if let Some(cell) = p.cells.get(y * p.size.cols as usize + x) {
-                p.styles
-                    .items
-                    .get(cell.styleId() as usize)
-                    .map(|s| crate::screen::style::Style::from_bits(s.0))
-            } else {
-                p.styles
-                    .items
-                    .last()
-                    .map(|s| crate::screen::style::Style::from_bits(s.0))
-            }
-        })
+        .map(|s| s.cursor.pen)
         .unwrap_or(crate::screen::style::Style::empty());
     let flags: Flags = style.flags();
 
@@ -112,14 +95,6 @@ fn underline_backing(u: Underline) -> u16 {
         Underline::Dotted => 4,
         Underline::Dashed => 5,
     }
-}
-
-fn s_cursor_x(t: &Terminal) -> crate::page::CellCountInt {
-    t.screens.activeScreen().map_or(0, |s| s.cursor.x)
-}
-
-fn s_cursor_y(t: &Terminal) -> u32 {
-    t.screens.activeScreen().map_or(0, |s| s.cursor.y)
 }
 
 fn put_color(buf: &mut [u8], end: &mut usize, color: Color, background: bool) -> Result<(), Error> {

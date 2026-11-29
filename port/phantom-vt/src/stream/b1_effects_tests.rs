@@ -265,6 +265,123 @@ fn attributes() {
     assert_eq!("Bold", t.plainString().unwrap());
 }
 
+// upstream test: "SGR with several attributes interns one style" (3040)
+#[test]
+fn sgr_with_several_attributes_interns_one_style() {
+    fn style_count(t: &Terminal) -> usize {
+        t.screens
+            .activeScreen()
+            .and_then(|s| s.pages.pages.last())
+            .map_or(0, |p| {
+                p.styles
+                    .items
+                    .iter()
+                    .filter(|st| st.0 != 0 && st.0 != crate::screen::STYLE_TOMBSTONE)
+                    .count()
+            })
+    }
+    fn cell(t: &Terminal, x: usize) -> crate::page::Cell {
+        let p = t.screens.activeScreen().unwrap().pages.pages.last().unwrap();
+        p.cells[x]
+    }
+
+    let mut t = terminal(80, 24);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        // A styled cell that keeps its style alive.
+        s.write_slice(b"\x1B[31mA").unwrap();
+    }
+    assert_eq!(1, style_count(&t));
+    let first_id = cell(&t, 0).styleId();
+    assert_ne!(crate::screen::default_id, first_id);
+
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        // Reset, then several attributes in one sequence.
+        s.write_slice(b"\x1B[0;1;3;4;38;2;10;20;30;48;5;200mBC")
+            .unwrap();
+    }
+    assert_eq!(2, style_count(&t));
+    let id = t
+        .screens
+        .activeScreen()
+        .unwrap()
+        .cursor
+        .style_id;
+    let p = t.screens.activeScreen().unwrap().pages.pages.last().unwrap();
+    let want = crate::screen::style::Style::from_bits(p.styles.items[id as usize].0);
+    assert!(want.eql(t.screens.activeScreen().unwrap().cursor.pen));
+    assert!(want.flags().bold);
+    assert!(want.flags().italic);
+    assert_eq!(crate::screen::style::Underline::Single, want.flags().underline);
+    assert_eq!(
+        crate::screen::style::Color::rgb(crate::screen::color::Rgb {
+            r: 10,
+            g: 20,
+            b: 30,
+        }),
+        want.fg()
+    );
+    assert_eq!(crate::screen::style::Color::palette(200), want.bg());
+
+    // Both printed cells reference the new style (upstream Terminal.zig:3077).
+    assert_eq!(id, cell(&t, 1).styleId());
+    assert_eq!(id, cell(&t, 2).styleId());
+    // The first cell keeps its own style.
+    assert_ne!(id, cell(&t, 0).styleId());
+    assert_eq!(
+        crate::screen::style::Color::palette(1),
+        crate::screen::style::Style::from_bits(
+            p.styles.items[cell(&t, 0).styleId() as usize].0
+        )
+        .fg()
+    );
+
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        // A sequence that ends where it started changes nothing.
+        s.write_slice(b"\x1B[0;1;3;4;38;2;10;20;30;48;5;200m")
+            .unwrap();
+    }
+    assert_eq!(id, t.screens.activeScreen().unwrap().cursor.style_id);
+    assert_eq!(2, style_count(&t));
+
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        // A sequence that ends at the default style releases nothing in use.
+        s.write_slice(b"\x1B[1;0m").unwrap();
+    }
+    assert_eq!(crate::screen::default_id, t.screens.activeScreen().unwrap().cursor.style_id);
+    assert_eq!(2, style_count(&t));
+}
+
+// upstream test: "attributes" (3024) with a style-run assertion: every cell of
+// a printed run must carry the active pen, not just the first cell. The
+// differential oracle emits one `T G 0 4 8 idx:1|default|bold,italic|none` run
+// for `ABCD ESC[1;3m ESC[31m hello ESC[0m`; the pre-fix Rust core emitted two
+// runs and split after the first cell (T-0192 STYLE_RUNS root cause).
+#[test]
+fn attributes_style_applies_to_every_printed_cell() {
+    let mut t = terminal(80, 24);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1B[1;3m\x1B[31mhello\x1B[0m").unwrap();
+    }
+    assert_eq!("hello", t.plainString().unwrap());
+    let p = t.screens.activeScreen().unwrap().pages.pages.last().unwrap();
+    let id = p.cells[0].styleId();
+    assert_ne!(crate::screen::default_id, id);
+    for x in 1..5 {
+        assert_eq!(id, p.cells[x].styleId(), "cell {x} lost the active pen");
+    }
+    let style = crate::screen::style::Style::from_bits(p.styles.items[id as usize].0);
+    assert!(style.flags().bold);
+    assert!(style.flags().italic);
+    assert_eq!(crate::screen::style::Color::palette(1), style.fg());
+    // Reset must not leave a zero-width styled run on the next blank cell.
+    assert_eq!(crate::screen::default_id, p.cells[5].styleId());
+}
+
 // ---------------------------------------------------------------------------
 // Ported E1 effect blocks (T-0172 waivers)
 // ---------------------------------------------------------------------------
@@ -828,4 +945,139 @@ fn string_terminator_is_not_decaln() {
         s.write_slice(b"\x1B\\").unwrap();
     }
     assert!(!t2.plainString().unwrap().contains('E'));
+}
+
+// ---- T-0192/T-0180: OSC 133 semantic-prompt state blocks ----
+
+fn semantic_content(t: &Terminal) -> crate::screen::body::SemanticContent {
+    t.screens.activeScreen().unwrap().cursor.semantic_content
+}
+
+// upstream test: "semantic prompt fresh line" (3789)
+#[test]
+fn semantic_prompt_fresh_line() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"Hello").unwrap();
+        s.write_slice(b"\x1b]133;L\x07").unwrap();
+    }
+    let screen = t.screens.activeScreen().unwrap();
+    assert_eq!((0, 1), (screen.cursor.x as usize, screen.cursor.y as usize));
+}
+
+// upstream test: "semantic prompt fresh line new prompt" (3802)
+#[test]
+fn semantic_prompt_fresh_line_new_prompt() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"Hello").unwrap();
+        s.write_slice(b"\x1b]133;A\x07").unwrap();
+    }
+    let screen = t.screens.activeScreen().unwrap();
+    assert_eq!((0, 1), (screen.cursor.x as usize, screen.cursor.y as usize));
+    assert_eq!(crate::screen::body::SemanticContent::Prompt, screen.cursor.semantic_content);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"prompt$ ").unwrap();
+        s.write_slice(b"\x1b]133;A;redraw=1\x07").unwrap();
+    }
+    assert_eq!(crate::stream::osc_semantic_prompt::Redraw::True, t.flags.shell_redraws_prompt);
+}
+
+// upstream test: "semantic prompt end of input, then start output" (3826)
+#[test]
+fn semantic_prompt_end_of_input_then_start_output() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"Hello").unwrap();
+        s.write_slice(b"\x1b]133;A\x07").unwrap();
+        s.write_slice(b"prompt$ ").unwrap();
+        s.write_slice(b"\x1b]133;B\x07").unwrap();
+    }
+    assert_eq!(crate::screen::body::SemanticContent::Input, semantic_content(&t));
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1b]133;C\x07").unwrap();
+    }
+    assert_eq!(crate::screen::body::SemanticContent::Output, semantic_content(&t));
+}
+
+// upstream test: "semantic prompt prompt_start" (3843)
+#[test]
+fn semantic_prompt_prompt_start() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"Hello").unwrap();
+        s.write_slice(b"\x1b]133;P\x07").unwrap();
+    }
+    assert_eq!(crate::screen::body::SemanticContent::Prompt, semantic_content(&t));
+    let screen = t.screens.activeScreen().unwrap();
+    assert_eq!((5, 0), (screen.cursor.x as usize, screen.cursor.y as usize));
+}
+
+// upstream test: "semantic prompt new_command" (3860)
+#[test]
+fn semantic_prompt_new_command() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"Hello").unwrap();
+        s.write_slice(b"\x1b]133;N\x07").unwrap();
+    }
+    let screen = t.screens.activeScreen().unwrap();
+    assert_eq!((0, 1), (screen.cursor.x as usize, screen.cursor.y as usize));
+    assert_eq!(crate::screen::body::SemanticContent::Prompt, screen.cursor.semantic_content);
+}
+
+// upstream test: "semantic prompt new_command at column zero" (3878)
+#[test]
+fn semantic_prompt_new_command_at_column_zero() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1b]133;N\x07").unwrap();
+    }
+    let screen = t.screens.activeScreen().unwrap();
+    assert_eq!((0, 0), (screen.cursor.x as usize, screen.cursor.y as usize));
+    assert_eq!(crate::screen::body::SemanticContent::Prompt, screen.cursor.semantic_content);
+}
+
+// upstream test: "semantic prompt end_prompt_start_input_terminate_eol clears on linefeed" (3892)
+#[test]
+fn semantic_prompt_end_prompt_start_input_terminate_eol_clears_on_linefeed() {
+    let mut t = terminal(10, 10);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1b]133;I\x07").unwrap();
+    }
+    assert_eq!(crate::screen::body::SemanticContent::Input, semantic_content(&t));
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\n").unwrap();
+    }
+    assert_eq!(crate::screen::body::SemanticContent::Output, semantic_content(&t));
+}
+
+// Parity guard (not an upstream block): OSC 8 start/end must reach the live
+// Screen and the printed cells, matching the pinned Zig screen dump
+// `T G 0 0 4 ... id:<sha(uri)>` for `OSC 8;;uri ST hello`.
+#[test]
+fn osc8_hyperlink_applies_to_printed_cells() {
+    let mut t = terminal(80, 24);
+    {
+        let mut s = Stream::init(TerminalHandler::init(&mut t));
+        s.write_slice(b"\x1b]8;;http://example.com\x1b\\hello\x1b]8;;\x1b\\ world")
+            .unwrap();
+    }
+    let p = t.screens.activeScreen().unwrap().pages.pages.last().unwrap();
+    for x in 0..5 {
+        let id = p.cells[x].hyperlinkId();
+        assert_ne!(0, id, "cell {x} lost the OSC 8 link");
+        assert_eq!(b"http://example.com", p.hyperlink_set.items[id as usize - 1].uri.as_slice());
+    }
+    assert_eq!(0, p.cells[6].hyperlinkId());
 }

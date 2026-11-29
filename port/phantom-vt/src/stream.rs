@@ -386,24 +386,16 @@ impl SemanticPromptEvent {
     /// recovered here with the same `osc/parsers/semantic_prompt` helpers.
     pub fn from_osc(prompt: &crate::osc::SemanticPrompt) -> SemanticPromptEvent {
         use crate::stream::osc_semantic_prompt::{Action as A, Command, PromptOption};
-        let action = match prompt.kind.as_str() {
-            "FreshLine" => A::FreshLine,
-            "FreshLineNewPrompt" => A::FreshLineNewPrompt,
-            "NewCommand" => A::NewCommand,
-            "PromptStart" => A::PromptStart,
-            "EndPromptStartInput" => A::EndPromptStartInput,
-            "EndPromptStartInputTerminateEol" => A::EndPromptStartInputTerminateEol,
-            "EndInputStartOutput" => A::EndInputStartOutput,
-            "EndCommand" => A::EndCommand,
-            _ => return SemanticPromptEvent {
+        let Some(cmd) = crate::stream::osc_semantic_prompt::parse_command(prompt) else {
+            return SemanticPromptEvent {
                 kind: SemanticPromptKind::Invalid,
                 prompt_kind: SemanticPromptPromptKind::Primary,
                 exit_code: None,
                 command: String::new(),
                 err: String::new(),
-            },
+            };
         };
-        let cmd = Command { action, options_unvalidated: prompt.value.clone() };
+        let action = cmd.action;
         let kind = match action {
             A::FreshLine => return SemanticPromptEvent {
                 kind: SemanticPromptKind::Invalid,
@@ -1414,12 +1406,39 @@ impl Handler for TerminalHandler<'_> {
                 self.terminal.softReset();
                 Ok(())
             }
-            Action::StartHyperlink(_) | Action::EndHyperlink => Ok(()), // no screen hyperlink seam
+            Action::StartHyperlink(v) => {
+                // Upstream stream_terminal.zig:771: hand OSC 8 to
+                // `Screen.startHyperlink` so the cursor carries the link into
+                // subsequent `writeCell` calls (Terminal.zig:2433).
+                let link = crate::screen::body::Hyperlink {
+                    uri: v.uri,
+                    id: v.id.map_or(crate::screen::body::HyperlinkId::Implicit(0), |id| {
+                        crate::screen::body::HyperlinkId::Explicit(id)
+                    }),
+                };
+                if let Some(screen) = self.terminal.screens.activeScreenMut() {
+                    let _ = screen.startHyperlink(Some(link));
+                }
+                Ok(())
+            }
+            Action::EndHyperlink => {
+                if let Some(screen) = self.terminal.screens.activeScreenMut() {
+                    screen.endHyperlink();
+                }
+                Ok(())
+            }
             Action::SemanticPrompt(prompt) => {
                 // T-0180: convert the parser payload into the typed effect
                 // event, apply it to terminal state first, then report it.
                 let event = SemanticPromptEvent::from_osc(&prompt);
-                let _ = self.terminal.semanticPrompt(&event);
+                // Upstream stream_terminal.zig:765 hands the typed command to
+                // `Terminal.semanticPrompt`; the effect event below is the
+                // embedder report and must not replace state application.
+                if let Some(cmd) = crate::stream::osc_semantic_prompt::parse_command(&prompt) {
+                    let _ = self.terminal.semanticPromptCommand(&cmd);
+                } else {
+                    let _ = self.terminal.semanticPrompt(&event);
+                }
                 if event.kind != SemanticPromptKind::Invalid {
                     if let Some(cb) = self.effects.semantic_prompt { cb(self, event); }
                 }

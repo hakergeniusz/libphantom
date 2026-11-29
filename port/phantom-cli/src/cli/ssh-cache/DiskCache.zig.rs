@@ -36,6 +36,61 @@ impl Error {
     }
 }
 
+/// Named test-only fail point (W3-B2 D1). Upstream drives these two blocks
+/// with `std.testing.FailingAllocator.fail_index`; Rust has no stable global
+/// fault allocator, so the Nth *logical* allocation inside `list`/`add` is
+/// failed instead. The production build is a no-op and no public signature
+/// changes (the callers already return `Result<_, Error>`).
+#[cfg(test)]
+mod failpoint {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_AT: Cell<Option<usize>> = const { Cell::new(None) };
+        static INDUCED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Arm the fail point for test index `index` (0 = fail the first check).
+    pub(crate) fn arm(index: usize) {
+        FAIL_AT.with(|c| c.set(Some(index)));
+        INDUCED.with(|c| c.set(false));
+    }
+
+    pub(crate) fn disarm() {
+        FAIL_AT.with(|c| c.set(None));
+        INDUCED.with(|c| c.set(false));
+    }
+
+    /// True when this run actually consumed a fail point. Mirrors upstream's
+    /// `failing.has_induced_failure`, used to stop the loop once every
+    /// allocation site has been exercised.
+    pub(crate) fn induced() -> bool {
+        INDUCED.with(|c| c.get())
+    }
+
+    pub(crate) fn check() -> Result<(), super::Error> {
+        FAIL_AT.with(|c| match c.get() {
+            Some(0) => {
+                c.set(None);
+                INDUCED.with(|i| i.set(true));
+                Err(super::Error::OutOfMemory)
+            }
+            Some(n) => {
+                c.set(Some(n - 1));
+                Ok(())
+            }
+            None => Ok(()),
+        })
+    }
+}
+
+#[cfg(not(test))]
+mod failpoint {
+    pub(crate) fn check() -> Result<(), super::Error> {
+        Ok(())
+    }
+}
+
 /// Standalone host with an optional port.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostPort<'a> {
@@ -193,6 +248,7 @@ impl DiskCache {
     /// Read all entries, keeping the newest timestamp for duplicate keys.
     pub fn list(&self) -> Result<HashMap<String, Entry>, Error> {
         let mut content = Vec::new();
+        failpoint::check()?; // upstream: read_to_end grow
         match fs::File::open(&self.path) {
             Ok(mut file) => {
                 file.read_to_end(&mut content).map_err(|_| Error::Io)?;
@@ -218,6 +274,7 @@ impl DiskCache {
                     }
                 }
                 None => {
+                    failpoint::check()?; // upstream: dupe(hostname)
                     entries.insert(entry.hostname.clone(), entry);
                 }
             }
@@ -227,6 +284,16 @@ impl DiskCache {
 
     fn write(&self, entries: &HashMap<String, Entry>) -> Result<(), Error> {
         let dir = self.path.parent().ok_or(Error::InvalidCachePath)?;
+        failpoint::check()?; // upstream: sort/format scratch allocations
+        let mut keys: Vec<&String> = entries.keys().collect();
+        keys.sort();
+        // Format every line before touching the temp file so an injected
+        // failure never leaves a half-built cache entry behind.
+        let mut lines: Vec<String> = Vec::with_capacity(keys.len());
+        for key in &keys {
+            failpoint::check()?; // upstream: format string allocation
+            lines.push(entries[*key].format());
+        }
         fs::create_dir_all(dir).map_err(|_| Error::Io)?;
         let tmp = self.path.with_extension("tmp");
         let mut file = fs::File::create(&tmp).map_err(|_| Error::Io)?;
@@ -235,12 +302,8 @@ impl DiskCache {
             use std::os::unix::fs::PermissionsExt;
             let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
         }
-        let mut keys: Vec<&String> = entries.keys().collect();
-        keys.sort();
-        for key in keys {
-            let entry = &entries[key];
-            file.write_all(entry.format().as_bytes())
-                .map_err(|_| Error::Io)?;
+        for line in lines {
+            file.write_all(line.as_bytes()).map_err(|_| Error::Io)?;
         }
         file.flush().map_err(|_| Error::Io)?;
         drop(file);
@@ -256,16 +319,24 @@ impl DiskCache {
         let mut entries = self.list()?;
         match entries.get_mut(key) {
             Some(existing) => {
+                failpoint::check()?; // upstream: dupe(version)
+                let version = version.to_owned();
                 existing.timestamp = timestamp;
-                existing.terminfo_version = version.to_owned();
+                existing.terminfo_version = version;
             }
             None => {
+                failpoint::check()?; // upstream: dupe(key) for the map key
+                let map_key = key.to_owned();
+                failpoint::check()?; // upstream: dupe(key) for Entry.hostname
+                let hostname = key.to_owned();
+                failpoint::check()?; // upstream: dupe(version)
+                let version = version.to_owned();
                 entries.insert(
-                    key.to_owned(),
+                    map_key,
                     Entry {
-                        hostname: key.to_owned(),
+                        hostname,
                         timestamp,
-                        terminfo_version: version.to_owned(),
+                        terminfo_version: version,
                     },
                 );
             }
@@ -454,13 +525,67 @@ mod tests {
 
     // upstream test: "disk cache reads survive allocation failure"
     #[test]
-    #[ignore = "Zig FailingAllocator fault injection has no stable-Rust equivalent; covered paths run in disk_cache_reads_duplicate_keys"]
-    fn disk_cache_reads_survive_allocation_failure() {}
+    fn disk_cache_reads_survive_allocation_failure() {
+        let tmp = TmpDir::new();
+        let path = tmp.join("cache");
+        fs::write(
+            &path,
+            "a.com|100|xterm-ghostty\n\
+             b.com|100|xterm-ghostty\n\
+             c.com|100|xterm-ghostty\n\
+             a.com|200|xterm-newer\n",
+        )
+        .unwrap();
+        let cache = DiskCache::new(path);
+
+        // Fail the Nth logical allocation for every N until a run completes
+        // without a failure, exactly like upstream's fail_index loop. Every
+        // run must either succeed or fail with OutOfMemory (no other error).
+        let mut fail_index = 0usize;
+        loop {
+            failpoint::arm(fail_index);
+            match cache.list() {
+                Ok(entries) => {
+                    drop(entries);
+                    if !failpoint::induced() {
+                        break;
+                    }
+                }
+                Err(err) => assert_eq!(err, Error::OutOfMemory),
+            }
+            fail_index += 1;
+            assert!(fail_index < 64, "fail-point loop did not terminate");
+        }
+        failpoint::disarm();
+    }
 
     // upstream test: "disk cache add survives allocation failure"
     #[test]
-    #[ignore = "Zig FailingAllocator fault injection has no stable-Rust equivalent; covered paths run in disk_cache_operations"]
-    fn disk_cache_add_survives_allocation_failure() {}
+    fn disk_cache_add_survives_allocation_failure() {
+        let tmp = TmpDir::new();
+        let path = tmp.join("cache");
+        let cache = DiskCache::new(&path);
+
+        // Each iteration starts from a clean cache file; a failed add must
+        // neither leak nor leave a half-built map entry.
+        let mut fail_index = 0usize;
+        loop {
+            let _ = fs::remove_file(&path);
+            failpoint::arm(fail_index);
+            match cache.add("user@example.com", "v1", 100) {
+                Ok(()) => {
+                    if !failpoint::induced() {
+                        break;
+                    }
+                }
+                Err(err) => assert_eq!(err, Error::OutOfMemory),
+            }
+            fail_index += 1;
+            assert!(fail_index < 64, "fail-point loop did not terminate");
+        }
+        failpoint::disarm();
+        assert!(cache.contains("user@example.com", "v1").unwrap());
+    }
 
     // upstream test: isFailure (bare identifier)
     #[test]

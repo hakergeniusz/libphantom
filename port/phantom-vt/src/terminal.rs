@@ -1642,6 +1642,134 @@ impl Terminal {
         }
         Ok(())
     }
+    /// Upstream `Terminal.semanticPromptFreshLine` (Terminal.zig:2905). The
+    /// left-margin rule is the same one the effect-event path already used.
+    fn semanticPromptFreshLine(&mut self) -> Result<(), Error> {
+        let left = if self
+            .screens
+            .activeScreen()
+            .is_some_and(|s| s.cursor.x as usize >= self.scrolling_region.left)
+        {
+            self.scrolling_region.left
+        } else {
+            0
+        };
+        let at_left = self
+            .screens
+            .activeScreen()
+            .is_some_and(|s| s.cursor.x as usize == left);
+        if !at_left {
+            self.carriageReturn();
+            self.index()?;
+        }
+        Ok(())
+    }
+
+    /// Upstream `Screen.cursorSetSemanticContent` (Screen.zig:2920). The
+    /// `Screen.semantic_prompt.seen` flag has no Rust owner; the cursor fields
+    /// and the page row's semantic-prompt tag are translated 1:1.
+    fn set_semantic_content(
+        &mut self,
+        content: crate::screen::body::SemanticContent,
+        clear_eol: bool,
+        prompt_kind: Option<crate::stream::osc_semantic_prompt::PromptKind>,
+    ) {
+        use crate::stream::osc_semantic_prompt::PromptKind;
+        let Some(screen) = self.screens.activeScreenMut() else { return };
+        screen.cursor.semantic_content = content;
+        screen.cursor.semantic_content_clear_eol = clear_eol;
+        if let Some(kind) = prompt_kind {
+            let y = screen.cursor.y as usize;
+            let tag = match kind {
+                PromptKind::Initial | PromptKind::Right => 1,
+                PromptKind::Continuation | PromptKind::Secondary => 2,
+            };
+            if let Some(page) = screen.pages.pages.last_mut() {
+                let need = page.size.rows as usize * page.size.cols as usize;
+                if page.cells.len() < need {
+                    page.cells.resize(need, crate::page::Cell(0));
+                }
+                if page.rows.len() < page.size.rows as usize {
+                    page.rows.resize(page.size.rows as usize, crate::page::Row(0));
+                }
+                if let Some(row) = page.rows.get_mut(y) {
+                    row.setSemanticPrompt(tag);
+                }
+            }
+        }
+    }
+
+    /// Upstream `Terminal.semanticPrompt` (Terminal.zig:2784) with the typed
+    /// command, so OSC 133;A, ;N, ;P, ;B, ;I, ;C and ;D keep their distinct
+    /// state effects instead of collapsing into an event kind.
+    pub fn semanticPromptCommand(
+        &mut self,
+        cmd: &crate::stream::osc_semantic_prompt::Command,
+    ) -> Result<(), Error> {
+        use crate::screen::body::SemanticContent;
+        use crate::stream::osc_semantic_prompt::{Action, PromptKind, Redraw};
+        match cmd.action {
+            Action::FreshLine => self.semanticPromptFreshLine()?,
+            Action::FreshLineNewPrompt | Action::NewCommand => {
+                self.semanticPromptFreshLine()?;
+                let kind = cmd.read_prompt_kind().unwrap_or(PromptKind::Initial);
+                self.set_semantic_content(SemanticContent::Prompt, false, Some(kind));
+                if let Some(redraw) = cmd.read_redraw() {
+                    self.flags.shell_redraws_prompt = match redraw {
+                        Redraw::True => Redraw::True,
+                        Redraw::False => Redraw::False,
+                        Redraw::Last => Redraw::Last,
+                    };
+                }
+                // `Screen.semantic_prompt.click` (upstream Terminal.zig:2815)
+                // has no Rust owner; no click behaviour is asserted by these
+                // ported blocks.
+            }
+            Action::PromptStart => {
+                let kind = cmd.read_prompt_kind().unwrap_or(PromptKind::Initial);
+                self.set_semantic_content(SemanticContent::Prompt, false, Some(kind));
+            }
+            Action::EndPromptStartInput => {
+                self.set_semantic_content(SemanticContent::Input, false, None);
+            }
+            Action::EndPromptStartInputTerminateEol => {
+                self.set_semantic_content(SemanticContent::Input, true, None);
+            }
+            Action::EndInputStartOutput | Action::EndCommand => {
+                self.set_semantic_content(SemanticContent::Output, false, None);
+                // Upstream Terminal.zig:2882: un-prompt a row when output
+                // starts at column zero.
+                let clear_row = self.screens.activeScreen().is_some_and(|s| {
+                    s.cursor.x == 0
+                        && s.pages
+                            .pages
+                            .last()
+                            .and_then(|p| p.rows.get(s.cursor.y as usize))
+                            .is_some_and(|r| r.semanticPrompt() != 0)
+                });
+                if clear_row {
+                    let y = self.cursor_y();
+                    if let Some(page) = self
+                        .screens
+                        .activeScreenMut()
+                        .and_then(|s| s.pages.pages.last_mut())
+                    {
+                        if let Some(row) = page.rows.get_mut(y) {
+                            row.setSemanticPrompt(0);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn cursor_y(&self) -> usize {
+        self.screens
+            .activeScreen()
+            .map_or(0, |s| s.cursor.y as usize)
+    }
+
     /// Upstream `Terminal.cursorIsAtPrompt`.
     pub fn cursorIsAtPrompt(&self) -> bool {
         todo!()

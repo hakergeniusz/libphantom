@@ -358,4 +358,64 @@ mod tests {
         assert_eq!(std::str::from_utf8(encoded).unwrap(), expected);
         assert!(encoded.len() <= DecrQss::MAX_RESPONSE_BYTES);
     }
+
+    // upstream test: "unknown DCS command" (dcs.zig:355)
+    #[test]
+    fn unknown_dcs_command() {
+        let mut h = Handler::default();
+        assert_eq!(h.hook(&dcs(&[], b'A')), None);
+        assert_eq!(h.state, State::Ignore);
+        assert_eq!(h.unhook(), None);
+        assert_eq!(h.state, State::Inactive);
+    }
+
+    // upstream test: "XTGETTCAP command" (dcs.zig:367)
+    #[test]
+    fn xtgettcap_command() {
+        let mut h = Handler::default();
+        assert_eq!(h.hook(&dcs(b"+", b'q')), Some(Command::XtGetTcap(Vec::new())));
+        for byte in b"536D756C78" {
+            let _ = h.put(*byte);
+        }
+        let Some(Command::XtGetTcap(data)) = h.unhook() else { panic!("expected XTGETTCAP") };
+        assert_eq!(b"536D756C78", data.as_slice());
+    }
+
+    // upstream test: "XTGETTCAP mixed case" (dcs.zig:382)
+    #[test]
+    fn xtgettcap_mixed_case() {
+        let mut h = Handler::default();
+        assert_eq!(h.hook(&dcs(b"+", b'q')), Some(Command::XtGetTcap(Vec::new())));
+        for byte in b"536d756C78" {
+            let _ = h.put(*byte);
+        }
+        let Some(Command::XtGetTcap(data)) = h.unhook() else { panic!("expected XTGETTCAP") };
+        assert_eq!(b"536D756C78", data.as_slice());
+    }
+
+    // upstream test: "XTGETTCAP command multiple keys" (dcs.zig:397)
+    #[test]
+    fn xtgettcap_command_multiple_keys() {
+        let mut h = Handler::default();
+        assert_eq!(h.hook(&dcs(b"+", b'q')), Some(Command::XtGetTcap(Vec::new())));
+        for byte in b"536D756C78;536D756C78" {
+            let _ = h.put(*byte);
+        }
+        let Some(Command::XtGetTcap(data)) = h.unhook() else { panic!("expected XTGETTCAP") };
+        let keys: Vec<&[u8]> = data.split(|b| *b == b';').collect();
+        assert_eq!(vec![&b"536D756C78"[..], &b"536D756C78"[..]], keys);
+    }
+
+    // upstream test: "XTGETTCAP command invalid data" (dcs.zig:413)
+    #[test]
+    fn xtgettcap_command_invalid_data() {
+        let mut h = Handler::default();
+        assert_eq!(h.hook(&dcs(b"+", b'q')), Some(Command::XtGetTcap(Vec::new())));
+        for byte in b"who;536D756C78" {
+            let _ = h.put(*byte);
+        }
+        let Some(Command::XtGetTcap(data)) = h.unhook() else { panic!("expected XTGETTCAP") };
+        let keys: Vec<&[u8]> = data.split(|b| *b == b';').collect();
+        assert_eq!(vec![&b"WHO"[..], &b"536D756C78"[..]], keys);
+    }
 }

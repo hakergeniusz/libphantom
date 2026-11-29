@@ -9,12 +9,12 @@
 //!
 //! Translation notes (D11/D2): upstream's `Screen.Cursor` carries a text
 //! `style`, `protected`, `hyperlink_id`, `semantic_content` and a saved-cursor
-//! snapshot; this port's `screen::Cursor` carries only `x`, `y`, `style`
-//! (the *shape*), and `pending_wrap`. Pending text style is therefore read
-//! from the cell under the cursor (the same stand-in `Screen::setAttributes`
-//! already uses), and saved-cursor state has no owner on this seam. Those
-//! specific upstream behaviours are listed as fresh waivers in
-//! `notes/coverage/T-0173.md` and need an orchestrator seam card.
+//! snapshot. This port's `screen::Cursor` now carries `pen`/`style_id`, so
+//! `fc_write_cell` takes the active text style from the cursor exactly as
+//! upstream `Terminal.writeCell` does (Terminal.zig:2405); it no longer
+//! inherits the style of the cell being overwritten. Saved-cursor state has
+//! its own owner on this seam. Specific upstream behaviours still deferred
+//! are listed as fresh waivers in `notes/coverage/T-0173.md`.
 
 #[cfg(test)]
 mod tests;
@@ -93,10 +93,17 @@ impl Terminal {
     /// Upstream `Terminal.writeCell` (Terminal.zig:2301) over the owned page
     /// grid. T-0180 applies the upstream `printCell` charset mapping: UTF-8
     /// and ASCII pass through, single-shift is consumed once, and codepoints
-    /// above 0xFF are never remapped (Terminal.zig:2278-2295).
+    /// above 0xFF are never remapped (Terminal.zig:2278-2295). The style comes
+    /// from the cursor's active pen (`Terminal.zig:2405`), not from the cell
+    /// being overwritten (T-0192 STYLE_RUNS root cause).
     pub(crate) fn fc_write_cell(&mut self, c: u32, wide: CellWide) {
-        let (x, y) = match self.screens.activeScreen() {
-            Some(s) => (s.cursor.x as usize, s.cursor.y as usize),
+        let (x, y, style, hyperlink_id) = match self.screens.activeScreen() {
+            Some(s) => (
+                s.cursor.x as usize,
+                s.cursor.y as usize,
+                s.cursor.style_id,
+                s.cursor.hyperlink_id,
+            ),
             None => return,
         };
         let Some(page) = self
@@ -111,6 +118,7 @@ impl Terminal {
             return;
         };
         let old = page.cells[i];
+        let had_hyperlink = old.hasHyperlink();
         if old.wide() != wide {
             match old.wide() {
                 CellWide::Narrow => {}
@@ -143,7 +151,6 @@ impl Terminal {
                 CellWide::SpacerHead => {}
             }
         }
-        let style = old.styleId();
         let set = self.charset.take_for_print(c);
         let mapped = if c <= 0xFF
             && matches!(set, crate::stream::Charset::British | crate::stream::Charset::DecSpecial)
@@ -155,6 +162,27 @@ impl Terminal {
         let mut cell = crate::page::Cell(RawCell::init(mapped).withStyleId(style).withWide(wide).0);
         cell.setDirty();
         page.cells[i] = cell;
+        // Upstream Terminal.writeCell (Terminal.zig:2430-2448): carry the
+        // cursor's active OSC 8 link onto the written cell, otherwise clear a
+        // link left by the previous cell contents.
+        if hyperlink_id > 0 {
+            let uri = page
+                .hyperlink_set
+                .items
+                .get(hyperlink_id as usize - 1)
+                .map(|link| link.uri.clone());
+            if let Some(uri) = uri {
+                if let Ok(uri) = std::str::from_utf8(&uri) {
+                    let mut written = page.cells[i];
+                    let _ = page.insertHyperlink(&mut written, uri);
+                    page.cells[i] = written;
+                }
+            }
+        } else if had_hyperlink {
+            let mut written = page.cells[i];
+            page.clearHyperlink(&mut written);
+            page.cells[i] = written;
+        }
         mark_row_written(page, y);
     }
 
@@ -178,6 +206,12 @@ impl Terminal {
                 }
             }
         }
+        // Upstream Terminal.zig:2459-2478 saves the semantic content before
+        // index() and restores it (plus a continuation tag on the new row).
+        let old_semantic = self
+            .screens
+            .activeScreen()
+            .map(|s| (s.cursor.semantic_content, s.cursor.semantic_content_clear_eol));
         self.fc_index()?;
         let (left, next_y) = {
             let Some(s) = self.screens.activeScreenMut() else {
@@ -186,9 +220,23 @@ impl Terminal {
             // Upstream Terminal.zig:2467 uses the origin-aware helper rather
             // than assigning the raw left margin.
             s.cursorHorizontalAbsolute(self.scrolling_region.left as crate::page::CellCountInt);
+            if let Some((content, clear_eol)) = old_semantic {
+                s.cursor.semantic_content = content;
+                s.cursor.semantic_content_clear_eol = clear_eol;
+            }
             (s.cursor.x as usize, s.cursor.y as usize)
         };
         let _ = left;
+        if let (Some((crate::screen::body::SemanticContent::Prompt, _)), Some(page)) = (
+            old_semantic,
+            self.screens
+                .activeScreenMut()
+                .and_then(|s| s.pages.pages.last_mut()),
+        ) {
+            if let Some(row) = page.rows.get_mut(next_y) {
+                row.setSemanticPrompt(2); // upstream Row.SemanticPrompt.prompt_continuation
+            }
+        }
         if mark_wrap {
             if let Some(page) = self
                 .screens
@@ -751,6 +799,36 @@ impl Terminal {
         s.cursorLeft(count_req.max(1) as crate::page::CellCountInt);
     }
 
+    /// Upstream `Terminal.index` semantic-content `defer` (Terminal.zig:3020).
+    /// Called after the cursor move so a new row can inherit the prompt tag.
+    fn fc_index_semantics(&mut self) {
+        let (non_output, clear_eol, y) = match self.screens.activeScreen() {
+            Some(s) => (
+                s.cursor.semantic_content != crate::screen::body::SemanticContent::Output,
+                s.cursor.semantic_content_clear_eol,
+                s.cursor.y as usize,
+            ),
+            None => return,
+        };
+        if !non_output {
+            return;
+        }
+        if clear_eol {
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursor.semantic_content = crate::screen::body::SemanticContent::Output;
+                s.cursor.semantic_content_clear_eol = false;
+            }
+        } else if let Some(page) = self
+            .screens
+            .activeScreenMut()
+            .and_then(|s| s.pages.pages.last_mut())
+        {
+            if let Some(row) = page.rows.get_mut(y) {
+                row.setSemanticPrompt(2); // upstream Row.SemanticPrompt.prompt_continuation
+            }
+        }
+    }
+
     /// Upstream `Terminal.index` (Terminal.zig:2990).
     pub(crate) fn fc_index(&mut self) -> Result<(), Error> {
         let (y, x) = match self.screens.activeScreen() {
@@ -768,6 +846,7 @@ impl Terminal {
                 }
                 mark_terminal_row(self, y + 1);
             }
+            self.fc_index_semantics();
             return Ok(());
         }
         if y == self.scrolling_region.bottom
@@ -785,6 +864,7 @@ impl Terminal {
             let right = self.scrolling_region.right;
             let history = top == 0 && left == 0 && right + 1 == self.cols as usize;
             self.fc_scroll_region_up(top, bottom, left, right, 1, history);
+            self.fc_index_semantics();
             return Ok(());
         }
         if y < self.scrolling_region.bottom {
@@ -794,6 +874,7 @@ impl Terminal {
             }
             mark_terminal_row(self, y + 1);
         }
+        self.fc_index_semantics();
         Ok(())
     }
 

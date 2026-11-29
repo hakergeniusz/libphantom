@@ -183,10 +183,33 @@ impl Mods {
         Self::from_bits(self.int() & !((1 << 4) | (1 << 5)))
     }
 
-    /// Translation mods (upstream `translation`). On Linux the macOS
-    /// option-as-alt logic is compiled out, so this is the identity.
-    pub fn translation(self, _option_as_alt: crate::input::config::OptionAsAlt) -> Mods {
-        self
+    /// Translation mods (upstream `translation`). Upstream gates the
+    /// option-as-alt branch with `comptime builtin.target.os.tag.isDarwin()`;
+    /// the Rust seam exposes `OptionAsAlt` on every target, so the pure logic
+    /// is ported unconditionally. `OptionAsAlt::False` (the Linux default)
+    /// keeps the identity behavior, so no Linux key encoding changes.
+    pub fn translation(self, option_as_alt: crate::input::config::OptionAsAlt) -> Mods {
+        use crate::input::config::OptionAsAlt;
+
+        let mut result = self;
+        'alt: {
+            match option_as_alt {
+                OptionAsAlt::False => break 'alt,
+                OptionAsAlt::True => {}
+                OptionAsAlt::Left => {
+                    if self.sides().alt() == Side::Right {
+                        break 'alt;
+                    }
+                }
+                OptionAsAlt::Right => {
+                    if self.sides().alt() == Side::Left {
+                        break 'alt;
+                    }
+                }
+            }
+            result = result.with_alt(false);
+        }
+        result
     }
 
     /// True if super is on (macOS) or ctrl (elsewhere). This Linux port
@@ -450,10 +473,36 @@ mod tests {
         assert_eq!(plain(true, false, false, false).int(), 0b0000_0001);
     }
 
-    // upstream test "translation macos-option-as-alt" - SkipZigTest on Linux.
+    // upstream test "translation macos-option-as-alt"
     #[test]
-    #[ignore = "upstream SkipZigTest on non-Darwin"]
-    fn translation_macos_option_as_alt() {}
+    fn translation_macos_option_as_alt() {
+        use crate::input::config::OptionAsAlt;
+
+        // Unset
+        let mods = Mods::default();
+        assert_eq!(mods.translation(OptionAsAlt::True), mods);
+
+        // Set
+        let mods = Mods::default().with_alt(true);
+        assert_eq!(mods.translation(OptionAsAlt::True), Mods::default());
+
+        // Set but disabled
+        let mods = Mods::default().with_alt(true);
+        assert_eq!(mods.translation(OptionAsAlt::False), mods);
+
+        // Set wrong side
+        let mods = Mods::default().with_alt(true).with_side("alt", Side::Right);
+        assert_eq!(mods.translation(OptionAsAlt::Left), mods);
+        let mods = Mods::default().with_alt(true).with_side("alt", Side::Left);
+        assert_eq!(mods.translation(OptionAsAlt::Right), mods);
+
+        // Set with other mods
+        let mods = Mods::default().with_alt(true).with_shift(true);
+        assert_eq!(
+            mods.translation(OptionAsAlt::True),
+            Mods::default().with_shift(true)
+        );
+    }
 
     // upstream test "RemapSet: unsided remap creates both left and right mappings"
     #[test]

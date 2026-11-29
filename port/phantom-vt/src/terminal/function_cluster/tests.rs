@@ -671,3 +671,121 @@ fn Terminal_index_bottom_of_scroll_region_no_scrollback() {
     assert_eq!(cell(&terminal, 0, 3).codepoint(), 'B' as u32);
     assert_eq!(cell(&terminal, 1, 2).codepoint(), 'X' as u32);
 }
+
+// ---- T-0192/T-0323: OSC 8 hyperlink print path (upstream Terminal.zig) ----
+
+fn hyperlink(terminal: &Terminal, x: usize, y: usize) -> u32 {
+    let page = terminal
+        .screens
+        .activeScreen()
+        .unwrap()
+        .pages
+        .pages
+        .last()
+        .unwrap();
+    page.cells[y * page.size.cols as usize + x].hyperlinkId()
+}
+
+// upstream test: "Terminal: print with hyperlink" (8775)
+#[test]
+fn Terminal_print_with_hyperlink() {
+    let mut terminal = t(80, 80);
+    terminal
+        .screens
+        .activeScreenMut()
+        .unwrap()
+        .startHyperlink(Some(crate::screen::body::Hyperlink {
+            uri: "http://example.com".to_string(),
+            id: crate::screen::body::HyperlinkId::Implicit(0),
+        }))
+        .unwrap();
+    terminal.printString("123456").unwrap();
+    for x in 0..6 {
+        let id = hyperlink(&terminal, x, 0);
+        assert_ne!(0, id, "cell {x} lost the active hyperlink");
+        assert_eq!(
+            b"http://example.com",
+            terminal
+                .screens
+                .activeScreen()
+                .unwrap()
+                .lookupHyperlink(id)
+                .unwrap()
+                .uri
+                .as_slice()
+        );
+    }
+    assert!(terminal.isDirty(Point::Screen(Coordinate { x: 0, y: 0 })));
+}
+
+// upstream test: "Terminal: print over cell with same hyperlink" (8800)
+#[test]
+fn Terminal_print_over_cell_with_same_hyperlink() {
+    let mut terminal = t(80, 80);
+    let link = || Some(crate::screen::body::Hyperlink {
+        uri: "http://example.com".to_string(),
+        id: crate::screen::body::HyperlinkId::Implicit(0),
+    });
+    terminal
+        .screens
+        .activeScreenMut()
+        .unwrap()
+        .startHyperlink(link())
+        .unwrap();
+    terminal.printString("123456").unwrap();
+    terminal.setCursorPos(1, 1);
+    terminal.printString("123456").unwrap();
+    for x in 0..6 {
+        let id = hyperlink(&terminal, x, 0);
+        assert_eq!(1, id, "cell {x} changed hyperlink id");
+    }
+    assert_eq!(1, terminal.screens.activeScreen().unwrap().pages.pages.last().unwrap().hyperlink_set.items.len());
+}
+
+// upstream test: "Terminal: print and end hyperlink" (8827)
+#[test]
+fn Terminal_print_and_end_hyperlink() {
+    let mut terminal = t(80, 80);
+    terminal
+        .screens
+        .activeScreenMut()
+        .unwrap()
+        .startHyperlink(Some(crate::screen::body::Hyperlink {
+            uri: "http://example.com".to_string(),
+            id: crate::screen::body::HyperlinkId::Implicit(0),
+        }))
+        .unwrap();
+    terminal.printString("123").unwrap();
+    terminal.screens.activeScreenMut().unwrap().endHyperlink();
+    terminal.printString("456").unwrap();
+    for x in 0..3 {
+        assert_eq!(1, hyperlink(&terminal, x, 0));
+    }
+    for x in 3..6 {
+        assert_eq!(0, hyperlink(&terminal, x, 0), "cell {x} kept a link after OSC 8 close");
+    }
+}
+
+// upstream test: "Terminal: print and change hyperlink" (8864)
+#[test]
+fn Terminal_print_and_change_hyperlink() {
+    let mut terminal = t(80, 80);
+    for uri in ["http://one.example.com", "http://two.example.com"] {
+        terminal
+            .screens
+            .activeScreenMut()
+            .unwrap()
+            .startHyperlink(Some(crate::screen::body::Hyperlink {
+                uri: uri.to_string(),
+                id: crate::screen::body::HyperlinkId::Implicit(0),
+            }))
+            .unwrap();
+        terminal.printString("123").unwrap();
+    }
+    for x in 0..3 {
+        assert_eq!(1, hyperlink(&terminal, x, 0));
+    }
+    for x in 3..6 {
+        assert_eq!(2, hyperlink(&terminal, x, 0));
+    }
+}
