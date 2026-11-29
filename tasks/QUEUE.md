@@ -52,3 +52,10 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
   (history ref origin, invalid OSC 22 mouse shape, scrollback_rows getter).
 - [PENDING] W9 wave 1 lanes A (T-0192) and B (T-0193) still working; no
   blocks from them counted until they report and are verified.
+
+- [DONE] W9 wave 1 lane B: 8 T-0193 blocks closed 1:1 (soft-wrap prompt
+  clicks; 535 remain); guards verified in serialized tree 3,075/0/46,
+  T-0300 251/251, T-0302 35/35, examples exit 0.
+- [PENDING] Lane B staged: real-tree workspace gate cannot compile while lane A
+  has in-flight terminal/delete_scroll_tests.rs:72 (ScrollingRegion lacks
+  PartialEq). Fix 1:1 after lane A settles; no foreign file touched.
