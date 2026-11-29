@@ -63,7 +63,37 @@ The standing stop condition is met by **full classification**, not by the
 
 ## 3. Redefined-gate audit
 
-_PENDING fresh w9-final* runs plus self-consistency second run._
+Fresh authoritative parallel runs: `/var/cache/zstd5/w9-final` and
+`/var/cache/zstd5/w9-final-verify`, using
+`tools/full-core-fuzz-parallel.py --workers 4 --no-resume --timeout 600`.
+No comparator, dump record, reason bucket or tolerance change.
+
+| Metric | W8 | W9 (`w9-final`) | Delta |
+|---|---:|---:|---:|
+| Rows | 4,034 | 4,034 | 0 |
+| Identical | 2,858 | 2,869 | +11 |
+| Diff | 1,176 | 1,165 | -11 |
+| Diff rows (unique sha256) | 1,176 (1,175) | **1,165 (1,164)** | -11 (-11) |
+| Harness errors / todo panics | 0 | 0 | 0 |
+| Sha regressions vs prior phase | - | 0 | - |
+| Unexplained diffs | 0 | 0 | 0 |
+
+Reason histogram: CURSOR 372; GRID_CELLS 947; KITTY 488; SCROLLBACK_LEN 309;
+STYLE_RUNS 668; WIDTH_RECORDS 94. Attribution on **1,164 unique sha256**:
+T-0322 829 + T-0324 221 + T-0323 109 + oracle-limited 5 = 1,164,
+accounting for **1,165 diff rows**. The extra row is duplicate-sha
+`38783e44f2b157f68f562256d639f0973aca6333d81f3d7cfabd57d12f29d6fd`
+(`osc-cmin/04-osc52-large-payload` and `osc-initial/04-osc52-large-payload`).
+
+Lineage: `w9-final` snapshot `20261129T210126Z`, HEAD `ab51535`;
+`w9-final-verify` snapshot `20261129T211426Z`, HEAD `ee4c218`; both with
+`phantom-full-dump` mtime 2026-11-29 22:01:26.235434039 CET. Citation shas
+re-verified with `git rev-parse --short` at citation time; a later commit
+moves HEAD, so re-read at verification time.
+
+**Self-consistency:** 0 classification changes by `(sha, path)` and 0 by
+sha256 across all 4,034 rows; both dirs report 1,165 diff rows / 1,164
+unique shas and 0 unattributed diffs.
 
 ## 4. Guards
 
