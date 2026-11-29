@@ -9,7 +9,17 @@ evidence and QUEUE committed locally; no push.
 
 ## 1. Waves and blocks
 
-_PENDING wave results._
+Wave 1, four lanes (lanes D and C reported; A and B still working):
+
+| Lane | Status | New blocks | Evidence |
+|---|---|---:|---|
+| D | done | 3 | `notes/coverage/T-0195.md` (126/680, 554 remain); guards 3,043/0/46 |
+| C | done | 1 | `notes/coverage/T-0194.md`, `T-0326.md` (160/24 remain); guards 3,043/0/46 |
+| A | pending | 0 counted | T-0192 / B2 terminal |
+| B | pending | 0 counted | T-0193 screen/page |
+
+Lane C staged three reverted 1:1 trials as PENDING-SUPERVISOR (uncounted);
+lane D staged no new failing item. `tasks/QUEUE.md` marks both done.
 
 ## 2. Coverage and counting bases
 
