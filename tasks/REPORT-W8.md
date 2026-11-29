@@ -95,7 +95,7 @@ NOT counted as closed, NOT closed by this phase, and NOT self-approved.
 | T-0194 | Kitty PNG / shm / file loads | 28 | `LoadingImage::complete` rejects PNG/zlib; Windows/UNC cases are `SkipZigTest` off Windows; needs real `shm_open`/`ftruncate`/`mmap` |
 | T-0322 | renderer/link | 1 | Oniguruma excluded by D6 plus missing live `RenderState`/cell map |
 | T-0195 | color emoji (native PNG prefix) | 1 | pinned FreeType 2.13.2 built `--with-png=no`; CBDT/PNG glyphs return `Unimplemented_Feature`; rebuilding the native prefix is outside W8 |
-| **Total** | | **82** | class request, no counting effect |
+| **Total** | | **84** | class request, no counting effect; lane D's 55 includes the color-emoji row |
 
 ## 6. Coverage with counting basis per card
 
@@ -134,10 +134,36 @@ fallback CARGO target dir; zcache-fs never probed.
 
 _PENDING fresh w8-final* parallel runs._
 
-## 9. New deviation requests
+## 9. PENDING-SUPERVISOR (autonomous staging)
 
-The host-gated class above is a REQUEST for a user re-scope ruling. No
-structural deviation is self-approved; the 28 approved second-ledger rows
+Nothing in this section is counted, closed or self-approved. Every item has
+evidence in the cited note.
+
+### 9.1 Re-scope REQUEST: host-gated class (84 rows)
+
+| Class | Rows | Evidence |
+|---|---:|---|
+| T-0195 CoreText/Windows | 43 | `notes/coverage/T-0195.md` section 12 |
+| T-0195 KeymapDarwin | 2 | `notes/coverage/T-0195.md` section 12 |
+| T-0195 Oniguruma URL regex / renderer link | 1 + 1 | `notes/coverage/T-0195.md`, `T-0322.md` |
+| T-0195 rasterizer PNG / color emoji (pinned FT built `--with-png=no`) | 2 + 1 | `notes/coverage/T-0195.md` sections 12/15 |
+| T-0195 shadertoy / Metal | 5 + 1 | `notes/coverage/T-0195.md` section 12 |
+| T-0194 Kitty PNG/shm/file loads | 28 | `notes/coverage/T-0194.md` W7/W8 escalations |
+
+Request: re-scope these 84 rows out of the 4,828 denominator, or supply the
+missing native toolchains/SDKs. Until the supervisor rules, they remain
+PENDING-SUPERVISOR and uncounted.
+
+### 9.2 Other staged items
+
+| Item | Status | Evidence |
+|---|---|---|
+| `face/freetype.zig:1161 color emoji` (12th S1 row) | infeasible on pinned FreeType 2.13.2 built `--with-png=no`; needs native prefix rebuild | `notes/coverage/T-0195.md` section 15.2 |
+| S2a agent stopped before reporting | orchestrator verified its tree, fixed 3 guard regressions 1:1, counted 24 named upstream tests | `notes/coverage/T-0192.md`, `T-0193.md`, `T-0326.md` W8-S2a sections |
+| T-0322 rows 23/24/27 | cross-crate SharedGrid/render-link seams; no fail point on infallible `Vec` | `notes/coverage/T-0322.md` section 8 |
+| Remaining allocator-fault rows (T-0323 36, T-0324 10, T-0325 20) | named fail points required in sibling-owned bodies; not waived | per-card notes |
+
+No structural deviation is self-approved; the 28 approved second-ledger rows
 remain approved and untouched.
 
 ## 10. Verdict / feasibility
