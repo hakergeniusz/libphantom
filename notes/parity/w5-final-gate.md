@@ -22,3 +22,10 @@ Output: `/var/cache/zstd5/w5-final-parallel2/results.json`.
 - The parallel driver was proved byte-identical to the untouched sequential
   harness on a 16-input sample; the duplicate-sha row-key fix
   (`7b3d9ee`) preserves per-path rows.
+- The earlier `w5-final-parallel` directory is preserved as evidence: 25
+  rows (23 shas, 24 identical + 1 diff) carried a duplicate counterpart's
+  path before the row-key fix; counts were unaffected. `parallel2` has 0
+  sha-based classification changes against it and is the authoritative table.
+- `w5-final` (sequential, pre-`ea572ce` binary) differs from `parallel2` by
+  22 diff -> identical rows; all 22 are OSC 8 / STYLE_RUNS and are attributed
+  to the `ea572ce` hyperlink fix, none to driver behavior.
