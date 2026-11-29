@@ -40,3 +40,15 @@ uncounted; [ANOMALY] observed event; [DONE] evidence committed locally.
 - [DONE] W8 total 117 unique blocks; coverage 3,027/4,828 = 62.7%; shortfall
   1,319; host-gated class staged (84 rows) as a re-scope REQUEST.
 - [DONE] W9 prompt seeded; four lanes launched in wave 1.
+
+## W9 wave 1 (partial, lanes reported so far)
+
+- [DONE] W9 wave 1 lane D: 3 T-0195 blocks closed 1:1 (T-0195 126/680,
+  554 remain); workspace 3,043/0/46, T-0300 251/251, T-0302 35/35, examples
+  exit 0. No new PENDING-SUPERVISOR item; 55 host-gated T-0195 rows parked.
+- [DONE] W9 wave 1 lane C: 1 T-0194 block closed 1:1 (point_from_grid_ref
+  roundtrip viewport; T-0194 160 remain, T-0326 24 remain); guards green.
+  Three failed 1:1 trials reverted whole and staged PENDING-SUPERVISOR
+  (history ref origin, invalid OSC 22 mouse shape, scrollback_rows getter).
+- [PENDING] W9 wave 1 lanes A (T-0192) and B (T-0193) still working; no
+  blocks from them counted until they report and are verified.
