@@ -27,6 +27,11 @@ kickoff; denominator and gate are unchanged.
 | D | T-0195 | 5 | `notes/coverage/T-0195.md` |
 | Orchestrator | reverse-index Kitty dirty | 0 | 1:1 test `reverse_index_at_top_marks_kitty_dirty`; minimal input `]\x1bM` now byte-identical |
 
+Intermediate sweep 1: `notes/parity/w5-interim-1.md` - of the 1,828 previously
+diff inputs, 31 now identical and 1,797 still diff; KITTY reasons fell
+807 -> 767. The sweep used the approved parallel driver and is evidence only;
+the phase-end gate must use the untouched sequential harness.
+
 All closed blocks carry 1:1 upstream tests; no `#[ignore]`, no comparator or
 dump-contract change, no waiver. Precise escalations for every remaining block
 are in the per-card notes.
