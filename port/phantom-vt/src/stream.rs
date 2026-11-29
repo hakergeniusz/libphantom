@@ -745,6 +745,17 @@ impl<'a> TerminalHandler<'a> {
         if sync {
             self.render_hold(false);
         }
+        // Upstream Handler.resize mode-2048 tail (stream_terminal.zig:538-555):
+        // complete pixel geometry, the in-band mode and write_pty are all
+        // required. The fixed buffer reserves one byte for the callback's
+        // sentinel, which is not part of the slice handed to write_pty.
+        if value.cell_size_px.is_none() { return Ok(()); }
+        if !self.terminal.modes.get(Mode::in_band_size_reports) { return Ok(()); }
+        if self.effects.write_pty.is_none() { return Ok(()); }
+        if let Some(mut bytes) = Self::in_band_size_report(value, true) {
+            if bytes.last() == Some(&0) { bytes.pop(); }
+            self.write_pty(&bytes);
+        }
         Ok(())
     }
 

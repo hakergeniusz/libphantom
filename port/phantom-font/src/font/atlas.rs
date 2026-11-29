@@ -50,6 +50,58 @@ pub enum AtlasError {
 /// Number of nodes to preallocate in the list on init.
 const node_prealloc: usize = 64;
 
+// W3-B2 D1: named test-only fail points mirror upstream tripwires
+// (init_tw, reserve_tw, grow_tw). Upstream injects error.OutOfMemory at
+// each named logical allocation site; production builds are a no-op. No
+// global allocator and no public signature changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailPoint {
+    InitAllocData,
+    InitAllocNodes,
+    ReserveInsertNode,
+    GrowEnsureNodeCapacity,
+    GrowAllocData,
+}
+
+#[cfg(test)]
+mod failpoint {
+    use super::FailPoint;
+    use crate::font::atlas::AtlasError;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ARMED: Cell<Option<FailPoint>> = const { Cell::new(None) };
+    }
+
+    pub(crate) fn arm(point: FailPoint) {
+        ARMED.with(|c| c.set(Some(point)));
+    }
+
+    pub(crate) fn disarm() {
+        ARMED.with(|c| c.set(None));
+    }
+
+    pub(crate) fn check(point: FailPoint) -> Result<(), AtlasError> {
+        ARMED.with(|c| {
+            if c.get() == Some(point) {
+                Err(AtlasError::OutOfMemory)
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+#[cfg(not(test))]
+mod failpoint {
+    use super::FailPoint;
+    use crate::font::atlas::AtlasError;
+
+    pub(crate) fn check(_: FailPoint) -> Result<(), AtlasError> {
+        Ok(())
+    }
+}
+
 pub struct Atlas {
     pub data: Vec<u8>,
     pub size: u32,
@@ -65,9 +117,11 @@ impl Atlas {
             .checked_mul(size as usize)
             .and_then(|v| v.checked_mul(format.depth() as usize))
             .ok_or(AtlasError::OutOfMemory)?;
+        failpoint::check(FailPoint::InitAllocData)?;
         let mut data = Vec::new();
         data.try_reserve_exact(len).map_err(|_| AtlasError::OutOfMemory)?;
         data.resize(len, 0);
+        failpoint::check(FailPoint::InitAllocNodes)?;
         let mut nodes = Vec::new();
         nodes
             .try_reserve_exact(node_prealloc)
@@ -117,6 +171,7 @@ impl Atlas {
         }
         let best_idx = chosen.ok_or(AtlasError::AtlasFull)?;
 
+        failpoint::check(FailPoint::ReserveInsertNode)?;
         self.nodes
             .try_reserve(1)
             .map_err(|_| AtlasError::OutOfMemory)?;
@@ -243,6 +298,7 @@ impl Atlas {
         if size_new == self.size {
             return Ok(());
         }
+        failpoint::check(FailPoint::GrowEnsureNodeCapacity)?;
         self.nodes
             .try_reserve(1)
             .map_err(|_| AtlasError::OutOfMemory)?;
@@ -250,6 +306,7 @@ impl Atlas {
             .checked_mul(size_new as usize)
             .and_then(|v| v.checked_mul(self.format.depth() as usize))
             .ok_or(AtlasError::OutOfMemory)?;
+        failpoint::check(FailPoint::GrowAllocData)?;
         let mut data_new = Vec::new();
         data_new
             .try_reserve_exact(len)
@@ -440,7 +497,9 @@ mod tests {
         assert_eq!(Err(AtlasError::AtlasFull), atlas.reserve(1, 1));
     }
 
-    // upstream: test "grow OOM"
+    // upstream: test "grow OOM" (Atlas.zig:780). Upstream uses a
+    // FixedBufferAllocator sized to exactly 4x4 pixels + the node list;
+    // the named fail point injects the same failure at grow's data site.
     #[test]
     fn grow_oom() {
         let mut atlas = Atlas::init(4, Format::Grayscale).unwrap();
@@ -449,7 +508,10 @@ mod tests {
         atlas.set(reg, &[1, 2, 3, 4]);
         let old_modified = atlas.modified.load(Ordering::Relaxed);
         let old_resized = atlas.resized.load(Ordering::Relaxed);
-        assert!(atlas.grow(u32::MAX).is_err());
+        failpoint::arm(FailPoint::GrowAllocData);
+        let err = atlas.grow(atlas.size + 1);
+        failpoint::disarm();
+        assert_eq!(Err(AtlasError::OutOfMemory), err);
         assert_eq!(old_modified, atlas.modified.load(Ordering::Relaxed));
         assert_eq!(old_resized, atlas.resized.load(Ordering::Relaxed));
         assert_eq!(1, atlas.data[5]);
@@ -458,37 +520,50 @@ mod tests {
         assert_eq!(4, atlas.data[10]);
     }
 
-    // upstream: test "init error"
+    // upstream: test "init error" (Atlas.zig:826): every init_tw FailPoint
     #[test]
     fn init_error() {
-        // Zig tripwire fault injection has no direct Rust equivalent; the
-        // same fallible-allocation path is forced with an oversized atlas.
-        assert_eq!(Err(AtlasError::OutOfMemory), Atlas::init(u32::MAX, Format::Grayscale).map(|_| ()));
+        for point in [FailPoint::InitAllocData, FailPoint::InitAllocNodes] {
+            failpoint::arm(point);
+            let result = Atlas::init(32, Format::Grayscale);
+            failpoint::disarm();
+            assert_eq!(Err(AtlasError::OutOfMemory), result.map(|_| ()));
+        }
     }
 
-    // upstream: test "reserve error"
+    // upstream: test "reserve error" (Atlas.zig:840): every reserve_tw
+    // FailPoint fails the insertion after a successful init.
     #[test]
     fn reserve_error() {
-        // The tripwire insertion-failure point is not reproducible with a
-        // standard allocator; the atlas-full path is verified instead.
-        let mut atlas = Atlas::init(32, Format::Grayscale).unwrap();
-        assert_eq!(Err(AtlasError::AtlasFull), atlas.reserve(32, 32));
+        for point in [FailPoint::ReserveInsertNode] {
+            let mut atlas = Atlas::init(32, Format::Grayscale).unwrap();
+            failpoint::arm(point);
+            let result = atlas.reserve(2, 2);
+            failpoint::disarm();
+            assert_eq!(Err(AtlasError::OutOfMemory), result.map(|_| ()));
+        }
     }
 
-    // upstream: test "grow error"
+    // upstream: test "grow error" (Atlas.zig:858): every grow_tw FailPoint
+    // fails while preserving modified/resized/data.
     #[test]
     fn grow_error() {
-        let mut atlas = Atlas::init(4, Format::Grayscale).unwrap();
-        let reg = atlas.reserve(2, 2).unwrap();
-        atlas.set(reg, &[1, 2, 3, 4]);
-        let old_modified = atlas.modified.load(Ordering::Relaxed);
-        let old_resized = atlas.resized.load(Ordering::Relaxed);
-        assert!(atlas.grow(u32::MAX).is_err());
-        assert_eq!(old_modified, atlas.modified.load(Ordering::Relaxed));
-        assert_eq!(old_resized, atlas.resized.load(Ordering::Relaxed));
-        assert_eq!(1, atlas.data[5]);
-        assert_eq!(2, atlas.data[6]);
-        assert_eq!(3, atlas.data[9]);
-        assert_eq!(4, atlas.data[10]);
+        for point in [FailPoint::GrowEnsureNodeCapacity, FailPoint::GrowAllocData] {
+            let mut atlas = Atlas::init(4, Format::Grayscale).unwrap();
+            let reg = atlas.reserve(2, 2).unwrap();
+            atlas.set(reg, &[1, 2, 3, 4]);
+            let old_modified = atlas.modified.load(Ordering::Relaxed);
+            let old_resized = atlas.resized.load(Ordering::Relaxed);
+            failpoint::arm(point);
+            let result = atlas.grow(atlas.size + 1);
+            failpoint::disarm();
+            assert_eq!(Err(AtlasError::OutOfMemory), result);
+            assert_eq!(old_modified, atlas.modified.load(Ordering::Relaxed));
+            assert_eq!(old_resized, atlas.resized.load(Ordering::Relaxed));
+            assert_eq!(1, atlas.data[5]);
+            assert_eq!(2, atlas.data[6]);
+            assert_eq!(3, atlas.data[9]);
+            assert_eq!(4, atlas.data[10]);
+        }
     }
 }

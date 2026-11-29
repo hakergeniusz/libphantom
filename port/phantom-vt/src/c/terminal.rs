@@ -917,6 +917,16 @@ impl CSlice {
     }
 }
 
+/// Upstream terminal colour word packing (screen.rs palette_word): r<<16|g<<8|b.
+fn rgb_word_to_c(word: crate::screen::Rgb) -> crate::screen::color::RgbC {
+    let word = word.0;
+    crate::screen::color::RgbC {
+        r: (word >> 16) as u8,
+        g: (word >> 8) as u8,
+        b: word as u8,
+    }
+}
+
 /// Upstream `get`: out-pointer, invalid key and NULL-handle checks in order.
 pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> Result {
     // Upstream `const out_ptr = out orelse return .invalid_value`: a NULL pointer
@@ -991,7 +1001,12 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                 };
             }
             TerminalData::TOTAL_ROWS => {
-                *(out_ptr as *mut usize) = t.screens.activeScreen().map_or(0, |s| s.pages.total_rows)
+                // Upstream total_rows includes the viewport; the thin Rust
+                // PageList counts only rows it has grown, so take the max.
+                *(out_ptr as *mut usize) = t
+                    .screens
+                    .activeScreen()
+                    .map_or(t.rows as usize, |s| s.pages.total_rows.max(t.rows as usize))
             }
             TerminalData::SCROLLBACK_ROWS => {
                 *(out_ptr as *mut usize) = t
@@ -1005,6 +1020,11 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                 *(out_ptr as *mut bool) = wrapper.semantic_failure
             }
             TerminalData::VT_GROUND => *(out_ptr as *mut bool) = wrapper.vt_ground,
+            // Upstream c/terminal.zig:8146-8184. Shape is enum(c_int) with
+            // discriminants identical to the Rust #[repr(i32)] enum.
+            TerminalData::MOUSE_SHAPE => {
+                *(out_ptr as *mut i32) = t.mouse_shape as i32;
+            }
             TerminalData::CONTINUATION_MAX_BYTES => {
                 *(out_ptr as *mut usize) = wrapper.continuation_max_bytes
             }
@@ -1016,8 +1036,20 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                     None => return Result::invalid_value,
                 }
             }
+            // Upstream c/terminal.zig:4470-4487. The default byte limit is
+            // installed on PageList at init; an unset line limit reports
+            // no_value exactly as upstream does.
             TerminalData::SCROLLBACK_MAX_BYTES | TerminalData::SCROLLBACK_MAX_LINES => {
-                return Result::no_value;
+                let limits = t.screens.activeScreen().map(|s| &s.pages.opts);
+                let value = if data == TerminalData::SCROLLBACK_MAX_BYTES {
+                    limits.and_then(|o| o.max_size)
+                } else {
+                    limits.and_then(|o| o.max_lines)
+                };
+                match value {
+                    Some(value) => *(out_ptr as *mut usize) = value,
+                    None => return Result::no_value,
+                }
             }
             // T-0194: upstream c/terminal.zig:2117-2136, read from the wired
             // active Screen.kitty_images.
@@ -1053,32 +1085,52 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                 };
             }
             // Upstream c/terminal.zig:7862-8066: the C handle stores the
-            // client-supplied default colors separately from OSC overrides.
-            // The Rust wrapper owns the defaults; live override state lives
-            // in Terminal.colors (sibling-owned) and is not simulated here.
+            // client-supplied default colors separately from live OSC
+            // overrides. The _default keys read the wrapper snapshot, while
+            // effective keys read Terminal.colors (D11: Option stands in for
+            // upstream's nullable DynamicColor).
             TerminalData::COLOR_FOREGROUND | TerminalData::COLOR_FOREGROUND_DEFAULT => {
-                match wrapper.color_foreground {
+                let rgb = if data == TerminalData::COLOR_FOREGROUND_DEFAULT {
+                    wrapper.color_foreground
+                } else {
+                    t.colors.foreground.get().map(rgb_word_to_c)
+                };
+                match rgb {
                     Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
                     None => return Result::no_value,
                 }
             }
             TerminalData::COLOR_BACKGROUND | TerminalData::COLOR_BACKGROUND_DEFAULT => {
-                match wrapper.color_background {
+                let rgb = if data == TerminalData::COLOR_BACKGROUND_DEFAULT {
+                    wrapper.color_background
+                } else {
+                    t.colors.background.get().map(rgb_word_to_c)
+                };
+                match rgb {
                     Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
                     None => return Result::no_value,
                 }
             }
             TerminalData::COLOR_CURSOR | TerminalData::COLOR_CURSOR_DEFAULT => {
-                match wrapper.color_cursor {
+                let rgb = if data == TerminalData::COLOR_CURSOR_DEFAULT {
+                    wrapper.color_cursor
+                } else {
+                    t.colors.cursor.get().map(rgb_word_to_c)
+                };
+                match rgb {
                     Some(rgb) => *(out_ptr as *mut crate::screen::color::RgbC) = rgb,
                     None => return Result::no_value,
                 }
             }
             TerminalData::COLOR_PALETTE | TerminalData::COLOR_PALETTE_DEFAULT => {
                 let palette = &mut *(out_ptr as *mut crate::screen::color::PaletteC);
-                match wrapper.color_palette {
-                    Some(custom) => *palette = custom,
-                    None => crate::c::color::palette_default(Some(palette)),
+                if data == TerminalData::COLOR_PALETTE_DEFAULT {
+                    match wrapper.color_palette {
+                        Some(custom) => *palette = custom,
+                        None => crate::c::color::palette_default(Some(palette)),
+                    }
+                } else {
+                    crate::screen::color::palette_cval_slice(&t.colors.palette.current, &mut palette[..]);
                 }
             }
             // The remaining keys need C-facing encoders or state (selection,
@@ -1159,11 +1211,15 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             OptionKey::RESIZE_PULL_SCROLLBACK => {
                 t.flags.resize_pull_scrollback = value.map_or(true, |v| *(v as *const bool));
             }
+            // Upstream default_options: a NULL value resets the byte limit
+            // to 10,000 and the line limit to maxInt (c/terminal.zig:2722).
             OptionKey::SCROLLBACK_MAX_BYTES => {
-                t.setScrollbackMaxBytes(value.map(|v| *(v as *const usize)));
+                let max = value.map_or(Some(10_000), |v| Some(*(v as *const usize)));
+                t.setScrollbackMaxBytes(max);
             }
             OptionKey::SCROLLBACK_MAX_LINES => {
-                t.setScrollbackMaxLines(value.map(|v| *(v as *const usize)));
+                let max = value.map_or(Some(usize::MAX), |v| Some(*(v as *const usize)));
+                t.setScrollbackMaxLines(max);
             }
             OptionKey::DEFAULT_CURSOR_STYLE => {
                 // Upstream `types.zig:66-95`: 0=bar, 1=block,
@@ -1185,16 +1241,36 @@ pub fn set(terminal: Terminal, option: OptionKey, value: Option<*const c_void>) 
             }
             OptionKey::COLOR_FOREGROUND | OptionKey::COLOR_BACKGROUND | OptionKey::COLOR_CURSOR => {
                 let rgb = value.map(|v| *(v as *const crate::screen::color::RgbC));
+                // Upstream c/terminal.zig:7862-7880 installs the client value
+                // as the DynamicRGB default; effective reads then see it even
+                // with no OSC override.
+                let word = rgb.map(|c| crate::screen::Rgb(
+                    ((c.r as u32) << 16) | ((c.g as u32) << 8) | (c.b as u32),
+                ));
                 match option {
-                    OptionKey::COLOR_FOREGROUND => (*wrapper_ptr).color_foreground = rgb,
-                    OptionKey::COLOR_BACKGROUND => (*wrapper_ptr).color_background = rgb,
-                    _ => (*wrapper_ptr).color_cursor = rgb,
+                    OptionKey::COLOR_FOREGROUND => {
+                        (*wrapper_ptr).color_foreground = rgb;
+                        t.colors.foreground.default = word;
+                    }
+                    OptionKey::COLOR_BACKGROUND => {
+                        (*wrapper_ptr).color_background = rgb;
+                        t.colors.background.default = word;
+                    }
+                    _ => {
+                        (*wrapper_ptr).color_cursor = rgb;
+                        t.colors.cursor.default = word;
+                    }
                 }
                 t.flags.dirty.palette = true;
             }
             OptionKey::COLOR_PALETTE => {
-                (*wrapper_ptr).color_palette =
-                    value.map(|v| *(v as *const crate::screen::color::PaletteC));
+                let palette = value.map(|v| *(v as *const crate::screen::color::PaletteC));
+                if let Some(c) = palette {
+                    t.colors.palette.change_default(crate::screen::color::palette_zval(&c));
+                } else {
+                    t.colors.palette.reset_default();
+                }
+                (*wrapper_ptr).color_palette = palette;
                 t.flags.dirty.palette = true;
             }
             OptionKey::CONTINUATION_MAX_BYTES => {
@@ -2761,6 +2837,157 @@ mod tests {
         assert_eq!(Result::success, set(t, OptionKey::TITLE_REPORT, None));
         vt_write(t, Some(b"\x1B[21t"));
         assert!(cap_bytes().is_empty());
+        free(t);
+    }
+    // ---- W6 wave-2: 1:1 upstream c/terminal.zig get/set blocks ----
+
+    #[test] // upstream test: "get kitty_keyboard_flags"
+    fn get_kitty_keyboard_flags() {
+        let t = live(80, 24);
+        let mut flags: u8 = 0;
+        assert_eq!(Result::success, get(t, TerminalData::KITTY_KEYBOARD_FLAGS, Some(&mut flags as *mut u8 as *mut c_void)));
+        assert_eq!(0, flags);
+        vt_write(t, Some(b"\x1b[>3u"));
+        assert_eq!(Result::success, get(t, TerminalData::KITTY_KEYBOARD_FLAGS, Some(&mut flags as *mut u8 as *mut c_void)));
+        assert_eq!(3, flags);
+        free(t);
+    }
+
+    #[test] // upstream test: "get total_rows"
+    fn get_total_rows() {
+        let t = live(80, 24);
+        let mut total: usize = 0;
+        assert_eq!(Result::success, get(t, TerminalData::TOTAL_ROWS, Some(&mut total as *mut usize as *mut c_void)));
+        assert!(total >= 24);
+        free(t);
+    }
+
+    #[test] // upstream test: "get configured scrollback limits"
+    fn get_configured_scrollback_limits() {
+        let t = live(80, 3);
+        let mut value: usize = 0;
+        assert_eq!(Result::success, get(t, TerminalData::SCROLLBACK_MAX_BYTES, Some(&mut value as *mut usize as *mut c_void)));
+        assert_eq!(10_000, value);
+        assert_eq!(Result::no_value, get(t, TerminalData::SCROLLBACK_MAX_LINES, Some(&mut value as *mut usize as *mut c_void)));
+        free(t);
+    }
+
+    #[test] // upstream test: "set scrollback limits"
+    fn set_scrollback_limits() {
+        let t = live(80, 3);
+        let max_bytes: usize = 0;
+        assert_eq!(Result::success, set(t, OptionKey::SCROLLBACK_MAX_BYTES, Some(&max_bytes as *const usize as *const c_void)));
+        assert_eq!(Some(0), TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().pages.opts.max_size);
+        assert!(TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().no_scrollback());
+        assert_eq!(Result::success, set(t, OptionKey::SCROLLBACK_MAX_BYTES, None));
+        assert_eq!(Some(10_000), TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().pages.opts.max_size);
+        assert!(!TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().no_scrollback());
+        let unlimited = usize::MAX;
+        assert_eq!(Result::success, set(t, OptionKey::SCROLLBACK_MAX_BYTES, Some(&unlimited as *const usize as *const c_void)));
+        assert_eq!(Some(usize::MAX), TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().pages.opts.max_size);
+        let max_lines: usize = 12;
+        assert_eq!(Result::success, set(t, OptionKey::SCROLLBACK_MAX_LINES, Some(&max_lines as *const usize as *const c_void)));
+        assert_eq!(Some(12), TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().pages.opts.max_lines);
+        assert_eq!(Result::success, set(t, OptionKey::SCROLLBACK_MAX_LINES, None));
+        assert_eq!(Some(usize::MAX), TerminalWrapper::from_ptr(t).unwrap().terminal.screens.activeScreen().unwrap().pages.opts.max_lines);
+        free(t);
+    }
+
+    #[test] // upstream test: "get_multi error sets out_written"
+    fn get_multi_error_sets_out_written() {
+        let t = live(80, 24);
+        let mut cols: u16 = 0;
+        let mut written: usize = 99;
+        let keys = [TerminalData::COLS, TerminalData::INVALID];
+        let ptr = &mut cols as *mut u16 as *mut c_void;
+        let mut values = [ptr, ptr];
+        assert_eq!(Result::invalid_value, get_multi(t, keys.len(), Some(&keys[..]), Some(&mut values[..]), Some(&mut written)));
+        assert_eq!(1, written);
+        assert_eq!(80, cols);
+        free(t);
+    }
+
+    #[test] // upstream test: "get title set via vt_write"
+    fn get_title_set_via_vt_write() {
+        let t = live(80, 24);
+        vt_write(t, Some(b"\x1b]2;VT Title\x1b\\"));
+        let mut title = CSlice::empty();
+        assert_eq!(Result::success, get(t, TerminalData::TITLE, Some(&mut title as *mut CSlice as *mut c_void)));
+        assert_eq!("VT Title".as_bytes(), unsafe { title.as_bytes() });
+        free(t);
+    }
+
+    #[test] // upstream test: "get color default vs effective with override"
+    fn get_color_default_vs_effective_with_override() {
+        let t = live(80, 24);
+        let rgb_default = |r, g, b| crate::screen::color::RgbC { r, g, b };
+        let fg = rgb_default(0xAA, 0xBB, 0xCC);
+        let bg = rgb_default(0x11, 0x22, 0x33);
+        let cur = rgb_default(0xFF, 0x00, 0x88);
+        assert_eq!(Result::success, set(t, OptionKey::COLOR_FOREGROUND, Some(&fg as *const crate::screen::color::RgbC as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::COLOR_BACKGROUND, Some(&bg as *const crate::screen::color::RgbC as *const c_void)));
+        assert_eq!(Result::success, set(t, OptionKey::COLOR_CURSOR, Some(&cur as *const crate::screen::color::RgbC as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            let rgb = crate::screen::Rgb(0);
+            w.terminal.colors.foreground.r#override = Some(rgb);
+            w.terminal.colors.background.r#override = Some(rgb);
+            w.terminal.colors.cursor.r#override = Some(rgb);
+        }
+        let mut got = rgb_default(1, 2, 3);
+        for key in [TerminalData::COLOR_FOREGROUND, TerminalData::COLOR_BACKGROUND, TerminalData::COLOR_CURSOR] {
+            assert_eq!(Result::success, get(t, key, Some(&mut got as *mut crate::screen::color::RgbC as *mut c_void)));
+            assert_eq!(rgb_default(0, 0, 0), got);
+        }
+        for (key, expected) in [
+            (TerminalData::COLOR_FOREGROUND_DEFAULT, fg),
+            (TerminalData::COLOR_BACKGROUND_DEFAULT, bg),
+            (TerminalData::COLOR_CURSOR_DEFAULT, cur),
+        ] {
+            assert_eq!(Result::success, get(t, key, Some(&mut got as *mut crate::screen::color::RgbC as *mut c_void)));
+            assert_eq!(expected, got);
+        }
+        free(t);
+    }
+
+    #[test] // upstream test: "get color_palette_default vs current"
+    fn get_color_palette_default_vs_current() {
+        let t = live(80, 24);
+        let mut custom = crate::screen::color::palette_cval(&crate::screen::color::DEFAULT);
+        custom[0] = crate::screen::color::RgbC { r: 0x12, g: 0x34, b: 0x56 };
+        assert_eq!(Result::success, set(t, OptionKey::COLOR_PALETTE, Some(&custom as *const crate::screen::color::PaletteC as *const c_void)));
+        {
+            let w = TerminalWrapper::from_ptr(t).unwrap();
+            w.terminal.colors.palette.set(0, crate::screen::color::Rgb { r: 0xFF, g: 0xFF, b: 0xFF });
+        }
+        let mut palette = [[crate::screen::color::RgbC { r: 0, g: 0, b: 0 }; 256]; 1];
+        assert_eq!(Result::success, get(t, TerminalData::COLOR_PALETTE, Some(palette[0].as_mut_ptr() as *mut c_void)));
+        assert_eq!(crate::screen::color::RgbC { r: 0xFF, g: 0xFF, b: 0xFF }, palette[0][0]);
+        assert_eq!(Result::success, get(t, TerminalData::COLOR_PALETTE_DEFAULT, Some(palette[0].as_mut_ptr() as *mut c_void)));
+        assert_eq!(custom[0], palette[0][0]);
+        free(t);
+    }
+
+    #[test] // upstream test: "resize zero cols"
+    fn resize_zero_cols() {
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, resize(t, 0, 40, 9, 18));
+        free(t);
+    }
+
+    #[test] // upstream test: "resize zero rows"
+    fn resize_zero_rows() {
+        let t = live(80, 24);
+        assert_eq!(Result::invalid_value, resize(t, 100, 0, 9, 18));
+        free(t);
+    }
+    #[test] // upstream test: "pwd_changed without callback is silent"
+    fn pwd_changed_without_callback_is_silent() {
+        let t = live(80, 24);
+        let seq = b"\x1b]7;file:///tmp\x1b\\";
+        vt_write(t, Some(seq));
+        let pwd = TerminalWrapper::from_ptr(t).unwrap().terminal.getPwd().unwrap();
+        assert_eq!(b"file:///tmp".as_slice(), pwd);
         free(t);
     }
 

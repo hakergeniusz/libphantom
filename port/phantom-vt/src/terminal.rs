@@ -38,6 +38,10 @@ pub mod decrqss;
 #[cfg(test)]
 mod charset_state_tests;
 
+// W6 wave-2: 1:1 IL/DL and modal-screen blocks (Terminal.zig).
+#[cfg(test)]
+mod cursor_grid_tests;
+
 /// Upstream `Terminal.zig:46` tabstop interval.
 const TABSTOP_INTERVAL: usize = 8;
 

@@ -27,6 +27,20 @@ use crate::unicode::props::GraphemeBreakNoControl;
 /// Upstream `Row.wrap_continuation` bit 33 (page.zig row layout).
 const ROW_WRAP_CONTINUATION_BIT: u64 = 1 << 33;
 
+/// Upstream Screen.cursorCopy payload for modal screen switches.
+#[derive(Clone, Copy)]
+struct FcCursorSnapshot {
+    x: crate::page::CellCountInt,
+    y: u32,
+    style: crate::screen::CursorStyle,
+    pen: crate::screen::style::Style,
+    protected: bool,
+    pending_wrap: bool,
+    hyperlink_id: u32,
+    semantic_content: crate::screen::body::SemanticContent,
+    semantic_content_clear_eol: bool,
+}
+
 #[inline]
 fn ensure_grid(page: &mut crate::page::Page) {
     let need = page.size.rows as usize * page.size.cols as usize;
@@ -72,6 +86,24 @@ fn clear_span(page: &mut crate::page::Page, y: usize, start: usize, end: usize) 
 fn mark_row_written(page: &mut crate::page::Page, y: usize) {
     if let Some(row) = page.rows.get_mut(y) {
         row.setDirty();
+    }
+}
+
+/// Upstream rowClearWrap / rowClearWrapContinuation (Terminal.zig).
+fn fc_clear_row_wrap(t: &mut Terminal, y: usize, continuation: bool) {
+    let Some(page) = t
+        .screens
+        .activeScreenMut()
+        .and_then(|s| s.pages.pages.last_mut())
+    else {
+        return;
+    };
+    if let Some(row) = page.rows.get_mut(y) {
+        if continuation {
+            row.0 &= !ROW_WRAP_CONTINUATION_BIT;
+        } else {
+            row.setWrap(false);
+        }
     }
 }
 
@@ -1182,47 +1214,89 @@ impl Terminal {
     // ---- line editing ------------------------------------------------------
 
     pub(crate) fn fc_insert_lines(&mut self, count: usize) {
-        if let Some(s) = self.screens.activeScreenMut() {
-            s.cursor.pending_wrap = false;
-        }
+        // Upstream Terminal.insertLines (Terminal.zig:3736-3770): a zero count
+        // or a cursor outside the scrolling region (either axis) is a no-op;
+        // only the successful path clears pending wrap and returns the cursor
+        // to the left margin of the row it started on.
+        if count == 0 { return; }
         let top = self.scrolling_region.top;
         let bottom = self.scrolling_region.bottom;
         let left = self.scrolling_region.left;
         let right = self.scrolling_region.right;
-        if count == 0 || top > bottom {
-            return;
-        }
-        let y = y_of(self);
-        if y < top || y > bottom {
-            return;
-        }
-        // Upstream Terminal.insertLines (Terminal.zig:3748).
+        if top > bottom { return; }
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, y_of(self)),
+            None => return,
+        };
+        if y < top || y > bottom || x < left || x > right { return; }
         if let Some(s) = self.screens.activeScreenMut() {
             s.mark_kitty_dirty();
         }
         self.fc_scroll_region_down(y, bottom, left, right, count);
+        // Terminal.zig:3862-3876: rows that moved together keep their soft
+        // wraps; only the broken neighbours are cleared.
+        let cols = self.cols as usize;
+        if left == 0 && right + 1 == cols {
+            let rem = bottom - y + 1;
+            let adjusted = count.min(rem);
+            if y > 0 { fc_clear_row_wrap(self, y - 1, false); }
+            if adjusted < rem { fc_clear_row_wrap(self, y + adjusted, true); }
+            fc_clear_row_wrap(self, bottom, false);
+            if bottom + 1 < self.rows as usize { fc_clear_row_wrap(self, bottom + 1, true); }
+        }
+        // Terminal.zig:3882/4062: every processed row (cursor row through
+        // the bottom of the region) is marked dirty, including the rows
+        // edited by a partial-width scroll.
+        for row in y..=bottom {
+            mark_terminal_row(self, row);
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursorAbsolute(
+                left as crate::page::CellCountInt,
+                y as crate::page::CellCountInt,
+            );
+            s.cursor.pending_wrap = false;
+        }
     }
 
     pub(crate) fn fc_delete_lines(&mut self, count: usize) {
-        if let Some(s) = self.screens.activeScreenMut() {
-            s.cursor.pending_wrap = false;
-        }
+        // Upstream Terminal.deleteLines (Terminal.zig:3922-3956): same
+        // guards and the same end-of-operation cursorAbsolute as IL.
+        if count == 0 { return; }
         let top = self.scrolling_region.top;
         let bottom = self.scrolling_region.bottom;
         let left = self.scrolling_region.left;
         let right = self.scrolling_region.right;
-        if count == 0 || top > bottom {
-            return;
-        }
-        let y = y_of(self);
-        if y < top || y > bottom {
-            return;
-        }
-        // Upstream Terminal.deleteLines (Terminal.zig:3934).
+        if top > bottom { return; }
+        let (x, y) = match self.screens.activeScreen() {
+            Some(s) => (s.cursor.x as usize, y_of(self)),
+            None => return,
+        };
+        if y < top || y > bottom || x < left || x > right { return; }
         if let Some(s) = self.screens.activeScreenMut() {
             s.mark_kitty_dirty();
         }
         self.fc_scroll_region_up(y, bottom, left, right, count, false);
+        // Terminal.zig:4057-4084: same neighbour-only wrap clearing as IL.
+        let cols = self.cols as usize;
+        if left == 0 && right + 1 == cols {
+            let rem = bottom - y + 1;
+            let adjusted = count.min(rem);
+            if y > 0 { fc_clear_row_wrap(self, y - 1, false); }
+            fc_clear_row_wrap(self, y, true);
+            if adjusted < rem { fc_clear_row_wrap(self, bottom - adjusted, false); }
+            if bottom + 1 < self.rows as usize { fc_clear_row_wrap(self, bottom + 1, true); }
+        }
+        for row in y..=bottom {
+            mark_terminal_row(self, row);
+        }
+        if let Some(s) = self.screens.activeScreenMut() {
+            s.cursorAbsolute(
+                left as crate::page::CellCountInt,
+                y as crate::page::CellCountInt,
+            );
+            s.cursor.pending_wrap = false;
+        }
     }
 
     pub(crate) fn fc_insert_blanks(&mut self, count: usize) {
@@ -1757,36 +1831,99 @@ impl Terminal {
         Ok(self.screens.activeScreenMut())
     }
 
+    /// Upstream Screen.cursorCopy state for a modal screen switch. Only
+    /// fields carried by the Rust screen::Cursor seam are copied; the style
+    /// interner is page-local, so the pen is re-interned on the target page.
+    fn fc_cursor_snapshot(&self) -> Option<FcCursorSnapshot> {
+        let c = self.screens.activeScreen()?.cursor;
+        Some(FcCursorSnapshot {
+            x: c.x,
+            y: c.y,
+            style: c.style,
+            pen: c.pen,
+            protected: c.protected,
+            pending_wrap: c.pending_wrap,
+            hyperlink_id: c.hyperlink_id,
+            semantic_content: c.semantic_content,
+            semantic_content_clear_eol: c.semantic_content_clear_eol,
+        })
+    }
+
+    fn fc_cursor_copy(&mut self, snap: FcCursorSnapshot) {
+        let Some(s) = self.screens.activeScreenMut() else { return };
+        let cols = self.cols as usize;
+        let rows = self.rows as usize;
+        let style_id = if snap.pen.is_default() {
+            crate::screen::default_id
+        } else {
+            match s.pages.pages.last_mut() {
+                Some(page) => page.internStyle(crate::screen::Style(snap.pen.bits())),
+                None => crate::screen::default_id,
+            }
+        };
+        s.cursor.x = (snap.x as usize).min(cols.saturating_sub(1)) as crate::page::CellCountInt;
+        s.cursor.y = (snap.y as usize).min(rows.saturating_sub(1)) as u32;
+        s.cursor.style = snap.style;
+        s.cursor.pen = snap.pen;
+        s.cursor.style_id = style_id;
+        s.cursor.protected = snap.protected;
+        s.cursor.pending_wrap = snap.pending_wrap;
+        s.cursor.hyperlink_id = snap.hyperlink_id;
+        s.cursor.semantic_content = snap.semantic_content;
+        s.cursor.semantic_content_clear_eol = snap.semantic_content_clear_eol;
+    }
+
+    /// Upstream Terminal.switchScreenMode (Terminal.zig:5818-5875). The
+    /// 47/1047 modes copy the cursor when the screen actually changes; 1047
+    /// clears the alternate screen on exit; 1049 saves the primary cursor on
+    /// entry, clears the alternate screen on entry, and restores it on exit.
     pub(crate) fn fc_switch_screen_mode(
         &mut self,
         mode: SwitchScreenMode,
         enabled: bool,
     ) -> Result<(), Error> {
         use crate::stream::Mode as M;
+        let target = if enabled { ScreenKey::Alternate } else { ScreenKey::Primary };
+        let changed = self.screens.active_key != target;
+        let copy = if changed { self.fc_cursor_snapshot() } else { None };
         match mode {
             SwitchScreenMode::Mode47 => {
                 self.modes.set(M::alt_screen_legacy, enabled);
-                if enabled {
-                    self.fc_switch_screen(ScreenKey::Alternate)?;
-                } else {
-                    self.screens.switchTo(ScreenKey::Primary);
-                }
             }
             SwitchScreenMode::Mode1047 => {
                 self.modes.set(M::alt_screen, enabled);
-                if enabled {
-                    self.fc_switch_screen(ScreenKey::Alternate)?;
-                } else {
-                    self.screens.switchTo(ScreenKey::Primary);
+                if !enabled && self.screens.active_key == ScreenKey::Alternate {
+                    self.eraseDisplay(crate::stream::csi::EraseDisplay::Complete, false);
                 }
             }
             SwitchScreenMode::Mode1049 => {
-                self.modes
-                    .set(M::alt_screen_save_cursor_clear_enter, enabled);
+                self.modes.set(M::alt_screen_save_cursor_clear_enter, enabled);
+                // Upstream saves unconditionally on entry, even if already on
+                // the alternate screen.
                 if enabled {
-                    self.fc_switch_screen(ScreenKey::Alternate)?;
+                    self.saveCursor();
+                }
+            }
+        }
+        if enabled {
+            self.fc_switch_screen(target)?;
+        } else {
+            self.screens.switchTo(target);
+        }
+        match mode {
+            SwitchScreenMode::Mode47 | SwitchScreenMode::Mode1047 => {
+                if let Some(snap) = copy {
+                    self.fc_cursor_copy(snap);
+                }
+            }
+            SwitchScreenMode::Mode1049 => {
+                if enabled {
+                    self.eraseDisplay(crate::stream::csi::EraseDisplay::Complete, false);
+                    if let Some(snap) = copy {
+                        self.fc_cursor_copy(snap);
+                    }
                 } else {
-                    self.screens.switchTo(ScreenKey::Primary);
+                    self.restoreCursor();
                 }
             }
         }

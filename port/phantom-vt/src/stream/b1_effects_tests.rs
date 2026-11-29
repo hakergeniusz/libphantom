@@ -1081,3 +1081,91 @@ fn osc8_hyperlink_applies_to_printed_cells() {
     }
     assert_eq!(0, p.cells[6].hyperlinkId());
 }
+
+
+// ---- W6 wave-2: resize side-effect blocks (stream_terminal.zig) ------------
+
+// upstream test: "resize reports mode 2048 geometry" (stream_terminal.zig:2651)
+#[test]
+fn resize_reports_mode_2048_geometry() {
+    reset();
+    let mut t = terminal(80, 24);
+    let mut h = TerminalHandler::init(&mut t);
+    h.effects.write_pty = Some(write_pty_last);
+    let mut s = Stream::init(h);
+    s.handler.terminal.modes.set(Mode::in_band_size_reports, true);
+    s.handler
+        .resize(crate::terminal::Resize {
+            cols: 100,
+            rows: 40,
+            cell_size_px: Some(crate::terminal::CellSizePx { width: 9, height: 18 }),
+        })
+        .unwrap();
+    assert_eq!("\x1B[48;40;100;720;900t", last_written_string());
+}
+
+// upstream test: "resize suppresses mode 2048 reports" (2684)
+#[test]
+fn resize_suppresses_mode_2048_reports() {
+    reset();
+    let mut t = terminal(80, 24);
+    let mut h = TerminalHandler::init(&mut t);
+    h.effects.write_pty = Some(write_pty_last);
+    let mut s = Stream::init(h);
+    s.handler
+        .resize(crate::terminal::Resize {
+            cols: 80,
+            rows: 24,
+            cell_size_px: Some(crate::terminal::CellSizePx { width: 9, height: 18 }),
+        })
+        .unwrap();
+    assert_eq!(0, calls());
+    s.handler.terminal.modes.set(Mode::in_band_size_reports, true);
+    s.handler
+        .resize(crate::terminal::Resize { cols: 80, rows: 24, cell_size_px: None })
+        .unwrap();
+    assert_eq!(0, calls());
+    let mut t2 = terminal(80, 24);
+    let mut h2 = TerminalHandler::init(&mut t2);
+    h2.terminal.modes.set(Mode::in_band_size_reports, true);
+    let mut s2 = Stream::init(h2);
+    s2.handler
+        .resize(crate::terminal::Resize {
+            cols: 80,
+            rows: 24,
+            cell_size_px: Some(crate::terminal::CellSizePx { width: 9, height: 18 }),
+        })
+        .unwrap();
+    assert_eq!(0, calls());
+}
+
+// upstream test: "resize effects do not change canonical terminal state" (2771)
+#[test]
+fn resize_effects_do_not_change_canonical_terminal_state() {
+    reset();
+    let mut authoritative = terminal(10, 5);
+    let mut readonly = terminal(10, 5);
+    let mut h = TerminalHandler::init(&mut authoritative);
+    h.effects.write_pty = Some(write_pty);
+    let mut a = Stream::init(h);
+    let mut b = Stream::init(TerminalHandler::init(&mut readonly));
+    a.handler.terminal.modes.set(Mode::in_band_size_reports, true);
+    b.handler.terminal.modes.set(Mode::in_band_size_reports, true);
+    let value = crate::terminal::Resize {
+        cols: 20,
+        rows: 10,
+        cell_size_px: Some(crate::terminal::CellSizePx { width: 9, height: 18 }),
+    };
+    a.handler.resize(value).unwrap();
+    b.handler.resize(value).unwrap();
+    let (a, b) = (&a.handler.terminal, &b.handler.terminal);
+    assert_eq!(a.cols, b.cols);
+    assert_eq!(a.rows, b.rows);
+    assert_eq!(a.width_px, b.width_px);
+    assert_eq!(a.height_px, b.height_px);
+    assert_eq!(a.modes.values, b.modes.values);
+    assert_eq!(a.scrolling_region.top, b.scrolling_region.top);
+    assert_eq!(a.scrolling_region.bottom, b.scrolling_region.bottom);
+    assert_eq!(a.scrolling_region.left, b.scrolling_region.left);
+    assert_eq!(a.scrolling_region.right, b.scrolling_region.right);
+}

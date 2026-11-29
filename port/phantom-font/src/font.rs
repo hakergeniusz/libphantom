@@ -32,6 +32,7 @@ pub mod glyf_rasterize;
 pub mod shared_grid;
 pub mod shared_grid_set;
 pub mod nerd_font_attributes;
+pub mod nerd_font_tables;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]

@@ -683,14 +683,21 @@ mod tests {
         assert_eq!("arg with spaces", result[1]);
     }
 
-    // upstream test: "init frees the env when it fails" (:2311)
+    // upstream test: "init frees the env when it fails" (Exec.zig:2311).
+    // The fail_index loop mirrors std.testing.checkAllAllocationFailures;
+    // every logical allocation (env keys, env values and argv strings) is
+    // tracked so a failed init must free everything it owns.
     #[test]
     fn init_frees_the_env_when_it_fails() {
         fn init_with_env(alloc: &mut FailingAllocator) -> Result<(), Error> {
-            let mut env: HashMap<String, TrackedString> = HashMap::new();
+            let mut env: Vec<(TrackedString, TrackedString)> = Vec::new();
             {
-                env.insert("HOME".into(), alloc.alloc_string("/home/ghostty")?);
-                env.insert("SHELL".into(), alloc.alloc_string("/bin/sh")?);
+                let key = alloc.alloc_string("HOME")?;
+                let value = alloc.alloc_string("/home/ghostty")?;
+                env.push((key, value));
+                let key = alloc.alloc_string("SHELL")?;
+                let value = alloc.alloc_string("/bin/sh")?;
+                env.push((key, value));
             }
             // init takes ownership of env (failing to allocate here must still
             // free every string it owns).
@@ -701,7 +708,7 @@ mod tests {
 
         fn init_owned_env(
             alloc: &mut FailingAllocator,
-            env: HashMap<String, TrackedString>,
+            env: Vec<(TrackedString, TrackedString)>,
         ) -> Result<Exec, Error> {
             let mut args = Vec::new();
             for arg in ["/bin/sh", "-c", "sh"] {
@@ -711,7 +718,7 @@ mod tests {
                 cwd: None,
                 env: Some(
                     env.into_iter()
-                        .map(|(k, mut v)| (k, std::mem::take(&mut v.value)))
+                        .map(|(mut k, mut v)| (std::mem::take(&mut k.value), std::mem::take(&mut v.value)))
                         .collect(),
                 ),
                 args: args
