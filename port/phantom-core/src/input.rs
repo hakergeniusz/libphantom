@@ -18,6 +18,7 @@
 
 pub mod binding;
 pub mod binding_set;
+pub mod command_table;
 pub mod config;
 pub mod function_keys;
 pub mod key;

@@ -19,6 +19,30 @@ pub mod limits;
 pub mod pool;
 
 pub const grapheme_max_len: usize = 64;
+/// Upstream `page.zig:90` (`grapheme_chunk_len = 4`, chunk = 4 * sizeOf(u21)).
+pub const grapheme_chunk_len: usize = 4;
+const GRAPHEME_CHUNK_BYTES: usize = 16;
+const STRING_CHUNK_BYTES: usize = 32;
+const HYPERLINK_SET_ITEM_BYTES: usize = 48;
+const REF_SET_LOAD_FACTOR: f64 = 0.8125;
+
+/// Upstream `RefCountedSet.capacityForCount` (ref_counted_set.zig:84), shared
+/// by `StyleSet` and `hyperlink.Set` (page.zig:780, 844).
+pub fn ref_set_capacity_for_count(n: usize) -> usize {
+    if (n == 0) { return 0; }
+    ((n + 1) as f64 / REF_SET_LOAD_FACTOR).ceil() as usize
+}
+
+/// Upstream `BitmapAllocator.bytesRequired` (bitmap_allocator.zig:83).
+pub fn bytes_required(n: usize, chunk: usize) -> usize {
+    (n + chunk - 1) / chunk * chunk
+}
+
+/// Upstream `Page.hyperlinkBytesForCount` (page.zig:843).
+pub fn hyperlink_bytes_for_count(unique: usize) -> usize {
+    ref_set_capacity_for_count(unique) * HYPERLINK_SET_ITEM_BYTES
+}
+
 pub const max_page_size: u32 = u32::MAX;
 pub type CellCountInt = u16;
 pub type StyleCountInt = CellCountInt;
@@ -328,6 +352,10 @@ pub enum IntegrityError {
     InvalidCapacity,
     InvalidPin,
     InvalidData,
+    /// Upstream `Page.IntegrityError.UnmarkedGraphemeRow` (page.zig:4597).
+    UnmarkedGraphemeRow,
+    /// Upstream `Page.IntegrityError.UnmarkedStyleRow` (page.zig:390).
+    UnmarkedStyleRow,
     InvalidUsage,
     InvalidChecksum,
     InvalidCount,
@@ -387,12 +415,24 @@ impl Page {
         }
         let cols = self.size.cols as usize;
         for y in 0..self.size.rows as usize {
-            if !self.rows[y].blank() { continue; }
             let base = y * cols;
+            let mut has_grapheme = false;
+            let mut has_style = false;
             for x in 0..cols {
-                if self.cells[base + x].0 != 0 {
+                let cell = self.cells[base + x];
+                if cell.hasGrapheme() { has_grapheme = true; }
+                if cell.styleId() != crate::screen::default_id { has_style = true; }
+                if self.rows[y].blank() && cell.0 != 0 {
                     return Err(IntegrityError::BlankRowHasContent);
                 }
+            }
+            // Upstream `Page.IntegrityError.UnmarkedGraphemeRow`.
+            if has_grapheme && self.rows[y].0 & (1 << 34) == 0 {
+                return Err(IntegrityError::UnmarkedGraphemeRow);
+            }
+            // Upstream `Page.IntegrityError.UnmarkedStyleRow`.
+            if has_style && !self.rows[y].styled() {
+                return Err(IntegrityError::UnmarkedStyleRow);
             }
         }
         Ok(())
@@ -431,15 +471,28 @@ impl Page {
     /// destination first, transfer row metadata and zero the source.
     pub fn moveCells(&mut self, src_y: usize, src_left: usize, dst_y: usize, dst_left: usize, len: usize) {
         let cols = self.size.cols as usize;
+        // `clearCells` rewrites row metadata, so capture the destination's
+        // semantic prompt first (upstream reads it from the untouched row).
+        let dst_prompt_before = self.rows[dst_y].semanticPrompt();
+        // Capture grapheme runs before the source cells are zeroed; the map
+        // keys are stable cell indices (upstream uses raw cell pointers).
+        let mut moved_graphemes = Vec::new();
+        for (i, x) in (src_left..src_left + len).enumerate() {
+            if let Some(cps) = self.lookupGraphemeAt(src_y, x).map(|v| v.to_vec()) {
+                moved_graphemes.push((dst_left + i, cps));
+            }
+        }
         let mut src_cells = Vec::with_capacity(len);
         for x in src_left..src_left + len {
             src_cells.push(self.cells[src_y * cols + x]);
         }
         self.clearCells(dst_y, dst_left, dst_left + len);
+        // Upstream `SemanticPrompt.combine` (page.zig:2393): prompt wins over
+        // continuation; a plain bitwise OR would produce the invalid value 3.
         let combined = if len == cols {
             self.rows[src_y].semanticPrompt()
         } else {
-            self.rows[dst_y].semanticPrompt() | self.rows[src_y].semanticPrompt()
+            combine_semantic_prompt(dst_prompt_before, self.rows[src_y].semanticPrompt())
         };
         self.rows[dst_y].setSemanticPrompt(combined);
         self.rows[dst_y].0 &= !(ROW_BLANK_BIT | ROW_KITTY_BIT);
@@ -457,6 +510,16 @@ impl Page {
                 styled = true;
                 break;
             }
+        }
+        for x in src_left..src_left + len {
+            let old_key = self.cellIndex(src_y, x);
+            self.grapheme_map.entries.retain(|(k, _)| *k != old_key);
+            self.hyperlink_map.entries.retain(|(k, _)| *k != old_key);
+        }
+        for (x, cps) in moved_graphemes {
+            let new_key = self.cellIndex(dst_y, x);
+            self.grapheme_map.entries.retain(|(k, _)| *k != new_key);
+            self.grapheme_map.entries.push((new_key, cps));
         }
         if styled { self.rows[dst_y].0 |= ROW_STYLED_BIT; }
         if len == cols {
@@ -548,13 +611,22 @@ impl Page {
         // Upstream derives the grapheme-map key from the cell's address in the
         // page's cell array. Do the same with a stable index (D2).
         let key = self.cell_key(cell);
+        self.appendGraphemeKey(key, row, cell, cp)
+    }
+
+    /// Index-backed form of `appendGrapheme`, shared by the pointer and index
+    /// front doors (T-0193 W6; no signature outside `page.rs` changed).
+    fn appendGraphemeKey(&mut self, key: usize, row: &mut Row, cell: &mut Cell, cp: u32) -> Result<(), GraphemeError> {
         if let Some((_, cps)) = self.grapheme_map.entries.iter_mut().find(|(k, _)| *k == key) {
+            // Upstream ignores suffix codepoints past `grapheme_max_len`.
+            if cps.len() >= grapheme_max_len { return Ok(()); }
             cps.push(cp);
         } else {
             self.grapheme_map.entries.push((key, vec![cp]));
         }
         self.grapheme_alloc.bytes.extend_from_slice(&cp.to_le_bytes());
-        cell.setGrapheme(cp);
+        // Upstream only flips the content tag; the base codepoint stays put.
+        cell.0 = cell::Cell(cell.0).withContentTag(cell::ContentTag::CodepointGrapheme).0;
         row.0 |= 1 << 34; // upstream `Row.grapheme`
         Ok(())
     }
@@ -1096,6 +1168,363 @@ impl PageList {
     }
 }
 
+/// Upstream `Page.Usage.Amount` (page.zig usage accounting).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Amount {
+    pub used: usize,
+    pub capacity: usize,
+}
+
+/// Upstream `Page.Usage` (the five metadata dimensions). The older `Usage`
+/// struct above stays for the `memoryUsage` seam; this is additive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsageDetail {
+    pub styles: Amount,
+    pub grapheme_bytes: Amount,
+    pub string_bytes: Amount,
+    pub hyperlink_set: Amount,
+    pub hyperlink_map: Amount,
+}
+
+/// Upstream `PageList.scaleUsage` (PageList.zig:4738).
+pub fn scale_usage(usage: UsageDetail, from_rows: usize, to_rows: usize) -> UsageDetail {
+    if (from_rows == 0) { return usage; }
+    fn scale(amount: Amount, from_rows: usize, to_rows: usize) -> Amount {
+        let scaled = (amount.used as u64) * to_rows as u64 / from_rows as u64;
+        Amount { used: scaled.min(amount.capacity as u64) as usize, capacity: amount.capacity }
+    }
+    UsageDetail {
+        styles: scale(usage.styles, from_rows, to_rows),
+        grapheme_bytes: scale(usage.grapheme_bytes, from_rows, to_rows),
+        string_bytes: scale(usage.string_bytes, from_rows, to_rows),
+        hyperlink_set: scale(usage.hyperlink_set, from_rows, to_rows),
+        hyperlink_map: scale(usage.hyperlink_map, from_rows, to_rows),
+    }
+}
+
+// ---- T-0193 W6: resident-page metadata/grapheme/clone bodies ----
+// Translation of `upstream/src/terminal/page.zig` @ c4b980b. All additions are
+// additive methods; no existing public signature changed. Stable cell indices
+// replace upstream's page-relative raw pointers (D2).
+
+/// Upstream `CloneFromError`, flattened to one infallible Rust error because
+/// the owned model uses `Vec` storage (D2: Rust allocation aborts on OOM).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloneError {
+    OutOfMemory,
+}
+
+/// Upstream `Row.SemanticPrompt.combine` (page.zig:2393): prompt wins over
+/// prompt_continuation, which wins over none.
+pub fn combine_semantic_prompt(a: u8, b: u8) -> u8 {
+    if a == 1 || b == 1 { 1 } else if a == 2 || b == 2 { 2 } else { 0 }
+}
+
+impl Page {
+    /// Stable index of a cell inside this page (upstream `getOffset`).
+    pub fn cellIndex(&self, y: usize, x: usize) -> usize {
+        y * self.size.cols as usize + x
+    }
+
+    /// Upstream `Page.lookupGrapheme` (page.zig:1745).
+    pub fn lookupGrapheme(&self, cell: &Cell) -> Option<&[u32]> {
+        let key = self.cell_key(cell);
+        self.grapheme_map.entries.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice())
+    }
+    /// Index-based form of `lookupGrapheme` for cells copied out of the page.
+    pub fn lookupGraphemeAt(&self, y: usize, x: usize) -> Option<&[u32]> {
+        let key = self.cellIndex(y, x);
+        self.grapheme_map.entries.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_slice())
+    }
+    /// Upstream `Page.graphemeCount`.
+    pub fn graphemeCount(&self) -> usize {
+        self.grapheme_map.entries.len()
+    }
+
+    /// Upstream `Page.setGraphemes` (page.zig:1660): cap at
+    /// `grapheme_max_len`, flip the cell's content tag and the row flag.
+    fn setGraphemesKey(&mut self, key: usize, row: &mut Row, cell: &mut Cell, cps: &[u32]) -> Result<(), GraphemeError> {
+        if let Some(i) = self.grapheme_map.entries.iter().position(|(k, _)| *k == key) {
+            self.grapheme_map.entries.remove(i);
+        }
+        let stored = &cps[..cps.len().min(grapheme_max_len)];
+        self.grapheme_map.entries.push((key, stored.to_vec()));
+        for cp in stored {
+            self.grapheme_alloc.bytes.extend_from_slice(&cp.to_le_bytes());
+        }
+        cell.0 = cell::Cell(cell.0).withContentTag(cell::ContentTag::CodepointGrapheme).0;
+        row.0 |= 1 << 34;
+        Ok(())
+    }
+
+    pub fn setGraphemes(&mut self, row: &mut Row, cell: &mut Cell, cps: &[u32]) -> Result<(), GraphemeError> {
+        let key = self.cell_key(cell);
+        self.setGraphemesKey(key, row, cell, cps)
+    }
+    pub fn setGraphemesAt(&mut self, y: usize, x: usize, cps: &[u32]) -> Result<(), GraphemeError> {
+        let idx = self.cellIndex(y, x);
+        let key = idx;
+        let mut row = self.rows[y];
+        let mut cell = self.cells[idx];
+        let result = self.setGraphemesKey(key, &mut row, &mut cell, cps);
+        self.rows[y] = row;
+        self.cells[idx] = cell;
+        result
+    }
+
+    /// Index-based `appendGrapheme` (same cap rules as the pointer form).
+    pub fn appendGraphemeAt(&mut self, y: usize, x: usize, cp: u32) -> Result<(), GraphemeError> {
+        let idx = self.cellIndex(y, x);
+        let mut row = self.rows[y];
+        let mut cell = self.cells[idx];
+        let result = self.appendGraphemeKey(idx, &mut row, &mut cell, cp);
+        self.rows[y] = row;
+        self.cells[idx] = cell;
+        result
+    }
+
+    pub fn clearGraphemeAt(&mut self, y: usize, x: usize) {
+        let key = self.cellIndex(y, x);
+        if let Some(i) = self.grapheme_map.entries.iter().position(|(k, _)| *k == key) {
+            self.grapheme_map.entries.remove(i);
+        }
+        let idx = self.cellIndex(y, x);
+        self.cells[idx].0 &= !0x3u64;
+    }
+
+    /// Upstream `Page.styles.add`: intern a style, ID 0 stays the default.
+    pub fn internStyle(&mut self, style: crate::screen::Style) -> crate::screen::StyleId {
+        if let Some(i) = self.styles.items.iter().position(|s| *s == style) {
+            return (i + 1) as crate::screen::StyleId;
+        }
+        self.styles.items.push(style);
+        self.styles.items.len() as crate::screen::StyleId
+    }
+
+    /// Upstream `Page.insertHyperlink`: intern a full wire link (URI plus
+    /// optional explicit ID), reclaiming dead slots first.
+    pub fn internLink(&mut self, link: crate::screen::snapshot_hyperlink::Hyperlink) -> Result<u32, HyperlinkError> {
+        use crate::screen::snapshot_hyperlink::Id;
+        if let Some((i, existing)) = self.hyperlink_set.items.iter().enumerate().find(|(_, l)| **l == link) {
+            return Ok((i + 1) as u32);
+        }
+        if let Some((i, dead)) = self.hyperlink_set.items.iter_mut().enumerate()
+            .find(|(_, l)| matches!(l.id, Id::Implicit(0))) {
+            let id = (i + 1) as u32;
+            *dead = link;
+            if let Id::Implicit(value) = &mut dead.id {
+                if *value == 0 { *value = id; }
+            }
+            return Ok(id);
+        }
+        let id = self.hyperlink_set.items.len() as u32 + 1;
+        let mut link = link;
+        if let Id::Implicit(value) = &mut link.id {
+            if *value == 0 { *value = id; }
+        }
+        self.hyperlink_set.items.push(link);
+        Ok(id)
+    }
+
+    /// Upstream `Page.setHyperlink` (page.zig:1640).
+    pub fn setHyperlink(&mut self, row: &mut Row, cell: &mut Cell, id: u32) -> Result<(), HyperlinkError> {
+        if self.hyperlinkCount() >= self.hyperlinkCapacity() {
+            return Err(HyperlinkError::OutOfMemory);
+        }
+        cell.setHyperlinkId(id);
+        row.0 |= ROW_HYPERLINK_BIT;
+        let key = self.cell_key(cell);
+        self.hyperlink_map.entries.push((key, id as u16));
+        Ok(())
+    }
+
+    /// Upstream `Page.hyperlinkCount` (page.zig:1645).
+    pub fn hyperlinkCount(&self) -> usize {
+        let cols = self.size.cols as usize;
+        let mut n = 0;
+        for y in 0..self.size.rows as usize {
+            for x in 0..cols {
+                if self.cells[y * cols + x].hasHyperlink() { n += 1; }
+            }
+        }
+        n
+    }
+
+    /// Upstream `Page.hyperlinkCapacity` (page.zig:1650).
+    pub fn hyperlinkCapacity(&self) -> usize {
+        if self.capacity.hyperlink_cells == 0 { return 0; }
+        layout::map_layout(
+            self.capacity.hyperlink_cells as usize, 2, 2, 2, 2, 8, 80,
+        ).capacity
+    }
+
+    /// Upstream `Page.exactRowCapacity` (page.zig:744): same geometry, exact
+    /// metadata capacities for the requested row range.
+    pub fn exactRowCapacityRange(&self, y_start: usize, y_end: usize) -> Capacity {
+        assert!(y_start < y_end && y_end <= self.size.rows as usize);
+        let cols = self.size.cols as usize;
+        let mut style_ids = std::collections::HashSet::new();
+        let mut grapheme_bytes = 0usize;
+        for y in y_start..y_end {
+            for x in 0..cols {
+                let cell = self.cells[y * cols + x];
+                if cell.styleId() != crate::screen::default_id {
+                    style_ids.insert(cell.styleId());
+                }
+                if cell.hasGrapheme() {
+                    if let Some(cps) = self.lookupGraphemeAt(y, x) {
+                        grapheme_bytes += bytes_required(cps.len() * 4, GRAPHEME_CHUNK_BYTES);
+                    }
+                }
+            }
+        }
+        let styles = ref_set_capacity_for_count(style_ids.len());
+        let mut link_ids = std::collections::HashSet::new();
+        let mut link_cells = 0usize;
+        let mut string_bytes = 0usize;
+        for y in y_start..y_end {
+            for x in 0..cols {
+                let cell = self.cells[y * cols + x];
+                if !cell.hasHyperlink() { continue; }
+                link_cells += 1;
+                let id = cell.hyperlinkId();
+                if link_ids.insert(id) {
+                    if let Some(link) = self.hyperlink_set.items.get(id as usize - 1) {
+                        string_bytes += bytes_required(link.uri.len(), STRING_CHUNK_BYTES);
+                        if let crate::screen::snapshot_hyperlink::Id::Explicit(explicit) = &link.id {
+                            string_bytes += bytes_required(explicit.len(), STRING_CHUNK_BYTES);
+                        }
+                    }
+                }
+            }
+        }
+        Capacity {
+            cols: self.size.cols,
+            rows: (y_end - y_start) as CellCountInt,
+            styles: styles.min(CellCountInt::MAX as usize) as CellCountInt,
+            hyperlink_bytes: hyperlink_bytes_for_count(link_ids.len()).min(CellCountInt::MAX as usize) as CellCountInt,
+            hyperlink_cells: link_cells.min(CellCountInt::MAX as usize) as CellCountInt,
+            grapheme_bytes: grapheme_bytes.min(u32::MAX as usize) as u32,
+            string_bytes: string_bytes.min(u32::MAX as usize) as u32,
+        }
+    }
+
+    /// Upstream `Page.clone` (page.zig:690): stable indices make the derived
+    /// `Clone` re-key-safe, so this is just a named translation of that call.
+    pub fn clonePage(&self) -> Page {
+        self.clone()
+    }
+
+    /// Upstream `Page.cloneFrom` (page.zig:852).
+    pub fn cloneFrom(&mut self, src: &Page, y_start: usize, y_end: usize) -> Result<(), CloneError> {
+        assert!(y_end <= src.size.rows as usize);
+        assert!(y_end - y_start <= self.size.rows as usize);
+        for y in y_start..y_end {
+            self.cloneRowFrom(src, y - y_start, y)?;
+        }
+        Ok(())
+    }
+
+    /// Upstream `Page.cloneRowFrom` (page.zig:894).
+    pub fn cloneRowFrom(&mut self, src: &Page, dst_y: usize, src_y: usize) -> Result<(), CloneError> {
+        self.clonePartialRowFrom(src, dst_y, src_y, 0, self.size.cols as usize)
+    }
+
+    /// Upstream `Page.clonePartialRowFrom` (page.zig:914), translated with
+    /// cell indices in place of raw pointers (D2).
+    pub fn clonePartialRowFrom(&mut self, src: &Page, dst_y: usize, src_y: usize, x_start: usize, x_end_req: usize) -> Result<(), CloneError> {
+        let cols = self.size.cols as usize;
+        let src_cols = src.size.cols as usize;
+        let x_end = x_end_req.min(cols.min(src_cols));
+        assert!(x_start <= x_end);
+
+        // Drop stale managed-memory entries for the destination range before
+        // overwriting (upstream `clearCells` frees the grapheme/hyperlink maps).
+        for x in x_start..x_end {
+            let idx = self.cellIndex(dst_y, x);
+            self.grapheme_map.entries.retain(|(k, _)| *k != idx);
+            self.hyperlink_map.entries.retain(|(k, _)| *k != idx);
+        }
+        // Managed-memory destination cells must be released before overwriting.
+        if (x_start..x_end).any(|x| {
+            let c = self.cells[self.cellIndex(dst_y, x)];
+            c.hasGrapheme() || c.hasHyperlink() || c.styleId() != crate::screen::default_id
+        }) {
+            self.clearCells(dst_y, x_start, x_end);
+        }
+
+        let src_row = src.rows[src_y];
+        let dst_row = self.rows[dst_y];
+        let mut meta = (src_row.0 & !ROW_CELLS_MASK) | (dst_row.0 & ROW_CELLS_MASK);
+        if x_end - x_start < cols {
+            // A partial copy keeps the destination's flags for the kept part.
+            for bit in [ROW_WRAP_BIT, ROW_WRAP_CONT_BIT, ROW_GRAPHEME_BIT, ROW_HYPERLINK_BIT, ROW_STYLED_BIT] {
+                meta = (meta & !bit) | (dst_row.0 & bit);
+            }
+            meta = (meta & !ROW_BLANK_BIT)
+                | if dst_row.blank() && src_row.blank() { ROW_BLANK_BIT } else { 0 };
+            if dst_row.dirty() { meta |= ROW_DIRTY_BIT; } else { meta &= !ROW_DIRTY_BIT; }
+            meta = (meta & !ROW_KITTY_BIT)
+                | if dst_row.kittyVirtualPlaceholder() || src_row.kittyVirtualPlaceholder() { ROW_KITTY_BIT } else { 0 };
+            meta = (meta & !(0x3u64 << 37))
+                | ((combine_semantic_prompt(dst_row.semanticPrompt(), src_row.semanticPrompt()) as u64) << 37);
+        }
+
+        for x in x_start..x_end {
+            let sc = src.cells[src.cellIndex(src_y, x)];
+            let idx = self.cellIndex(dst_y, x);
+            // Managed-memory markers are reset before remapping (upstream).
+            let bits = cell::Cell(sc.0).withStyleId(crate::screen::default_id).0
+                & !(1u64 << 45) & !0x3u64;
+            let mut dc = Cell(bits);
+            self.cells[idx] = dc;
+
+            if sc.hasGrapheme() {
+                if let Some(cps) = src.lookupGraphemeAt(src_y, x) {
+                    let cps = cps.to_vec();
+                    if let Some(i) = self.grapheme_map.entries.iter().position(|(k, _)| *k == idx) {
+                        self.grapheme_map.entries.remove(i);
+                    }
+                    self.grapheme_map.entries.push((idx, cps));
+                    dc.0 = cell::Cell(dc.0).withContentTag(cell::ContentTag::CodepointGrapheme).0;
+                    self.cells[idx] = dc;
+                    meta |= ROW_GRAPHEME_BIT;
+                }
+            }
+            if sc.hasHyperlink() {
+                let id = sc.hyperlinkId();
+                let new_id = if std::ptr::eq(src, self) {
+                    id
+                } else {
+                    src.hyperlink_set.items.get(id as usize - 1)
+                        .and_then(|link| self.internLink(link.clone()).ok())
+                        .unwrap_or(id)
+                };
+                dc.setHyperlinkId(new_id);
+                self.cells[idx] = dc;
+                meta |= ROW_HYPERLINK_BIT;
+            }
+            if sc.styleId() != crate::screen::default_id {
+                let new_id = if std::ptr::eq(src, self) {
+                    sc.styleId()
+                } else {
+                    src.styles.items.get(sc.styleId() as usize - 1)
+                        .map(|style| self.internStyle(*style))
+                        .unwrap_or(sc.styleId())
+                };
+                dc.setStyleId(new_id);
+                self.cells[idx] = dc;
+                meta |= ROW_STYLED_BIT;
+            }
+            if sc.codepoint() == 0x10_eeee {
+                meta |= ROW_KITTY_BIT;
+            }
+        }
+        self.rows[dst_y].0 = meta;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 #[allow(non_snake_case)]
 mod tests {
@@ -1277,6 +1706,277 @@ mod tests {
         assert!(!page.rows[0].kittyVirtualPlaceholder());
     }
 
+    // Upstream test: "PageList scaleUsage" (PageList.zig:22544).
+    #[test]
+    fn PageList_scaleUsage() {
+        let usage = UsageDetail {
+            styles: Amount { used: 300, capacity: 1000 },
+            grapheme_bytes: Amount { used: 0, capacity: 4096 },
+            string_bytes: Amount { used: 3000, capacity: 8192 },
+            hyperlink_set: Amount { used: 50, capacity: 100 },
+            hyperlink_map: Amount { used: 90, capacity: 100 },
+        };
+        let up = scale_usage(usage, 450, 600);
+        assert_eq!(400, up.styles.used);
+        assert_eq!(0, up.grapheme_bytes.used);
+        assert_eq!(4000, up.string_bytes.used);
+        assert_eq!(66, up.hyperlink_set.used);
+        assert_eq!(100, up.hyperlink_map.used);
+        assert_eq!(1000, up.styles.capacity);
+        assert_eq!(150, scale_usage(usage, 1200, 600).styles.used);
+        assert_eq!(usage, scale_usage(usage, 0, 600));
+    }
+
+    fn style_with(flags: crate::screen::style::Flags) -> crate::screen::Style {
+        crate::screen::Style(crate::screen::style::Style::empty().with_flags(flags).bits())
+    }
+
+    fn bold_style() -> crate::screen::Style {
+        style_with(crate::screen::style::Flags { bold: true, ..crate::screen::style::Flags::empty() })
+    }
+
+    fn italic_style() -> crate::screen::Style {
+        style_with(crate::screen::style::Flags { italic: true, ..crate::screen::style::Flags::empty() })
+    }
+
+    // Upstream test: "Page appendGrapheme larger than chunk" (page.zig:3551).
+    #[test]
+    fn Page_appendGrapheme_larger_than_chunk() {
+        let mut page = blank_page(10, 10);
+        page.cells[0] = Cell(cell::Cell::init(0x09).0);
+        let count = grapheme_chunk_len * 10;
+        for i in 0..count {
+            page.appendGraphemeAt(0, 0, 0x0A + i as u32).unwrap();
+        }
+        let cps = page.lookupGraphemeAt(0, 0).unwrap();
+        assert_eq!(count, cps.len());
+        for i in 0..count {
+            assert_eq!(0x0A + i as u32, cps[i]);
+        }
+    }
+
+    // Upstream test: "Page appendGrapheme caps codepoints per cell" (page.zig:3574).
+    #[test]
+    fn Page_appendGrapheme_caps_codepoints_per_cell() {
+        let mut page = blank_page(10, 10);
+        page.cells[0] = Cell(cell::Cell::init(b'A' as u32).0);
+        for i in 0..(grapheme_max_len + 16) {
+            page.appendGraphemeAt(0, 0, 0x0300 + i as u32).unwrap();
+        }
+        let cps = page.lookupGraphemeAt(0, 0).unwrap();
+        assert_eq!(grapheme_max_len, cps.len());
+        for i in 0..grapheme_max_len {
+            assert_eq!(0x0300 + i as u32, cps[i]);
+        }
+    }
+
+    // Upstream test: "Page setGraphemes caps codepoints per cell" (page.zig:3596).
+    #[test]
+    fn Page_setGraphemes_caps_codepoints_per_cell() {
+        let mut page = blank_page(10, 10);
+        let input: Vec<u32> = (0..(grapheme_max_len + 16)).map(|i| 0x0300 + i as u32).collect();
+        page.cells[0] = Cell(cell::Cell::init(b'A' as u32).0);
+        page.setGraphemesAt(0, 0, &input).unwrap();
+        assert_eq!(grapheme_max_len, page.lookupGraphemeAt(0, 0).unwrap().len());
+    }
+
+    // Upstream test: "Page exactRowCapacity empty rows" (page.zig:4978).
+    #[test]
+    fn Page_exactRowCapacity_empty_rows() {
+        let page = Page::init(10, 10, 8);
+        let cap = page.exactRowCapacityRange(0, 5);
+        assert_eq!(10, cap.cols);
+        assert_eq!(5, cap.rows);
+        assert_eq!(0, cap.styles);
+        assert_eq!(0, cap.grapheme_bytes);
+        assert_eq!(0, cap.hyperlink_bytes);
+        assert_eq!(0, cap.string_bytes);
+    }
+
+    // Upstream test: "Page exactRowCapacity styles" (page.zig:4998).
+    #[test]
+    fn Page_exactRowCapacity_styles() {
+        let mut page = Page::init(10, 10, 8);
+        assert_eq!(0, page.exactRowCapacityRange(0, 5).styles);
+        let style1 = page.internStyle(bold_style());
+        page.cells[0].setStyleId(style1);
+        page.rows[0].0 |= ROW_STYLED_BIT;
+        let cap_one = page.exactRowCapacityRange(0, 5);
+        assert_eq!(ref_set_capacity_for_count(1) as u16, cap_one.styles);
+        page.cells[10].setStyleId(style1);
+        assert_eq!(cap_one.styles, page.exactRowCapacityRange(0, 5).styles);
+        let style2 = page.internStyle(italic_style());
+        page.cells[20].setStyleId(style2);
+        let cap_two = page.exactRowCapacityRange(0, 5);
+        assert_eq!(ref_set_capacity_for_count(2) as u16, cap_two.styles);
+        assert!(cap_two.styles > cap_one.styles);
+        let style3 = page.internStyle(style_with(crate::screen::style::Flags {
+            underline: crate::screen::style::Underline::Single,
+            ..crate::screen::style::Flags::empty()
+        }));
+        page.cells[7 * 10].setStyleId(style3);
+        assert_eq!(cap_two.styles, page.exactRowCapacityRange(0, 5).styles);
+        assert_eq!(ref_set_capacity_for_count(3) as u16, page.exactRowCapacityRange(0, 10).styles);
+        let cap = page.exactRowCapacityRange(0, 5);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        for y in 0..5 { cloned.cloneRowFrom(&page, y, y).unwrap(); }
+        assert_eq!(cap, cloned.exactRowCapacityRange(0, 5));
+    }
+
+    // Upstream test: "Page exactRowCapacity single style clone" (page.zig:5082).
+    #[test]
+    fn Page_exactRowCapacity_single_style_clone() {
+        let mut page = Page::init(10, 2, 8);
+        let style_id = page.internStyle(bold_style());
+        page.cells[0].setStyleId(style_id);
+        page.rows[0].0 |= ROW_STYLED_BIT;
+        let cap = page.exactRowCapacityRange(0, 1);
+        assert_eq!(ref_set_capacity_for_count(1) as u16, cap.styles);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        cloned.cloneRowFrom(&page, 0, 0).unwrap();
+        assert_ne!(crate::screen::default_id, cloned.cells[0].styleId());
+    }
+
+    // Upstream test: "Page exactRowCapacity grapheme_bytes" (page.zig:5157).
+    #[test]
+    fn Page_exactRowCapacity_grapheme_bytes() {
+        let mut page = Page::init(10, 10, 8);
+        assert_eq!(0, page.exactRowCapacityRange(0, 5).grapheme_bytes);
+        page.cells[0] = Cell(cell::Cell::init(b'a' as u32).0);
+        page.appendGraphemeAt(0, 0, 0x0301).unwrap();
+        assert_eq!(16, page.exactRowCapacityRange(0, 5).grapheme_bytes);
+        page.cells[10] = Cell(cell::Cell::init(b'e' as u32).0);
+        page.appendGraphemeAt(1, 0, 0x0300).unwrap();
+        assert_eq!(32, page.exactRowCapacityRange(0, 5).grapheme_bytes);
+        page.cells[20] = Cell(cell::Cell::init(b'o' as u32).0);
+        for cp in [0x0301u32, 0x0302, 0x0303] {
+            page.appendGraphemeAt(2, 0, cp).unwrap();
+        }
+        assert_eq!(48, page.exactRowCapacityRange(0, 5).grapheme_bytes);
+        page.cells[70] = Cell(cell::Cell::init(b'x' as u32).0);
+        page.appendGraphemeAt(7, 0, 0x0304).unwrap();
+        assert_eq!(48, page.exactRowCapacityRange(0, 5).grapheme_bytes);
+        assert_eq!(64, page.exactRowCapacityRange(0, 10).grapheme_bytes);
+        let cap = page.exactRowCapacityRange(0, 5);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        for y in 0..5 { cloned.cloneRowFrom(&page, y, y).unwrap(); }
+        assert_eq!(cap, cloned.exactRowCapacityRange(0, 5));
+    }
+
+    // Upstream test: "Page exactRowCapacity grapheme_bytes larger than chunk"
+    // (page.zig:5242).
+    #[test]
+    fn Page_exactRowCapacity_grapheme_bytes_larger_than_chunk() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[0] = Cell(cell::Cell::init(b'a' as u32).0);
+        for i in 0..6 {
+            page.appendGraphemeAt(0, 0, 0x0300 + i as u32).unwrap();
+        }
+        let cap = page.exactRowCapacityRange(0, 1);
+        assert_eq!(32, cap.grapheme_bytes);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        cloned.cloneRowFrom(&page, 0, 0).unwrap();
+        assert_eq!(cap, cloned.exactRowCapacityRange(0, 1));
+    }
+
+    // Upstream test: "Page exactRowCapacity hyperlinks" (page.zig:5273).
+    #[test]
+    fn Page_exactRowCapacity_hyperlinks() {
+        use crate::screen::snapshot_hyperlink::{Hyperlink, Id};
+        let mut page = Page::init(10, 10, 8);
+        let cap0 = page.exactRowCapacityRange(0, 5);
+        assert_eq!(0, cap0.hyperlink_bytes);
+        assert_eq!(0, cap0.string_bytes);
+        let id1 = page.internLink(Hyperlink { id: Id::Implicit(0), uri: b"https://example.com".to_vec() }).unwrap();
+        let (mut row, mut cell) = (page.rows[0], page.cells[0]);
+        page.setHyperlink(&mut row, &mut cell, id1).unwrap();
+        page.rows[0] = row;
+        page.cells[0] = cell;
+        let cap_one = page.exactRowCapacityRange(0, 5);
+        assert_eq!(hyperlink_bytes_for_count(1) as u16, cap_one.hyperlink_bytes);
+        assert_eq!(32, cap_one.string_bytes);
+        let (mut row, mut cell) = (page.rows[1], page.cells[10]);
+        page.setHyperlink(&mut row, &mut cell, id1).unwrap();
+        page.rows[1] = row;
+        page.cells[10] = cell;
+        assert_eq!(cap_one.hyperlink_bytes, page.exactRowCapacityRange(0, 5).hyperlink_bytes);
+        assert_eq!(cap_one.string_bytes, page.exactRowCapacityRange(0, 5).string_bytes);
+        let id2 = page.internLink(Hyperlink {
+            id: Id::Explicit(b"my-link-id".to_vec()),
+            uri: b"https://other.example.org/path".to_vec(),
+        }).unwrap();
+        let (mut row, mut cell) = (page.rows[2], page.cells[20]);
+        page.setHyperlink(&mut row, &mut cell, id2).unwrap();
+        page.rows[2] = row;
+        page.cells[20] = cell;
+        let cap_two = page.exactRowCapacityRange(0, 5);
+        assert_eq!(hyperlink_bytes_for_count(2) as u16, cap_two.hyperlink_bytes);
+        assert_eq!(96, cap_two.string_bytes);
+        let id3 = page.internLink(Hyperlink { id: Id::Implicit(0), uri: b"https://outside.example.com".to_vec() }).unwrap();
+        let (mut row, mut cell) = (page.rows[7], page.cells[70]);
+        page.setHyperlink(&mut row, &mut cell, id3).unwrap();
+        page.rows[7] = row;
+        page.cells[70] = cell;
+        assert_eq!(cap_two.hyperlink_bytes, page.exactRowCapacityRange(0, 5).hyperlink_bytes);
+        assert_eq!(cap_two.string_bytes, page.exactRowCapacityRange(0, 5).string_bytes);
+        let cap_full = page.exactRowCapacityRange(0, 10);
+        assert_eq!(hyperlink_bytes_for_count(3) as u16, cap_full.hyperlink_bytes);
+        assert_eq!(128, cap_full.string_bytes);
+        let cap = page.exactRowCapacityRange(0, 5);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        for y in 0..5 { cloned.cloneRowFrom(&page, y, y).unwrap(); }
+        assert_eq!(cap, cloned.exactRowCapacityRange(0, 5));
+    }
+
+    // Upstream test: "Page exactRowCapacity single hyperlink clone"
+    // (page.zig:5384).
+    #[test]
+    fn Page_exactRowCapacity_single_hyperlink_clone() {
+        use crate::screen::snapshot_hyperlink::{Hyperlink, Id};
+        let mut page = Page::init(10, 2, 8);
+        let id = page.internLink(Hyperlink { id: Id::Implicit(0), uri: b"https://example.com".to_vec() }).unwrap();
+        let (mut row, mut cell) = (page.rows[0], page.cells[0]);
+        page.setHyperlink(&mut row, &mut cell, id).unwrap();
+        page.rows[0] = row;
+        page.cells[0] = cell;
+        let cap = page.exactRowCapacityRange(0, 1);
+        assert_eq!(hyperlink_bytes_for_count(1) as u16, cap.hyperlink_bytes);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.styles);
+        cloned.capacity = cap;
+        cloned.cloneRowFrom(&page, 0, 0).unwrap();
+        assert!(cloned.cells[0].hasHyperlink());
+    }
+
+    // Upstream test: "Page exactRowCapacity hyperlink map capacity for many
+    // cells" (page.zig:5428).
+    #[test]
+    fn Page_exactRowCapacity_hyperlink_map_capacity_for_many_cells() {
+        use crate::screen::snapshot_hyperlink::{Hyperlink, Id};
+        const COLS: usize = 50;
+        let mut page = Page::init(COLS as CellCountInt, 2, 8);
+        let id = page.internLink(Hyperlink { id: Id::Implicit(0), uri: b"https://example.com".to_vec() }).unwrap();
+        for x in 0..COLS {
+            let (mut row, mut cell) = (page.rows[0], page.cells[x]);
+            page.setHyperlink(&mut row, &mut cell, id).unwrap();
+            page.rows[0] = row;
+            page.cells[x] = cell;
+        }
+        let cap = page.exactRowCapacityRange(0, 1);
+        assert_eq!(COLS as u16, cap.hyperlink_cells);
+        assert_eq!(hyperlink_bytes_for_count(1) as u16, cap.hyperlink_bytes);
+        let mut cloned = Page::init(cap.cols, cap.rows, cap.hyperlink_cells);
+        cloned.capacity = cap;
+        cloned.cloneRowFrom(&page, 0, 0).unwrap();
+        for x in 0..COLS {
+            assert!(cloned.cells[x].hasHyperlink());
+        }
+    }
+
     // Upstream test: PageList pointFromPin active no history (PageList.zig:10570).
     #[test]
     fn PageList_pointFromPin_active_no_history() {
@@ -1326,5 +2026,359 @@ mod tests {
         assert_eq!(Some(Point::Screen(Coordinate { x: 2, y: expected_y as u32 })), list.pointFromPin(PointTag::Screen, pin));
         let prior = Pin { node: 0, y: 0, x: 0, serial: 0, garbage: false };
         assert_eq!(None, list.pointFromPin(PointTag::Active, prior));
+    }
+
+    // Upstream test: "Page clone" (page.zig:3659).
+    #[test]
+    fn Page_clone() {
+        let mut page = Page::init(10, 10, 8);
+        for y in 0..10 {
+            page.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32).0);
+        }
+        let page2 = page.clonePage();
+        assert_eq!(page.capacity, page2.capacity);
+        for y in 0..10 {
+            assert_eq!(y as u32, page2.cells[y * 10 + 1].codepoint());
+        }
+        for y in 0..10 {
+            page.cells[y * 10 + 1] = Cell(cell::Cell::init(0).0);
+        }
+        for y in 0..10 {
+            assert_eq!(y as u32, page2.cells[y * 10 + 1].codepoint());
+            assert_eq!(0, page.cells[y * 10 + 1].codepoint());
+        }
+    }
+
+    // Upstream test: "Page clone graphemes" (page.zig:3709).
+    #[test]
+    fn Page_clone_graphemes() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[0] = Cell(cell::Cell::init(0x09).0);
+        page.appendGraphemeAt(0, 0, 0x0A).unwrap();
+        page.appendGraphemeAt(0, 0, 0x0B).unwrap();
+        let page2 = page.clonePage();
+        assert!(page2.rows[0].0 & (1 << 34) != 0);
+        assert!(page2.cells[0].hasGrapheme());
+        assert_eq!(Some(&[0x0A, 0x0B][..]), page2.lookupGraphemeAt(0, 0));
+    }
+
+    // Upstream test: "Page clone styles" (page.zig:3736).
+    #[test]
+    fn Page_clone_styles() {
+        let mut page = Page::init(10, 10, 8);
+        let id = page.internStyle(bold_style());
+        for x in 0..10 {
+            page.rows[0].0 |= ROW_STYLED_BIT;
+            page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).withStyleId(id).0);
+        }
+        let page2 = page.clonePage();
+        let cloned_id = page2.cells[0].styleId();
+        for x in 0..10 {
+            assert!(page2.rows[0].styled());
+            assert_eq!(cloned_id, page2.cells[x].styleId());
+        }
+        assert!(bold_style() == page2.styles.items[cloned_id as usize - 1]);
+    }
+
+    // Upstream test: "Page cloneFrom" (page.zig:3787).
+    #[test]
+    fn Page_cloneFrom() {
+        let mut page = Page::init(10, 10, 8);
+        for y in 0..10 { page.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32).0); }
+        let mut page2 = Page::init(10, 10, 8);
+        page2.cloneFrom(&page, 0, 10).unwrap();
+        for y in 0..10 { assert_eq!(y as u32, page2.cells[y * 10 + 1].codepoint()); }
+        for y in 0..10 { page.cells[y * 10 + 1] = Cell(cell::Cell::init(0).0); }
+        for y in 0..10 {
+            assert_eq!(y as u32, page2.cells[y * 10 + 1].codepoint());
+            assert_eq!(0, page.cells[y * 10 + 1].codepoint());
+        }
+    }
+
+    // Upstream test: "Page cloneFrom shrink columns" (page.zig:3841).
+    #[test]
+    fn Page_cloneFrom_shrink_columns() {
+        let mut page = Page::init(10, 10, 8);
+        for y in 0..10 { page.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32).0); }
+        let mut page2 = Page::init(5, 10, 8);
+        page2.cloneFrom(&page, 0, 10).unwrap();
+        assert_eq!(5, page2.size.cols);
+        for y in 0..10 { assert_eq!(y as u32, page2.cells[y * 5 + 1].codepoint()); }
+    }
+
+    // Upstream test: "Page cloneFrom partial" (page.zig:3875).
+    #[test]
+    fn Page_cloneFrom_partial() {
+        let mut page = Page::init(10, 10, 8);
+        for y in 0..10 { page.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32).0); }
+        let mut page2 = Page::init(10, 10, 8);
+        page2.cloneFrom(&page, 0, 5).unwrap();
+        for y in 0..5 { assert_eq!(y as u32, page2.cells[y * 10 + 1].codepoint()); }
+        for y in 5..10 { assert_eq!(0, page2.cells[y * 10 + 1].codepoint()); }
+    }
+
+    // Upstream test: "Page cloneFrom graphemes" (page.zig:4022).
+    #[test]
+    fn Page_cloneFrom_graphemes() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[0] = Cell(cell::Cell::init(b'A' as u32).0);
+        page.appendGraphemeAt(0, 0, 0x0A).unwrap();
+        let mut page2 = Page::init(10, 10, 8);
+        page2.cloneFrom(&page, 0, 10).unwrap();
+        assert_eq!(1, page2.graphemeCount());
+        assert_eq!(Some(&[0x0A][..]), page2.lookupGraphemeAt(0, 0));
+    }
+
+    // Upstream test: "Page cloneFrom frees dst graphemes" (page.zig:4085).
+    #[test]
+    fn Page_cloneFrom_frees_dst_graphemes() {
+        let mut src = Page::init(10, 10, 8);
+        let mut dst = Page::init(10, 10, 8);
+        for y in 0..10 {
+            src.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32 + 1).0);
+            dst.cells[y * 10 + 1] = Cell(cell::Cell::init(y as u32 + 1).0);
+            dst.appendGraphemeAt(y, 1, 0x0A).unwrap();
+        }
+        assert_eq!(10, dst.graphemeCount());
+        dst.cloneFrom(&src, 0, 10).unwrap();
+        for y in 0..10 {
+            assert_eq!(y as u32 + 1, dst.cells[y * 10 + 1].codepoint());
+            assert_eq!(0, dst.rows[y].0 & (1 << 34));
+            assert!(!dst.cells[y * 10 + 1].hasGrapheme());
+        }
+        assert_eq!(0, dst.graphemeCount());
+    }
+
+    // Upstream test: "Page cloneRowFrom partial" (page.zig:4129).
+    #[test]
+    fn Page_cloneRowFrom_partial() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 { page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0); }
+        let mut page2 = Page::init(10, 10, 8);
+        page2.clonePartialRowFrom(&page, 0, 0, 2, 8).unwrap();
+        for x in 0..10 {
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            assert_eq!(expected, page2.cells[x].codepoint());
+        }
+    }
+
+    // Upstream test: "Page cloneRowFrom partial grapheme in non-copied source
+    // region" (page.zig:4175).
+    #[test]
+    fn Page_cloneRowFrom_partial_grapheme_in_non_copied_source_region() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 { page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0); }
+        page.appendGraphemeAt(0, 0, 0x0A).unwrap();
+        page.appendGraphemeAt(0, 9, 0x0A).unwrap();
+        assert_eq!(2, page.graphemeCount());
+        let mut page2 = Page::init(10, 10, 8);
+        page2.clonePartialRowFrom(&page, 0, 0, 2, 8).unwrap();
+        for x in 0..10 {
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            assert_eq!(expected, page2.cells[x].codepoint());
+            assert!(!page2.cells[x].hasGrapheme());
+        }
+        assert_eq!(0, page2.rows[0].0 & (1 << 34));
+        assert_eq!(0, page2.graphemeCount());
+    }
+
+    // Upstream test: "Page cloneRowFrom partial grapheme in non-copied dest
+    // region" (page.zig:4236).
+    #[test]
+    fn Page_cloneRowFrom_partial_grapheme_in_non_copied_dest_region() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 { page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0); }
+        assert_eq!(0, page.graphemeCount());
+        let mut page2 = Page::init(10, 10, 8);
+        for x in 0..10 { page2.cells[x] = Cell(cell::Cell::init(0xBB).0); }
+        page2.appendGraphemeAt(0, 0, 0x0A).unwrap();
+        page2.appendGraphemeAt(0, 9, 0x0A).unwrap();
+        page2.clonePartialRowFrom(&page, 0, 0, 2, 8).unwrap();
+        for x in 0..10 {
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0xBB };
+            assert_eq!(expected, page2.cells[x].codepoint());
+        }
+        assert!(page2.rows[0].0 & (1 << 34) != 0);
+        assert_eq!(2, page2.graphemeCount());
+    }
+
+    // Upstream test: "Page cloneRowFrom partial hyperlink in same page copy"
+    // (page.zig:4306).
+    #[test]
+    fn Page_cloneRowFrom_partial_hyperlink_in_same_page_copy() {
+        use crate::screen::snapshot_hyperlink::{Hyperlink, Id};
+        let mut page = Page::init(10, 10, 8);
+        let id = page.internLink(Hyperlink { id: Id::Implicit(0), uri: Vec::new() }).unwrap();
+        for x in 0..10 { page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0); }
+        let (mut row, mut cell) = (page.rows[0], page.cells[7]);
+        page.setHyperlink(&mut row, &mut cell, id).unwrap();
+        page.rows[0] = row;
+        page.cells[7] = cell;
+        assert_eq!(1, page.hyperlinkCount());
+        let snapshot = page.clonePage();
+        page.clonePartialRowFrom(&snapshot, 1, 0, 2, 8).unwrap();
+        for x in 0..10 {
+            let expected = if (2..8).contains(&x) { x as u32 + 1 } else { 0 };
+            assert_eq!(expected, page.cells[10 + x].codepoint());
+        }
+        assert!(page.rows[1].0 & ROW_HYPERLINK_BIT != 0);
+        assert!(page.cells[17].hasHyperlink());
+        assert_eq!(2, page.hyperlinkCount());
+    }
+
+    // Upstream test: "Page cloneRowFrom partial hyperlink in same page omit"
+    // (page.zig:4362).
+    #[test]
+    fn Page_cloneRowFrom_partial_hyperlink_in_same_page_omit() {
+        use crate::screen::snapshot_hyperlink::{Hyperlink, Id};
+        let mut page = Page::init(10, 10, 8);
+        let id = page.internLink(Hyperlink { id: Id::Implicit(0), uri: Vec::new() }).unwrap();
+        for x in 0..10 { page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0); }
+        let (mut row, mut cell) = (page.rows[0], page.cells[7]);
+        page.setHyperlink(&mut row, &mut cell, id).unwrap();
+        page.rows[0] = row;
+        page.cells[7] = cell;
+        assert_eq!(1, page.hyperlinkCount());
+        let snapshot = page.clonePage();
+        page.clonePartialRowFrom(&snapshot, 1, 0, 2, 6).unwrap();
+        for x in 0..10 {
+            let expected = if (2..6).contains(&x) { x as u32 + 1 } else { 0 };
+            assert_eq!(expected, page.cells[10 + x].codepoint());
+        }
+        assert_eq!(0, page.rows[1].0 & ROW_HYPERLINK_BIT);
+        assert!(!page.cells[17].hasHyperlink());
+        assert_eq!(1, page.hyperlinkCount());
+    }
+
+    // Upstream test: "Page moveCells kitty placeholder" (page.zig:4511).
+    #[test]
+    fn Page_moveCells_kitty_placeholder() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[3] = Cell(cell::Cell::init(0x10_eeee).0);
+        page.rows[0].setKittyVirtualPlaceholder(true);
+        page.moveCells(0, 0, 1, 0, 10);
+        assert!(page.rows[1].kittyVirtualPlaceholder());
+        assert!(!page.rows[0].kittyVirtualPlaceholder());
+    }
+
+    // Upstream test: "Page moveCells graphemes" (page.zig:4533).
+    #[test]
+    fn Page_moveCells_graphemes() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 {
+            page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0);
+            page.appendGraphemeAt(0, x, 0x0A).unwrap();
+        }
+        let original_count = page.graphemeCount();
+        page.moveCells(0, 0, 1, 0, 10);
+        assert_eq!(original_count, page.graphemeCount());
+        for x in 0..10 {
+            assert_eq!(x as u32 + 1, page.cells[10 + x].codepoint());
+            assert_eq!(Some(&[0x0A][..]), page.lookupGraphemeAt(1, x));
+            assert_eq!(0, page.cells[x].codepoint());
+        }
+    }
+
+    // Upstream test: "Page verifyIntegrity graphemes good" (page.zig:4581).
+    #[test]
+    fn Page_verifyIntegrity_graphemes_good() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 {
+            page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0);
+            page.appendGraphemeAt(0, x, 0x0A).unwrap();
+        }
+        assert_eq!(Ok(()), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page verifyIntegrity grapheme row not marked"
+    // (page.zig:4606).
+    #[test]
+    fn Page_verifyIntegrity_grapheme_row_not_marked() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 {
+            page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0);
+            page.appendGraphemeAt(0, x, 0x0A).unwrap();
+        }
+        page.rows[0].0 &= !(1 << 34);
+        assert_eq!(Err(IntegrityError::UnmarkedGraphemeRow), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page moveCells combines semantic prompt" (page.zig:4941).
+    #[test]
+    fn Page_moveCells_combines_semantic_prompt() {
+        let cases = [(0u8, 0u8, 0u8), (0, 1, 1), (0, 2, 2), (1, 0, 1),
+            (1, 1, 1), (1, 2, 1), (2, 0, 2), (2, 1, 1), (2, 2, 2)];
+        let mut page = Page::init(10, (cases.len() * 2) as CellCountInt, 8);
+        for (i, (dst, src, expected)) in cases.iter().enumerate() {
+            let src_y = i * 2;
+            let dst_y = i * 2 + 1;
+            page.rows[src_y].setSemanticPrompt(*src);
+            page.rows[dst_y].setSemanticPrompt(*dst);
+            page.moveCells(src_y, 2, dst_y, 2, 6);
+            assert_eq!(*expected, page.rows[dst_y].semanticPrompt());
+            page.rows[src_y].setSemanticPrompt(*src);
+            page.rows[dst_y].setSemanticPrompt(*dst);
+            page.moveCells(src_y, 0, dst_y, 0, 10);
+            assert_eq!(*src, page.rows[dst_y].semanticPrompt());
+        }
+    }
+
+    // Upstream test: "Page cloneRowFrom partial combines semantic prompt"
+    // (page.zig:4906).
+    #[test]
+    fn Page_cloneRowFrom_partial_combines_semantic_prompt() {
+        let cases = [(0u8, 0u8, 0u8), (0, 1, 1), (0, 2, 2), (1, 0, 1),
+            (1, 1, 1), (1, 2, 1), (2, 0, 2), (2, 1, 1), (2, 2, 2)];
+        let src = Page::init(10, cases.len() as CellCountInt, 8);
+        let mut dst = Page::init(10, cases.len() as CellCountInt, 8);
+        for (y, (dst_sp, src_sp, expected)) in cases.iter().enumerate() {
+            dst.rows[y].setSemanticPrompt(*dst_sp);
+            let mut one_src = src.clonePage();
+            one_src.rows[y].setSemanticPrompt(*src_sp);
+            dst.clonePartialRowFrom(&one_src, y, y, 2, 8).unwrap();
+            assert_eq!(*expected, dst.rows[y].semanticPrompt());
+        }
+    }
+
+    // Upstream test: "Page cloneRowFrom partial keeps blank only if both parts
+    // are blank" (page.zig:4825).
+    #[test]
+    fn Page_cloneRowFrom_partial_keeps_blank_only_if_both_parts_are_blank() {
+        let src = Page::init(10, 3, 8);
+        let mut dst = Page::init(10, 3, 8);
+        dst.rows[0].0 |= ROW_BLANK_BIT;
+        let mut src2 = src.clonePage();
+        src2.rows[0].0 |= ROW_BLANK_BIT;
+        dst.clonePartialRowFrom(&src2, 0, 0, 2, 8).unwrap();
+        assert!(dst.rows[0].blank());
+        let mut src2 = src.clonePage();
+        src2.cells[1 * 10 + 4] = Cell(cell::Cell::init(b'A' as u32).0);
+        dst.rows[1].0 |= ROW_BLANK_BIT;
+        dst.clonePartialRowFrom(&src2, 1, 1, 2, 8).unwrap();
+        assert!(!dst.rows[1].blank());
+        let mut src2 = src.clonePage();
+        src2.rows[2].0 |= ROW_BLANK_BIT;
+        dst.clonePartialRowFrom(&src2, 2, 2, 2, 8).unwrap();
+        assert!(!dst.rows[2].blank());
+    }
+
+    // Upstream test: "Page cloneRowFrom partial keeps kitty placeholder flag"
+    // (page.zig:4861).
+    #[test]
+    fn Page_cloneRowFrom_partial_keeps_kitty_placeholder_flag() {
+        let src = Page::init(10, 3, 8);
+        let mut dst = Page::init(10, 3, 8);
+        dst.cells[0] = Cell(cell::Cell::init(0x10_eeee).0);
+        dst.rows[0].setKittyVirtualPlaceholder(true);
+        dst.clonePartialRowFrom(&src, 0, 0, 2, 8).unwrap();
+        assert!(dst.rows[0].kittyVirtualPlaceholder());
+        assert_eq!(0x10_eeee, dst.cells[0].codepoint());
+        let mut src2 = src.clonePage();
+        src2.cells[1 * 10 + 4] = Cell(cell::Cell::init(0x10_eeee).0);
+        src2.rows[1].setKittyVirtualPlaceholder(true);
+        dst.clonePartialRowFrom(&src2, 1, 1, 2, 8).unwrap();
+        assert!(dst.rows[1].kittyVirtualPlaceholder());
+        dst.clonePartialRowFrom(&src, 2, 2, 2, 8).unwrap();
+        assert!(!dst.rows[2].kittyVirtualPlaceholder());
     }
 }

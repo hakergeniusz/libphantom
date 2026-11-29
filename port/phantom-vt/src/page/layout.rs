@@ -529,4 +529,48 @@ mod tests {
         assert!(fit_rows(cap, 0).is_none());
         assert!(fit_rows(cap, MetaLayout::init(cap).total_size).is_none());
     }
+
+    // Upstream test: "Page layout avoids double rounding hyperlink map
+    // capacity" (page.zig:5486).
+    #[test]
+    fn Page_layout_avoids_double_rounding_hyperlink_map_capacity() {
+        let cap = Capacity { cols: 1, rows: 1, hyperlink_cells: 48, ..STD_CAPACITY };
+        // 48 usable entries / 80% load factor = 60 raw slots, rounded once
+        // to 64; rounding before the load factor would allocate 128.
+        assert_eq!(64, layout(cap).meta_layout.hyperlink_map_layout.capacity);
+    }
+
+    // Upstream test: "Page layout sizes hyperlink map and set independently"
+    // (page.zig:5502).
+    #[test]
+    fn Page_layout_sizes_hyperlink_map_and_set_independently() {
+        // Many linked cells, few unique links: large map, small set.
+        let many_cells = Capacity {
+            cols: 10, rows: 10, hyperlink_bytes: 2 * 48, hyperlink_cells: 4000,
+            ..STD_CAPACITY
+        };
+        let big_map = layout(many_cells);
+        assert!(big_map.meta_layout.hyperlink_map_layout.capacity >= 4000);
+        assert!(big_map.meta_layout.hyperlink_set_layout.cap <= 2);
+        assert!(big_map.meta_layout.hyperlink_set_layout.total_size
+            < big_map.meta_layout.hyperlink_map_layout.total_size);
+
+        // Many unique links, few cells: large set, small map.
+        let many_links = Capacity {
+            cols: 10, rows: 10, hyperlink_bytes: 512 * 48, hyperlink_cells: 8,
+            ..STD_CAPACITY
+        };
+        let big_set = layout(many_links);
+        assert!(big_set.meta_layout.hyperlink_set_layout.cap >= 400);
+        assert!(big_set.meta_layout.hyperlink_map_layout.capacity >= 8);
+        assert!(big_set.meta_layout.hyperlink_map_layout.capacity < 64);
+
+        // The default capacity rounds 64 requests to 128 raw slots.
+        assert_eq!(128, layout(STD_CAPACITY).meta_layout.hyperlink_map_layout.capacity);
+        let no_map = Capacity { cols: 1, rows: 1, hyperlink_cells: 0, ..STD_CAPACITY };
+        assert_eq!(0, layout(no_map).meta_layout.hyperlink_map_layout.capacity);
+        assert!(layout(no_map).meta_layout.hyperlink_set_layout.total_size > 0);
+        let no_set = Capacity { cols: 1, rows: 1, hyperlink_bytes: 0, ..STD_CAPACITY };
+        assert_eq!(128, layout(no_set).meta_layout.hyperlink_map_layout.capacity);
+    }
 }
