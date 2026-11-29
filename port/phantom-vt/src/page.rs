@@ -320,6 +320,10 @@ impl Cell {
     pub fn semanticContent(self) -> cell::SemanticContent {
         cell_bits(self).semanticContent()
     }
+    /// Upstream Cell.semantic_content setter (page.zig:2475).
+    pub fn setSemanticContent(&mut self, content: cell::SemanticContent) {
+        self.0 = cell_bits(*self).withSemanticContent(content).0 | (self.0 & CELL_DIRTY_BIT);
+    }
     /// Upstream `Cell.semantic_content` field setter.
     pub fn withSemanticContent(mut self, content: cell::SemanticContent) -> Cell {
         self.0 = cell_bits(self).withSemanticContent(content).0;

@@ -2270,6 +2270,14 @@ pub mod sys {
 
 #[cfg(test)]
 mod prompt_pins_tests;
+#[cfg(test)]
+mod cursor_motion_tests;
+#[cfg(test)]
+mod index_motion_tests;
+#[cfg(test)]
+mod margin_tests;
+#[cfg(test)]
+mod cell_ops_tests;
 
 #[cfg(test)]
 mod root_tests {

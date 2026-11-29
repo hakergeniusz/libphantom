@@ -824,11 +824,86 @@ impl Terminal {
     }
 
     pub(crate) fn fc_cursor_left(&mut self, count_req: usize) {
-        let Some(s) = self.screens.activeScreenMut() else {
-            return;
+        // Upstream Terminal.cursorLeft (Terminal.zig:2592-2692), including
+        // reverse wrap / reverse wrap extended and the left margin rule.
+        use crate::stream::Mode;
+        let wrap_mode = if !self.modes.get(Mode::wraparound) {
+            0
+        } else if self.modes.get(Mode::reverse_wrap_extended) {
+            2
+        } else if self.modes.get(Mode::reverse_wrap) {
+            1
+        } else {
+            0
         };
-        s.cursor.pending_wrap = false;
-        s.cursorLeft(count_req.max(1) as crate::page::CellCountInt);
+        let mut count = count_req.max(1);
+        if wrap_mode == 0 {
+            let (x, left) = match self.screens.activeScreen() {
+                Some(s) => {
+                    let x = s.cursor.x as usize;
+                    let left = if x < self.scrolling_region.left { 0 } else { self.scrolling_region.left };
+                    (x, left)
+                }
+                None => return,
+            };
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorLeft(count.min(x.saturating_sub(left)) as crate::page::CellCountInt);
+                s.cursor.pending_wrap = false;
+            }
+            return;
+        }
+        let pending = self.screens.activeScreen().is_some_and(|s| s.cursor.pending_wrap);
+        if pending {
+            count -= 1;
+            if let Some(s) = self.screens.activeScreenMut() { s.cursor.pending_wrap = false; }
+            if count == 0 { return; }
+        }
+        let (top, bottom, right) = (self.scrolling_region.top, self.scrolling_region.bottom,
+            self.scrolling_region.right);
+        let left = match self.screens.activeScreen() {
+            Some(s) => {
+                let x = s.cursor.x as usize;
+                if x == self.scrolling_region.left && wrap_mode == 1 && s.cursor.y as usize <= top {
+                    if let Some(s) = self.screens.activeScreenMut() {
+                        s.cursorAbsolute(self.scrolling_region.left as crate::page::CellCountInt,
+                            top as crate::page::CellCountInt);
+                    }
+                    return;
+                }
+                if x < self.scrolling_region.left { 0 } else { self.scrolling_region.left }
+            }
+            None => return,
+        };
+        loop {
+            let x = match self.screens.activeScreen() { Some(s) => s.cursor.x as usize, None => return };
+            let max = x.saturating_sub(left);
+            let amount = max.min(count);
+            count -= amount;
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorLeft(amount as crate::page::CellCountInt);
+            }
+            if count == 0 { break; }
+            let y = match self.screens.activeScreen() { Some(s) => s.cursor.y as usize, None => return };
+            if y == top {
+                if wrap_mode != 2 { break; }
+                if let Some(s) = self.screens.activeScreenMut() {
+                    s.cursorAbsolute(right as crate::page::CellCountInt, bottom as crate::page::CellCountInt);
+                }
+                count -= 1;
+                continue;
+            }
+            if y == 0 { break; }
+            if wrap_mode != 2 {
+                let prev_wrapped = self.screens.activeScreen().and_then(|s| {
+                    s.pages.pages.last().and_then(|p| p.rows.get(y.saturating_sub(1)))
+                }).is_some_and(|r| r.wrap());
+                if !prev_wrapped { break; }
+            }
+            if let Some(s) = self.screens.activeScreenMut() {
+                s.cursorAbsolute(right as crate::page::CellCountInt, (y - 1) as crate::page::CellCountInt);
+            }
+            count -= 1;
+        }
     }
 
     /// Upstream `Terminal.index` semantic-content `defer` (Terminal.zig:3020).

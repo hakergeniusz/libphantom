@@ -260,6 +260,23 @@ pub struct CResizeWindow {
     pub grid_columns: u16,
 }
 
+/// Upstream `include/ghostty/vt/terminal.h` `GhosttyTerminalScrollbar`.
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct CScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+/// Upstream `Terminal.ScrollViewport.C` tagged union (Terminal.zig:3516).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CScrollViewport {
+    pub tag: i32,
+    pub value: [u64; 2],
+}
+
 /// Upstream `c/terminal.zig:103` `ClipboardContent` (`GhosttyClipboardContent`).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1235,6 +1252,25 @@ pub fn resize(
     }
 }
 
+
+/// Upstream `scroll_viewport` (c/terminal.zig:1820).
+pub fn scroll_viewport(terminal: Terminal, behavior: CScrollViewport) -> Result {
+    let scroll = match behavior.tag {
+        0 => crate::terminal::ScrollViewport::Top,
+        1 => crate::terminal::ScrollViewport::Bottom,
+        2 => crate::terminal::ScrollViewport::Delta(behavior.value[0] as isize),
+        3 => crate::terminal::ScrollViewport::Row(behavior.value[0] as usize),
+        4 => crate::terminal::ScrollViewport::DeltaPrompt(behavior.value[0] as isize),
+        _ => return Result::invalid_value,
+    };
+    let wrapper = match TerminalWrapper::from_ptr(terminal) {
+        Some(wrapper) => wrapper,
+        None => return Result::invalid_value,
+    };
+    wrapper.terminal.scrollViewport(scroll);
+    Result::success
+}
+
 /// C `lib.String`: pointer plus byte length, used by OSC 0/7 strings.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
@@ -1364,6 +1400,26 @@ pub fn get(terminal: Terminal, data: TerminalData, out: Option<*mut c_void>) -> 
                 *(out_ptr as *mut bool) = wrapper.semantic_failure
             }
             TerminalData::VT_GROUND => *(out_ptr as *mut bool) = wrapper.vt_ground,
+            TerminalData::VIEWPORT_ACTIVE => {
+                *(out_ptr as *mut bool) = t
+                    .screens
+                    .activeScreen()
+                    .is_some_and(|s| s.pages.viewport == crate::page::Viewport::Active);
+            }
+            TerminalData::SCROLLBAR => {
+                let sb = match t.screens.activeScreen() {
+                    Some(s) => s.pages.scrollbar(),
+                    None => crate::page::Scrollbar { total: 0, offset: 0, size: 0 },
+                };
+                *(out_ptr as *mut CScrollbar) = CScrollbar {
+                    total: sb.total as u64, offset: sb.offset as u64, len: sb.size as u64,
+                };
+            }
+            // Upstream c/terminal.zig:4321 `get cursor_at_prompt`: the
+            // terminal-owned cursorIsAtPrompt body now exists (W8-S2a).
+            TerminalData::CURSOR_AT_PROMPT => {
+                *(out_ptr as *mut bool) = t.cursorIsAtPrompt();
+            }
             // Upstream c/terminal.zig:8146-8184. Shape is enum(c_int) with
             // discriminants identical to the Rust #[repr(i32)] enum.
             TerminalData::MOUSE_SHAPE => {
@@ -4095,6 +4151,77 @@ mod tests {
         vt_write(t, Some(b"\x1B_abc;xy\x1B\\"));
         vt_write(t, Some(b"\x1B]7400;x\x1B\\"));
         assert_eq!(4, unk().count);
+        free(t);
+    }
+
+    #[test] // upstream test: "get cursor_at_prompt"
+    fn get_cursor_at_prompt() {
+        let t = live(80, 24);
+        let mut at_prompt = true;
+        assert_eq!(Result::success, get(t, TerminalData::CURSOR_AT_PROMPT, Some(&mut at_prompt as *mut _ as *mut c_void)));
+        assert!(!at_prompt);
+        vt_write(t, Some(b"\x1B]133;A\x07"));
+        assert_eq!(Result::success, get(t, TerminalData::CURSOR_AT_PROMPT, Some(&mut at_prompt as *mut _ as *mut c_void)));
+        assert!(at_prompt);
+        vt_write(t, Some(b"\x1B[?1049h"));
+        assert_eq!(Result::success, get(t, TerminalData::CURSOR_AT_PROMPT, Some(&mut at_prompt as *mut _ as *mut c_void)));
+        assert!(!at_prompt);
+        free(t);
+    }
+
+    fn scrollbar(t: Terminal) -> CScrollbar {
+        let mut out = CScrollbar::default();
+        assert_eq!(Result::success, get(t, TerminalData::SCROLLBAR, Some(&mut out as *mut _ as *mut c_void)));
+        out
+    }
+    fn viewport_active(t: Terminal) -> bool {
+        let mut out = false;
+        assert_eq!(Result::success, get(t, TerminalData::VIEWPORT_ACTIVE, Some(&mut out as *mut _ as *mut c_void)));
+        out
+    }
+    #[test] // upstream test: "scroll_viewport row alt screen"
+    fn scroll_viewport_row_alt_screen() {
+        let t = live(5, 2);
+        vt_write(t, Some(b"\x1b[?1049h"));
+        assert_eq!(Result::success, scroll_viewport(t, CScrollViewport { tag: 3, value: [0, 0] }));
+        assert!(viewport_active(t));
+        assert_eq!(Result::success, scroll_viewport(t, CScrollViewport { tag: 3, value: [9999, 0] }));
+        assert!(viewport_active(t));
+        assert_eq!(CScrollbar { total: 2, offset: 0, len: 2 }, scrollbar(t));
+        free(t);
+    }
+
+    #[test] // upstream test: "scroll_viewport invalid arguments"
+    fn scroll_viewport_invalid_arguments() {
+        assert_eq!(Result::invalid_value, scroll_viewport(std::ptr::null_mut(), CScrollViewport { tag: 0, value: [0; 2] }));
+        assert_eq!(Result::invalid_value, scroll_viewport(std::ptr::null_mut(), CScrollViewport { tag: 3, value: [1, 0] }));
+        let t = live(5, 2);
+        assert_eq!(Result::invalid_value, scroll_viewport(t, CScrollViewport { tag: i32::MAX - 1, value: [0; 2] }));
+        assert_eq!(Result::invalid_value, scroll_viewport(std::ptr::null_mut(), CScrollViewport { tag: i32::MAX - 1, value: [0; 2] }));
+        free(t);
+    }
+
+    #[test] // upstream test: "point_from_grid_ref roundtrip active"
+    fn point_from_grid_ref_roundtrip_active() {
+        let t = live(80, 24);
+        vt_write(t, Some(b"Hello"));
+        let mut r = CGridRef::default();
+        assert_eq!(Result::success, grid_ref(t, Point { tag: PointTag::Active, coordinate: Coordinate { x: 2, y: 0 } }, Some(&mut r)));
+        let mut out = Coordinate::default();
+        assert_eq!(Result::success, point_from_grid_ref(t, Some(&r), PointTag::Active, Some(&mut out)));
+        assert_eq!(2, out.x);
+        assert_eq!(0, out.y);
+        free(t);
+    }
+
+    #[test] // upstream test: "resize shrinks both axes with cursor at bottom"
+    fn resize_shrinks_both_axes_with_cursor_at_bottom() {
+        let t = live(80, 24);
+        vt_write(t, Some(b"\x1b[24;1H"));
+        assert_eq!(Result::success, resize(t, 79, 23, 8, 16));
+        let w = TerminalWrapper::from_ptr(t).unwrap();
+        assert_eq!(79, w.terminal.cols);
+        assert_eq!(23, w.terminal.rows);
         free(t);
     }
 }

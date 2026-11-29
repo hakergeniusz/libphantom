@@ -54,6 +54,7 @@ fn is_emoji_presentation(cp: u32) -> bool {
 /// PresentationMode (Collection.zig), the form used before face lookup.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PresentationMode {
+    Any,
     Explicit(super::Presentation),
     Default(super::Presentation),
 }
@@ -86,7 +87,12 @@ impl CodepointResolver {
             }),
         };
 
-        if let Some(value) = self.collection_get_index(cp, style, p_mode) {
+        let collection_mode = match p_mode {
+            PresentationMode::Any => super::collection::PresentationMode::Any,
+            PresentationMode::Default(v) => super::collection::PresentationMode::Default(v),
+            PresentationMode::Explicit(v) => super::collection::PresentationMode::Explicit(v),
+        };
+        if let Some(value) = self.collection_get_index(cp, style, collection_mode) {
             return Some(value);
         }
 
@@ -101,16 +107,9 @@ impl CodepointResolver {
         None
     }
 
-    /// Collection.getIndex (Collection.zig:264) over the loaded-face seam.
-    fn collection_get_index(&self, cp: u32, style: Style, _p: PresentationMode) -> Option<Index> {
-        for i in 0..self.collection.len(style) {
-            // The descriptor-only Rust face has no cmap; upstream's real faces
-            // answer hasCodepoint here. The sprite path above is the path the
-            // ported test exercises.
-            let _ = cp;
-            let _ = i;
-        }
-        None
+    /// Collection.getIndex (Collection.zig:264) over the native face seam.
+    fn collection_get_index(&self, cp: u32, style: Style, p: super::collection::PresentationMode) -> Option<Index> {
+        self.collection.get_index(cp, style, p)
     }
 }
 
@@ -147,5 +146,52 @@ mod tests {
         assert_eq!(Style::Regular, idx.style());
         assert_eq!(Special::START, idx.idx());
         assert_eq!(8191, idx.idx());
+    }
+
+    // upstream: test "getIndex disabled font style" (CodepointResolver.zig:467)
+    #[test]
+    fn codepoint_resolver_disabled_font_style() {
+        use super::super::collection::{AddOptions, LoadOptions, SizeAdjustment};
+        use super::super::embedded;
+        use super::super::face::{freetype::{Face, Library}, DesiredSize, FreetypeLoadFlags, Options};
+
+        let lib = Library::init().unwrap();
+        let mut c = Collection::init();
+        c.load_options = Some(LoadOptions {
+            size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+        });
+        for style in [Style::Regular, Style::Bold, Style::Italic] {
+            let face = Face::init(
+                &lib,
+                embedded::regular,
+                Options {
+                    size: DesiredSize { points: 12.0, xdpi: 96, ydpi: 96 },
+                    freetype_load_flags: FreetypeLoadFlags {},
+                },
+            )
+            .unwrap();
+            c.add(face, AddOptions {
+                style,
+                size_adjustment: SizeAdjustment::None,
+                fallback: false,
+            })
+            .unwrap();
+        }
+        let mut r = CodepointResolver {
+            collection: c,
+            sprite: None,
+            styles: StyleSet { bold: false, ..StyleSet::all() },
+        };
+        let a = 'A' as u32;
+        let idx = r.get_index(a, Style::Regular, None).unwrap();
+        assert_eq!(Style::Regular, idx.style());
+        assert_eq!(0, idx.idx());
+        let idx = r.get_index(a, Style::Bold, None).unwrap();
+        assert_eq!(Style::Regular, idx.style());
+        assert_eq!(0, idx.idx());
+        let idx = r.get_index(a, Style::Italic, None).unwrap();
+        assert_eq!(Style::Italic, idx.style());
+        assert_eq!(0, idx.idx());
+        lib.deinit();
     }
 }

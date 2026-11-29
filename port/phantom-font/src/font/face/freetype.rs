@@ -67,6 +67,7 @@ pub enum Error {
 }
 
 /// font.Face for the freetype backend (freetype.zig:27).
+#[derive(Debug)]
 pub struct Face {
     lib: FT_Library,
     face: FT_Face,
