@@ -4,3 +4,30 @@
 
 # pinned read-only upstream reference clone
 /upstream/
+
+# Secrets (never stage)
+.env
+.env.*
+secrets.*
+secret.*
+*.key
+*.pem
+*.p12
+*.jks
+*.secret
+*.enc
+.ssh/
+id_*
+.npmrc
+.aws/credentials
+.gcp/
+
+# Common noise
+node_modules/
+__pycache__/
+dist/
+build/
+.next/
+vendor/
+*.tmp
+*.cache
