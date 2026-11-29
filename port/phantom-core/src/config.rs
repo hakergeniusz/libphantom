@@ -549,6 +549,9 @@ impl Config {
                 self.working_directory = Some(wd);
             }
             "theme" => {
+                // Upstream Config.parseField only records the Theme value and
+                // marks the conditional key; the light/dark replay arguments
+                // are manufactured in loadTheme, not here.
                 let mut theme = self
                     .theme
                     .take()
@@ -556,22 +559,6 @@ impl Config {
                 theme.parse_cli(value)?;
                 if theme.light != theme.dark {
                     self.conditional_set.insert(conditional::Key::Theme);
-                    self.replay_steps.push(ReplayStep::ConditionalArg {
-                        conditions: vec![conditional::Conditional {
-                            key: conditional::Key::Theme,
-                            op: conditional::Op::Eq,
-                            value: "light".into(),
-                        }],
-                        arg: format!("--theme=light:{}", theme.light),
-                    });
-                    self.replay_steps.push(ReplayStep::ConditionalArg {
-                        conditions: vec![conditional::Conditional {
-                            key: conditional::Key::Theme,
-                            op: conditional::Op::Eq,
-                            value: "dark".into(),
-                        }],
-                        arg: format!("--theme=dark:{}", theme.dark),
-                    });
                 }
                 self.theme = Some(theme);
             }
@@ -797,6 +784,65 @@ impl Config {
         Ok(())
     }
 
+    /// Load the configured theme file and replay the original config on top.
+    /// 1:1 translation of upstream `Config.loadTheme` (`Config.zig:4657`): the
+    /// theme is parsed into an empty config at lower priority than every
+    /// explicit config value, and the original replay history is preserved so
+    /// later conditional-state changes reload the correct theme file.
+    fn load_theme(&mut self) -> Result<()> {
+        let Some(theme) = self.theme.clone() else {
+            return Ok(());
+        };
+        let path = if self.conditional_state.theme == conditional::Theme::Light {
+            theme.light
+        } else {
+            theme.dark
+        };
+        // Upstream `themepkg.open` only reads absolute paths for direct loads;
+        // relative theme names are searched in XDG theme dirs (out of scope).
+        if !std::path::Path::new(&path).is_absolute() {
+            return Ok(());
+        }
+        let Ok(contents) = std::fs::read_to_string(&path) else {
+            return Ok(());
+        };
+
+        let saved_steps = self.replay_steps.clone();
+        let saved_state = self.conditional_state;
+        let saved_set = self.conditional_set.clone();
+        let saved_theme = self.theme.clone();
+        let saved_window_theme = self.window_theme;
+
+        let mut base = Config::new();
+        base.conditional_state = saved_state;
+        base.load_reader(&contents, &path)?;
+
+        // Config values override theme values (upstream replay after theme).
+        for step in &saved_steps {
+            match step {
+                ReplayStep::Arg(arg) => {
+                    let _ = base.parse_cli_key(arg);
+                }
+                ReplayStep::ConditionalArg { conditions, arg } => {
+                    if conditions.iter().all(|c| self_matches(&saved_state, c)) {
+                        let _ = base.parse_cli_key(arg);
+                    }
+                }
+                ReplayStep::Expand(p) => base.config_file.expand(p),
+                ReplayStep::Diagnostic(d) => base.diagnostics.append(d.clone()),
+                ReplayStep::DashE => {}
+            }
+        }
+
+        // Restore the original replay history so conditional changes replay.
+        base.replay_steps = saved_steps;
+        base.conditional_set = saved_set;
+        base.theme = saved_theme;
+        base.window_theme = saved_window_theme;
+        *self = base;
+        Ok(())
+    }
+
     /// Finalize derived values after parsing. 1:1 translation of upstream
     /// `Config.finalize` (`Config.zig:4755-4961`), including the five
     /// environment-derived defaults that `+show-config --changes-only` emits:
@@ -804,13 +850,22 @@ impl Config {
     /// (500), gtk-single-instance (false) and auto-update-channel (tip).
     pub fn finalize(&mut self) -> Result<()> {
         // Theme is finalized first because it may set other fields.
-        if let Some(theme) = &mut self.theme {
-            theme.finalize();
+        let different = match &mut self.theme {
+            Some(theme) => {
+                theme.finalize();
+                theme.light != theme.dark
+            }
+            None => false,
+        };
+        // Upstream finalize calls loadTheme before applying derived defaults.
+        if self.theme.is_some() {
+            self.load_theme()?;
         }
-        if self.window_theme == WindowTheme::Auto
-            && self.conditional_set.contains(&conditional::Key::Theme)
-        {
-            self.window_theme = WindowTheme::System;
+        if different {
+            if self.window_theme == WindowTheme::Auto {
+                self.window_theme = WindowTheme::System;
+            }
+            self.conditional_set.insert(conditional::Key::Theme);
         }
 
         let probable_cli = probable_cli_environment();
@@ -888,7 +943,6 @@ impl Config {
                             let _ = result.parse_cli_key(arg);
                         }
                     }
-                    ReplayStep::Arg(arg) if arg.starts_with("--theme=") => {}
                     ReplayStep::Arg(arg) => {
                         let _ = result.parse_cli_key(arg);
                     }
@@ -1641,5 +1695,127 @@ mod tests {
         let _ = cfg.formatted();
         let _ = Key::FontSize;
         let _: Option<&dyn FormatEntry> = None;
+    }
+
+    // Theme fixtures: verbatim content of upstream testdata/{theme_simple,
+    // theme_light,theme_dark}. SPDX MIT, upstream pin c4b980b, port date 2026-11-28.
+    const THEME_SIMPLE: &str = "# A simple theme\nbackground = #123ABC\n";
+    const THEME_LIGHT: &str = "background = #FFFFFF\n";
+    const THEME_DARK: &str = "background = #EEEEEE\n";
+
+    fn theme_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("libphantom_t195_theme_{}", name));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn write_theme(dir: &std::path::Path, name: &str, contents: &str) -> String {
+        let path = dir.join(name);
+        std::fs::write(&path, contents).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    // upstream test: "theme loading"
+    #[test]
+    fn theme_loading() {
+        let dir = theme_dir("loading");
+        let path = write_theme(&dir, "theme", THEME_SIMPLE);
+        let mut cfg = parse(&[&format!("--theme={}", path)]);
+        cfg.finalize().unwrap();
+        assert_eq!(cfg.background, Color { r: 0x12, g: 0x3A, b: 0xBC });
+        assert!(!cfg.conditional_set.contains(&conditional::Key::Theme));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // upstream test: "theme loading preserves conditional state"
+    #[test]
+    fn theme_loading_preserves_conditional_state() {
+        let dir = theme_dir("preserves");
+        let path = write_theme(&dir, "theme", THEME_SIMPLE);
+        let mut cfg = Config::new();
+        cfg.conditional_state.theme = conditional::Theme::Dark;
+        cfg.load_iter([format!("--theme={}", path)]);
+        cfg.finalize().unwrap();
+        assert_eq!(cfg.conditional_state.theme, conditional::Theme::Dark);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // upstream test: "theme priority is lower than config"
+    #[test]
+    fn theme_priority_is_lower_than_config() {
+        let dir = theme_dir("priority");
+        let path = write_theme(&dir, "theme", THEME_SIMPLE);
+        let mut cfg = parse(&["--background=#ABCDEF", &format!("--theme={}", path)]);
+        cfg.finalize().unwrap();
+        assert_eq!(cfg.background, Color { r: 0xAB, g: 0xCD, b: 0xEF });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn theme_pair(name: &str) -> (String, String) {
+        let dir = theme_dir(name);
+        let light = write_theme(&dir, "theme_light", THEME_LIGHT);
+        let dark = write_theme(&dir, "theme_dark", THEME_DARK);
+        (light, dark)
+    }
+
+    // upstream test: "theme loading correct light/dark"
+    #[test]
+    fn theme_loading_correct_light_dark() {
+        let (light, dark) = theme_pair("correct_ld");
+        let arg = format!("--theme=light:{},dark:{}", light, dark);
+
+        let mut cfg = parse(&[&arg]);
+        cfg.finalize().unwrap();
+        assert_eq!(cfg.background, Color { r: 0xFF, g: 0xFF, b: 0xFF });
+
+        let mut dark_cfg = Config::new();
+        dark_cfg.conditional_state.theme = conditional::Theme::Dark;
+        dark_cfg.load_iter([arg.clone()]);
+        dark_cfg.finalize().unwrap();
+        assert_eq!(dark_cfg.background, Color { r: 0xEE, g: 0xEE, b: 0xEE });
+
+        let mut cfg2 = parse(&[&arg]);
+        cfg2.finalize().unwrap();
+        let new_cfg = cfg2
+            .change_conditional_state(conditional::State {
+                theme: conditional::Theme::Dark,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(new_cfg.background, Color { r: 0xEE, g: 0xEE, b: 0xEE });
+        let _ = std::fs::remove_dir_all(theme_dir("correct_ld"));
+    }
+
+    // upstream test: "clone can then change conditional state"
+    #[test]
+    fn clone_can_then_change_conditional_state() {
+        let (light, dark) = theme_pair("clone_change");
+        let arg = format!("--theme=light:{},dark:{}", light, dark);
+        let mut cfg_light = parse(&[&arg]);
+        cfg_light.finalize().unwrap();
+        assert_eq!(cfg_light.background, Color { r: 0xFF, g: 0xFF, b: 0xFF });
+
+        let cfg_dark = cfg_light
+            .change_conditional_state(conditional::State {
+                theme: conditional::Theme::Dark,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg_dark.background, Color { r: 0xEE, g: 0xEE, b: 0xEE });
+
+        let cfg_clone = cfg_dark.clone();
+        assert_eq!(cfg_clone.background, Color { r: 0xEE, g: 0xEE, b: 0xEE });
+
+        let cfg_light2 = cfg_clone
+            .change_conditional_state(conditional::State {
+                theme: conditional::Theme::Light,
+                ..Default::default()
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg_light2.background, Color { r: 0xFF, g: 0xFF, b: 0xFF });
+        let _ = std::fs::remove_dir_all(theme_dir("clone_change"));
     }
 }

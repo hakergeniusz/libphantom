@@ -222,6 +222,74 @@ impl<H: Handler> Stream<H> {
         if csi.final_byte == b'q' && csi.intermediates.first() == Some(&b'>') {
             return self.handler.vt(Action::Xtversion);
         }
+        // T-0324/T-0325/T-0326: intermediate-bearing finals from upstream
+        // stream.zig 2440-2489 ('p'), 2748-2812 ('u') and 2843-2881 ('y').
+        match csi.final_byte {
+            b'p' => {
+                let ints = &csi.intermediates;
+                if ints.len() == 1 && ints[0] == b'!' {
+                    if p.is_empty() { return self.handler.vt(Action::SoftReset); }
+                    return Ok(());
+                }
+                let ansi = match ints.as_slice() {
+                    [b'$'] => true,
+                    [b'?', b'$'] => false,
+                    _ => return Ok(()),
+                };
+                if p.len() != 1 { return Ok(()); }
+                let raw = p[0];
+                let action = match super::mode_from_int(raw, ansi) {
+                    Some(m) => Action::RequestMode(m),
+                    None => Action::RequestModeUnknown(super::RawMode { params: vec![raw], ansi }),
+                };
+                return self.handler.vt(action);
+            }
+            b'u' if !csi.intermediates.is_empty() => {
+                let action = match csi.intermediates.first() {
+                    Some(b'?') => Action::KittyKeyboardQuery,
+                    Some(b'>') => {
+                        let flags = p.first().copied().unwrap_or(0);
+                        if flags > 0x1F { return Ok(()); }
+                        Action::KittyKeyboardPush(super::KittyKeyboardFlags { flags: flags as u16 })
+                    }
+                    Some(b'<') => Action::KittyKeyboardPop(p.first().copied().unwrap_or(1)),
+                    Some(b'=') => {
+                        let flags = p.first().copied().unwrap_or(0);
+                        let number = p.get(1).copied().unwrap_or(1);
+                        if flags > 0x1F { return Ok(()); }
+                        let f = super::KittyKeyboardFlags { flags: flags as u16 };
+                        match number {
+                            1 => Action::KittyKeyboardSet(f),
+                            2 => Action::KittyKeyboardSetOr(f),
+                            3 => Action::KittyKeyboardSetNot(f),
+                            _ => return Ok(()),
+                        }
+                    }
+                    _ => return Ok(()),
+                };
+                return self.handler.vt(action);
+            }
+            b'y' => {
+                match csi.intermediates.as_slice() {
+                    [b'*'] => {
+                        if p.len() > 6 { return Ok(()); }
+                        let mut v = [0u16; 6];
+                        v[..p.len()].copy_from_slice(p);
+                        return self.handler.vt(Action::RequestXtChecksum(crate::terminal::XtChecksumRequest {
+                            id: v[0], top: v[2], left: v[3], bottom: v[4], right: v[5],
+                        }));
+                    }
+                    [b'#'] => {
+                        if p.len() > 1 { return Ok(()); }
+                        return self.handler.vt(Action::XtChecksumExtension(super::XtChecksumExtension {
+                            params: p.clone(),
+                        }));
+                    }
+                    _ => return Ok(()),
+                }
+            }
+            _ => {}
+        }
         if !csi.intermediates.is_empty() {
             let private = csi.intermediates.iter().any(|&b| b == b'?');
             if private {

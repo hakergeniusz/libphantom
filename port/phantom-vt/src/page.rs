@@ -176,6 +176,12 @@ pub struct Cell(pub u64);
 const ROW_WRAP_BIT: u64 = 1 << 32;
 const ROW_WRAP_CONT_BIT: u64 = 1 << 33;
 const ROW_DIRTY_BIT: u64 = 1 << 40;
+const ROW_BLANK_BIT: u64 = 1 << 41;
+const ROW_GRAPHEME_BIT: u64 = 1 << 34;
+const ROW_STYLED_BIT: u64 = 1 << 35;
+const ROW_HYPERLINK_BIT: u64 = 1 << 36;
+const ROW_KITTY_BIT: u64 = 1 << 39;
+const ROW_CELLS_MASK: u64 = 0xffff_ffff;
 
 impl Row {
     pub fn dirty(self) -> bool {
@@ -203,7 +209,29 @@ impl Row {
     }
     /// Upstream `Row.blank` (bit 41): only zero cells and no managed memory.
     pub fn blank(self) -> bool {
-        self.0 & (1 << 41) != 0
+        self.0 & ROW_BLANK_BIT != 0
+    }
+    /// Upstream Row.kitty_virtual_placeholder (bit 39).
+    pub fn kittyVirtualPlaceholder(self) -> bool {
+        self.0 & ROW_KITTY_BIT != 0
+    }
+    pub fn setKittyVirtualPlaceholder(&mut self, value: bool) {
+        if value { self.0 |= ROW_KITTY_BIT; } else { self.0 &= !ROW_KITTY_BIT; }
+    }
+    /// Upstream Row.styled (bit 35).
+    pub fn styled(self) -> bool {
+        self.0 & ROW_STYLED_BIT != 0
+    }
+    /// Upstream Row.reset: preserve the cell offset, mark dirty, clear metadata.
+    pub fn reset(&mut self) {
+        self.0 = (self.0 & ROW_CELLS_MASK) | ROW_DIRTY_BIT;
+    }
+    /// Upstream Row.semantic_prompt (bits 38:37).
+    pub fn semanticPrompt(self) -> u8 {
+        ((self.0 >> 37) & 0x3) as u8
+    }
+    pub fn setSemanticPrompt(&mut self, value: u8) {
+        self.0 = (self.0 & !(0x3u64 << 37)) | (((value as u64) & 0x3) << 37);
     }
 }
 
@@ -285,9 +313,12 @@ pub enum AllocError {
     OutOfMemory,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrityError {
     OutOfMemory,
+    ZeroRowCount,
+    ZeroColCount,
+    BlankRowHasContent,
     InvalidCell,
     InvalidStyle,
     InvalidHyperlink,
@@ -346,13 +377,100 @@ impl Page {
     /// style/grapheme/hyperlink tables, so only the row/cell geometry can be
     /// checked here; the remaining checks need the full page body (waived).
     pub fn verifyIntegrity(&self) -> Result<(), IntegrityError> {
+        if self.size.rows == 0 { return Err(IntegrityError::ZeroRowCount); }
+        if self.size.cols == 0 { return Err(IntegrityError::ZeroColCount); }
         if self.size.cols > self.capacity.cols || self.size.rows > self.capacity.rows {
             return Err(IntegrityError::InvalidSize);
         }
         if self.rows.len() != self.size.rows as usize {
             return Err(IntegrityError::InvalidRow);
         }
+        let cols = self.size.cols as usize;
+        for y in 0..self.size.rows as usize {
+            if !self.rows[y].blank() { continue; }
+            let base = y * cols;
+            for x in 0..cols {
+                if self.cells[base + x].0 != 0 {
+                    return Err(IntegrityError::BlankRowHasContent);
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Upstream Page.init: a zeroed resident page with the requested
+    /// cell/row geometry and style-table capacity (D2: Vec backing store).
+    pub fn init(cols: CellCountInt, rows: CellCountInt, styles: StyleCountInt) -> Page {
+        Page {
+            rows: vec![Row(0); rows as usize],
+            cells: vec![Cell(0); cols as usize * rows as usize],
+            size: Size { rows, cols },
+            capacity: Capacity { cols, rows, styles, ..Default::default() },
+            ..Default::default()
+        }
+    }
+
+    /// Zero cells [from, to) of row y, mirroring upstream Page.clearCells
+    /// with a zero blank cell.
+    pub fn clearCells(&mut self, y: usize, from: usize, to: usize) {
+        let cols = self.size.cols as usize;
+        let base = y * cols;
+        for x in from..to.min(cols) {
+            self.cells[base + x] = Cell(0);
+        }
+        let mut all_zero = true;
+        for x in 0..cols {
+            if self.cells[base + x].0 != 0 { all_zero = false; break; }
+        }
+        let offset = self.rows[y].0 & ROW_CELLS_MASK;
+        self.rows[y].0 = offset | ROW_DIRTY_BIT
+            | if all_zero { ROW_BLANK_BIT } else { 0 };
+    }
+
+    /// Upstream Page.moveCells: copy a cell range between rows, clear the
+    /// destination first, transfer row metadata and zero the source.
+    pub fn moveCells(&mut self, src_y: usize, src_left: usize, dst_y: usize, dst_left: usize, len: usize) {
+        let cols = self.size.cols as usize;
+        let mut src_cells = Vec::with_capacity(len);
+        for x in src_left..src_left + len {
+            src_cells.push(self.cells[src_y * cols + x]);
+        }
+        self.clearCells(dst_y, dst_left, dst_left + len);
+        let combined = if len == cols {
+            self.rows[src_y].semanticPrompt()
+        } else {
+            self.rows[dst_y].semanticPrompt() | self.rows[src_y].semanticPrompt()
+        };
+        self.rows[dst_y].setSemanticPrompt(combined);
+        self.rows[dst_y].0 &= !(ROW_BLANK_BIT | ROW_KITTY_BIT);
+        self.rows[dst_y].0 |= ROW_DIRTY_BIT;
+        for (i, cell) in src_cells.into_iter().enumerate() {
+            self.cells[dst_y * cols + dst_left + i] = cell;
+            self.cells[src_y * cols + src_left + i] = Cell(0);
+            if cell.hasGrapheme() { self.rows[dst_y].0 |= ROW_GRAPHEME_BIT; }
+            if cell.hasHyperlink() { self.rows[dst_y].0 |= ROW_HYPERLINK_BIT; }
+            if cell.codepoint() == 0x10_eeee { self.rows[dst_y].0 |= ROW_KITTY_BIT; }
+        }
+        let mut styled = false;
+        for x in 0..cols {
+            if self.cells[dst_y * cols + x].styleId() != super::screen::default_id {
+                styled = true;
+                break;
+            }
+        }
+        if styled { self.rows[dst_y].0 |= ROW_STYLED_BIT; }
+        if len == cols {
+            self.rows[src_y].0 &= !(ROW_GRAPHEME_BIT | ROW_HYPERLINK_BIT | ROW_STYLED_BIT | ROW_KITTY_BIT);
+            self.rows[src_y].0 = (self.rows[src_y].0 & ROW_CELLS_MASK) | ROW_DIRTY_BIT | ROW_BLANK_BIT;
+        }
+    }
+
+    /// Upstream Page.resetRow: zero the row and reset all row metadata.
+    pub fn resetRow(&mut self, y: usize) {
+        let cols = self.size.cols as usize;
+        self.clearCells(y, 0, cols);
+        let offset = self.rows[y].0 & ROW_CELLS_MASK;
+        self.rows[y].0 = offset | ROW_DIRTY_BIT | ROW_BLANK_BIT;
     }
 
     /// Upstream `Page.exactRowCapacity` over an empty row range. The Rust seam
@@ -602,6 +720,15 @@ pub struct Resize {
     pub rows: CellCountInt,
 }
 
+/// Upstream PageList.initialCapacity (PageList.zig:543): the standard
+/// page capacity adjusted to the requested column count.
+fn initial_capacity(cols: CellCountInt) -> Capacity {
+    match layout::adjust(layout::STD_CAPACITY, layout::Adjustment { cols: Some(cols) }) {
+        Ok(cap) => thin_capacity(cap),
+        Err(_) => thin_capacity(layout::STD_CAPACITY),
+    }
+}
+
 impl PageList {
     /// Upstream `PageList.init` (PageList.zig:648): a fresh list starts with a
     /// single viewport-sized page, a serial of one and no external pins.
@@ -609,7 +736,7 @@ impl PageList {
         if opts.cols as usize > CellCountInt::MAX as usize || opts.rows as usize > CellCountInt::MAX as usize {
             return Err(AllocError::OutOfMemory);
         }
-        let capacity = Capacity { cols: opts.cols, rows: opts.rows, ..Default::default() };
+        let capacity = initial_capacity(opts.cols);
         let page_size = layout::layout(full_capacity(capacity)).total_size;
         let page = Page {
             size: Size { rows: opts.rows, cols: opts.cols },
@@ -701,6 +828,84 @@ impl PageList {
     /// Upstream `PageList.scrollbar` (PageList.zig:4081): total rows, viewport
     /// offset and viewport size. The offset is derived from the first tracked
     /// pin when one exists.
+    /// Upstream PageList.grow (PageList.zig:4222): expose one more row,
+    /// allocating a new page when the last one has no spare capacity.
+    /// Returns the new page index when a page was added, as upstream returns
+    /// the new node pointer on its slow path.
+    pub fn grow(&mut self) -> Option<usize> {
+        let last = self.pages.len() - 1;
+        if self.pages[last].size.rows < self.pages[last].capacity.rows {
+            self.pages[last].size.rows += 1;
+            self.total_rows += 1;
+            return None;
+        }
+        let cap = initial_capacity(self.opts.cols);
+        let mut page = Page::init(self.opts.cols, cap.rows, 0);
+        page.capacity = cap;
+        page.size.rows = 1;
+        self.pages.push(page);
+        self.pool.create_page(self.opts.cols, self.opts.rows);
+        self.total_rows += 1;
+        Some(self.pages.len() - 1)
+    }
+
+    /// Upstream PageList test helper growRows: grow n times.
+    pub fn growRows(&mut self, n: usize) {
+        for _ in 0..n { let _ = self.grow(); }
+    }
+
+    /// Upstream PageList.getTopLeft (PageList.zig:7537) for the point tags
+    /// used by pointFromPin.
+    fn topLeft(&self, tag: PointTag) -> Pin {
+        let mut remaining = match tag {
+            PointTag::Active | PointTag::Viewport => self.total_rows.saturating_sub(self.opts.rows as usize),
+            PointTag::Screen | PointTag::History => 0,
+        };
+        for (i, page) in self.pages.iter().enumerate() {
+            let rows = page.size.rows as usize;
+            if remaining < rows {
+                return Pin { node: i, y: remaining as CellCountInt, x: 0, serial: 0, garbage: false };
+            }
+            remaining -= rows;
+        }
+        let last = self.pages.len().saturating_sub(1);
+        Pin { node: last, y: self.pages.get(last).map_or(0, |p| p.size.rows) as CellCountInt, x: 0, serial: 0, garbage: false }
+    }
+
+    /// Upstream PageList.pointFromPin (PageList.zig:6606): translate a pin
+    /// into the coordinate space of the requested point tag, or null when
+    /// the pin lies outside that region.
+    pub fn pointFromPin(&self, tag: PointTag, pin: Pin) -> Option<Point> {
+        let tl = self.topLeft(tag);
+        let mut coord = Coordinate { x: pin.x, y: 0 };
+        if pin.node == tl.node {
+            if tl.y > pin.y { return None; }
+            coord.y = (pin.y - tl.y) as u32;
+        } else {
+            coord.y = (self.pages.get(tl.node)?.size.rows as u32)
+                .checked_sub(tl.y as u32)?;
+            for i in (tl.node + 1)..self.pages.len() {
+                if i == pin.node {
+                    coord.y = coord.y.checked_add(pin.y as u32)?;
+                    return Some(match tag {
+                        PointTag::Active => Point::Active(coord),
+                        PointTag::Viewport => Point::Viewport(coord),
+                        PointTag::Screen => Point::Screen(coord),
+                        PointTag::History => Point::History(coord),
+                    });
+                }
+                coord.y = coord.y.checked_add(self.pages[i].size.rows as u32)?;
+            }
+            return None;
+        }
+        Some(match tag {
+            PointTag::Active => Point::Active(coord),
+            PointTag::Viewport => Point::Viewport(coord),
+            PointTag::Screen => Point::Screen(coord),
+            PointTag::History => Point::History(coord),
+        })
+    }
+
     pub fn scrollbar(&self) -> Scrollbar {
         let total: usize = self.pages.iter().map(|p| p.size.rows as usize).sum();
         let size = self.opts.rows as usize;
@@ -981,5 +1186,145 @@ mod tests {
         let mut fresh = Cell(0);
         page.insertHyperlink(&mut fresh, "https://example.org/x").unwrap();
         assert_eq!(reclaimed, fresh.hyperlinkId());
+    }
+
+    // Upstream test: "Page init" (page.zig:3487).
+    #[test]
+    fn Page_init() {
+        let page = Page::init(120, 80, 32);
+        assert_eq!(120, page.size.cols);
+        assert_eq!(80, page.size.rows);
+        assert_eq!(32, page.capacity.styles);
+        assert_eq!(80, page.rows.len());
+        assert_eq!(120 * 80, page.cells.len());
+        assert_eq!(Ok(()), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page moveCells text-only" (page.zig:4418).
+    #[test]
+    fn Page_moveCells_text_only() {
+        let mut page = Page::init(10, 10, 8);
+        for x in 0..10 {
+            page.cells[x] = Cell(cell::Cell::init(x as u32 + 1).0);
+        }
+        page.moveCells(0, 0, 1, 0, page.capacity.cols as usize);
+        for x in 0..10 {
+            assert_eq!(x as u32 + 1, page.cells[10 + x].codepoint());
+            assert_eq!(0, page.cells[x].codepoint());
+        }
+    }
+
+    // Upstream test: "Page verifyIntegrity zero rows" (page.zig:4715).
+    #[test]
+    fn Page_verifyIntegrity_zero_rows() {
+        let mut page = Page::init(10, 10, 8);
+        page.size.rows = 0;
+        assert_eq!(Err(IntegrityError::ZeroRowCount), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page verifyIntegrity zero cols" (page.zig:4733).
+    #[test]
+    fn Page_verifyIntegrity_zero_cols() {
+        let mut page = Page::init(10, 10, 8);
+        page.size.cols = 0;
+        assert_eq!(Err(IntegrityError::ZeroColCount), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page verifyIntegrity blank row with content" (page.zig:4751).
+    #[test]
+    fn Page_verifyIntegrity_blank_row_with_content() {
+        let mut page = Page::init(10, 10, 8);
+        page.rows[0].0 |= ROW_BLANK_BIT;
+        assert_eq!(Ok(()), page.verifyIntegrity());
+        page.cells[3] = Cell(cell::Cell::init(b'A' as u32).0);
+        assert_eq!(Err(IntegrityError::BlankRowHasContent), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page resetRow marks the row blank" (page.zig:4779).
+    #[test]
+    fn Page_resetRow_marks_the_row_blank() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[3] = Cell(cell::Cell::init(b'A' as u32).0);
+        page.rows[0].setWrap(true);
+        page.resetRow(0);
+        assert!(page.rows[0].blank());
+        assert!(page.rows[0].dirty());
+        assert!(!page.rows[0].wrap());
+        page.rows[0].reset();
+        assert!(!page.rows[0].blank());
+    }
+
+    // Upstream test: "Page moveCells clears blank on the destination row"
+    // (page.zig:4804).
+    #[test]
+    fn Page_moveCells_clears_blank_on_the_destination_row() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[0] = Cell(cell::Cell::init(b'A' as u32).0);
+        page.rows[1].0 |= ROW_BLANK_BIT;
+        page.moveCells(0, 0, 1, 2, 3);
+        assert!(!page.rows[1].blank());
+        assert_eq!(Ok(()), page.verifyIntegrity());
+    }
+
+    // Upstream test: "Page clearCells full row clears kitty placeholder flag"
+    // (page.zig:3641).
+    #[test]
+    fn Page_clearCells_full_row_clears_kitty_placeholder_flag() {
+        let mut page = Page::init(10, 10, 8);
+        page.cells[0] = Cell(cell::Cell::init(0x10_eeee).0);
+        page.rows[0].setKittyVirtualPlaceholder(true);
+        page.clearCells(0, 0, page.size.cols as usize);
+        assert!(!page.rows[0].kittyVirtualPlaceholder());
+    }
+
+    // Upstream test: PageList pointFromPin active no history (PageList.zig:10570).
+    #[test]
+    fn PageList_pointFromPin_active_no_history() {
+        let list = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let p0 = Pin { node: 0, y: 0, x: 0, serial: 0, garbage: false };
+        assert_eq!(Some(Point::Active(Coordinate { x: 0, y: 0 })), list.pointFromPin(PointTag::Active, p0));
+        let p1 = Pin { node: 0, y: 2, x: 4, serial: 0, garbage: false };
+        assert_eq!(Some(Point::Active(Coordinate { x: 4, y: 2 })), list.pointFromPin(PointTag::Active, p1));
+    }
+
+    // Upstream test: PageList pointFromPin active with history (PageList.zig:10603).
+    #[test]
+    fn PageList_pointFromPin_active_with_history() {
+        let mut list = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        list.growRows(30);
+        assert_eq!(54, list.totalRows());
+        let p = Pin { node: 0, y: 30, x: 2, serial: 0, garbage: false };
+        assert_eq!(Some(Point::Active(Coordinate { x: 2, y: 0 })), list.pointFromPin(PointTag::Active, p));
+        let history = Pin { node: 0, y: 21, x: 2, serial: 0, garbage: false };
+        assert_eq!(None, list.pointFromPin(PointTag::Active, history));
+    }
+
+    // Upstream test: PageList pointFromPin active from prior page (PageList.zig:10634).
+    #[test]
+    fn PageList_pointFromPin_active_from_prior_page() {
+        let mut list = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let cap = initial_capacity(80).rows as usize;
+        for _ in 0..(cap * 5) { let _ = list.grow(); }
+        assert!(list.pages.len() >= 5);
+        let last = list.pages.len() - 1;
+        let active = Pin { node: last, y: 0, x: 2, serial: 0, garbage: false };
+        assert_eq!(Some(Point::Active(Coordinate { x: 2, y: 0 })), list.pointFromPin(PointTag::Active, active));
+        let prior = Pin { node: 0, y: 0, x: 0, serial: 0, garbage: false };
+        assert_eq!(None, list.pointFromPin(PointTag::Active, prior));
+    }
+
+    // Upstream test: PageList pointFromPin traverse pages (PageList.zig:10676).
+    #[test]
+    fn PageList_pointFromPin_traverse_pages() {
+        let mut list = PageList::init(PageListOptions { cols: 80, rows: 24, ..Default::default() }).unwrap();
+        let cap = initial_capacity(80).rows as usize;
+        for _ in 0..(cap * 2) { let _ = list.grow(); }
+        let pages = list.pages.len();
+        let page_cap = initial_capacity(80).rows as usize;
+        let expected_y = page_cap * (pages - 2) + 5;
+        let pin = Pin { node: pages - 2, y: 5, x: 2, serial: 0, garbage: false };
+        assert_eq!(Some(Point::Screen(Coordinate { x: 2, y: expected_y as u32 })), list.pointFromPin(PointTag::Screen, pin));
+        let prior = Pin { node: 0, y: 0, x: 0, serial: 0, garbage: false };
+        assert_eq!(None, list.pointFromPin(PointTag::Active, prior));
     }
 }

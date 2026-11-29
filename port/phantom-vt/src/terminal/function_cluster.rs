@@ -1715,6 +1715,9 @@ impl Terminal {
             s.cursor.pending_wrap = false;
         }
         self.flags.dirty.clear = true;
+        // Upstream `Terminal.softReset`: DECSTR restores the configured
+        // checksum variant (T-0192, Terminal.zig:5983-6010).
+        self.flags.xt_checksum = self.default_xt_checksum;
         // T-0180: DECSTR clears the active screen's saved cursor, resets
         // charsets and the text pen. Protected mode stays waived: it lives
         // on `screen::Cursor`, owned by a sibling card.

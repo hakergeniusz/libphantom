@@ -1222,9 +1222,14 @@ pub struct UnknownSequence {
 }
 
 #[derive(Debug, Clone, Copy)]
+/// Upstream `xt_checksum.Request` (xt_checksum.zig:66-73). The page number
+/// is ignored by this core, which has a single active page.
 pub struct XtChecksumRequest {
-    pub page: u16,
-    pub rows: u16,
+    pub id: u16,
+    pub top: u16,
+    pub left: u16,
+    pub bottom: u16,
+    pub right: u16,
 }
 
 /// Upstream `Terminal` (Terminal.zig:48-165). Fields are kept in upstream
@@ -1497,9 +1502,12 @@ impl Terminal {
 
     // ---- T-0168 seam widening: declarations only, bodies belong to region cards ----
 
-    /// Upstream `Terminal.setDefaultXtChecksum`.
+    /// Upstream `Terminal.setDefaultXtChecksum` (Terminal.zig:434-438).
+    /// Like `ModeState.setDefault`, this updates both the RIS default and the
+    /// current checksum variant.
     pub fn setDefaultXtChecksum(&mut self, flags: XtChecksumFlags) {
-        todo!()
+        self.default_xt_checksum = flags;
+        self.flags.xt_checksum = flags;
     }
     /// Upstream `Terminal.rectXtChecksum`.
     pub fn rectXtChecksum(&self, req: XtChecksumRequest) -> u16 {

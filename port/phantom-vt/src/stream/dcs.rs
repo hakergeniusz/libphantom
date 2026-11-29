@@ -141,7 +141,9 @@ fn put_num(response: &mut [u8], end: &mut usize, mut n: u32) -> Result<(), Error
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Tmux,
-    XtGetTcap,
+    /// Upstream `dcs.Command.XTGETTCAP`: owns the raw (uppercased) payload
+    /// bytes; the keys are split on ';' by the response encoder (T-0325).
+    XtGetTcap(Vec<u8>),
     DecrQss(DecrQss),
 }
 
@@ -180,7 +182,7 @@ impl Handler {
             }
             (&[b'+'], b'q') => {
                 self.state = State::XtGetTcap(Vec::with_capacity(128));
-                Some(Command::XtGetTcap)
+                Some(Command::XtGetTcap(Vec::new()))
             }
             (&[b'$'], b'q') => {
                 self.state = State::DecrQss {
@@ -224,7 +226,12 @@ impl Handler {
     pub fn unhook(&mut self) -> Option<Command> {
         let state = std::mem::replace(&mut self.state, State::Inactive);
         match state {
-            State::XtGetTcap(_) => Some(Command::XtGetTcap),
+            State::XtGetTcap(mut data) => {
+                // Upstream `dcs.tryUnhook` uppercases the payload before the
+                // terminfo map lookup (lowercase hex is normalised there).
+                for b in &mut data { *b = b.to_ascii_uppercase(); }
+                Some(Command::XtGetTcap(data))
+            }
             State::Tmux(_) => Some(Command::Tmux),
             State::DecrQss { data, len } => {
                 let request = if len == 0 {

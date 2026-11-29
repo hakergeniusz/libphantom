@@ -74,6 +74,9 @@ pub mod osc_core;
 // T-0180: upstream stream_terminal.zig blocks unlocked by the B1 seams.
 #[cfg(test)]
 mod b1_effects_tests;
+// T-0324/T-0325/T-0326: response-delivery and continuation blocks.
+#[cfg(test)]
+mod b2_response_tests;
 
 pub use engine::Stream;
 
@@ -99,8 +102,8 @@ pub use charsets::{
 // ---- modes.zig ----
 
 pub use modes::{
-    default_configurable, mode_from_int, Mode, ModePacked, ModeState, Report, ReportState,
-    ReportTag,
+    default_configurable, mode_from_int, Mode, ModePacked, ModeState, ModeTag, Report,
+    ReportState, ReportTag,
 };
 
 // ---- sgr.zig ----
@@ -150,6 +153,9 @@ pub struct CursorPos {
 #[derive(Debug, Clone)]
 pub struct RawMode {
     pub params: Vec<u16>,
+    /// Upstream `stream_terminal.request_mode_unknown.ansi`: false for the
+    /// `CSI ? Ps $ p` (DEC) namespace, true for `CSI Ps $ p` (ANSI).
+    pub ansi: bool,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct Margin {
@@ -519,6 +525,47 @@ pub struct Stop {
     pub end_reason: EndReason,
 }
 
+/// Upstream `kitty.key.FlagStack` (kitty/key.zig:8-63): an eight-entry
+/// fixed stack of u5 key flag words. The Rust seam keeps the same wrapping
+/// index and eviction behaviour; no C ABI type is changed (T-0326).
+#[derive(Debug, Clone)]
+pub struct KittyKeyboardState {
+    flags: [u8; 8],
+    idx: usize,
+}
+
+impl Default for KittyKeyboardState {
+    fn default() -> Self { Self { flags: [0; 8], idx: 0 } }
+}
+
+impl KittyKeyboardState {
+    pub fn current(&self) -> u8 { self.flags[self.idx] }
+    pub fn set(&mut self, mode: u8, value: u8) {
+        let cur = &mut self.flags[self.idx];
+        match mode {
+            1 => *cur = value & 0x1F,
+            2 => *cur = (*cur | value) & 0x1F,
+            3 => *cur = *cur & !(value & 0x1F),
+            _ => {}
+        }
+    }
+    pub fn push(&mut self, flags: u8) {
+        self.idx = (self.idx + 1) % 8;
+        self.flags[self.idx] = flags & 0x1F;
+    }
+    pub fn pop(&mut self, n: u16) {
+        if n >= 8 {
+            self.flags = [0; 8];
+            self.idx = 0;
+            return;
+        }
+        for _ in 0..n {
+            self.flags[self.idx] = 0;
+            self.idx = (self.idx + 7) % 8;
+        }
+    }
+}
+
 // ---- stream_continuation.zig ----
 
 pub use continuation::{validate, Pending, Tracker, ValidateError};
@@ -535,6 +582,14 @@ pub struct TerminalHandler<'a> {
     pub effects: Effects,
     pub title_report: bool,
     pub xt_checksum_report: bool,
+    /// Upstream `Handler.dcs_handler` (stream_terminal.zig:62). T-0325 wires
+    /// it to `Action::Dcs*` so DECRQSS/XTGETTCAP replies reach `write_pty`.
+    pub dcs_handler: dcs::Handler,
+    /// Upstream `Handler.terminfo_name` (stream_terminal.zig:160-165).
+    pub terminfo_name: Option<Vec<u8>>,
+    /// Upstream `Screen.kitty_keyboard` (Screen.zig:75), kept on the handler
+    /// because `screen.rs` is a sibling-owned file (D11 seam stand-in).
+    pub kitty_keyboard: KittyKeyboardState,
     /// Upstream stream_terminal.Handler.apc_handler. Only the kitty graphics
     /// branch is ported; glyph/unknown APC payloads are discarded like the
     /// readonly seam's unknown-sequence callback (D11).
@@ -556,6 +611,9 @@ impl<'a> TerminalHandler<'a> {
             effects: Effects::readonly(),
             title_report: false,
             xt_checksum_report: false,
+            dcs_handler: dcs::Handler::default(),
+            terminfo_name: None,
+            kitty_keyboard: KittyKeyboardState::default(),
             apc_active: false,
             apc_buf: Vec::new(),
             fail_next_vt: false,
@@ -616,6 +674,64 @@ impl<'a> TerminalHandler<'a> {
         if let Some(cb) = self.effects.write_pty { cb(self, bytes); }
     }
 
+    /// Upstream `Handler.dcsHook/dcsPut/dcsUnhook/dcsCommand`
+    /// (stream_terminal.zig:848-918). Only the unhook command produces a
+    /// response, exactly as upstream does for DECRQSS and XTGETTCAP.
+    fn dcs_command(&mut self, cmd: dcs::Command) {
+        match cmd {
+            dcs::Command::DecrQss(request) => {
+                if self.effects.write_pty.is_none() { return; }
+                let mut buf = [0u8; dcs::DecrQss::MAX_RESPONSE_BYTES + 1];
+                let cap = buf.len() - 1;
+                let Ok(encoded) = request.encode(&mut self.terminal, &mut buf[..cap]) else { return; };
+                let n = encoded.len();
+                buf[n] = 0;
+                self.write_pty(&buf[..n]);
+            }
+            dcs::Command::XtGetTcap(data) => {
+                if self.effects.write_pty.is_none() { return; }
+                let map = crate::terminfo::ghostty::ghostty.xtgettcapMap();
+                for key in data.split(|&b| b == b';') {
+                    // Upstream compares against bytesToHex("TN").
+                    if key == b"544E" {
+                        self.write_terminfo_name();
+                        continue;
+                    }
+                    if let Some(value) = map.get(key) {
+                        // Upstream responses carry a null sentinel for the
+                        // write_pty callback; Rust copies bytes only (D11).
+                        let n = value.len();
+                        self.write_pty(if n > 0 && value[n - 1] == 0 { &value[..n - 1] } else { value });
+                    }
+                }
+            }
+            dcs::Command::Tmux => {}
+        }
+    }
+
+    /// Upstream `Handler.writeTerminfoName` (stream_terminal.zig:898-920).
+    fn write_terminfo_name(&mut self) {
+        const MAX_NAME: usize = 128;
+        const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+        let Some(name) = self.terminfo_name.as_ref() else { return; };
+        if name.is_empty() || name.len() > MAX_NAME { return; }
+        let mut hex = String::with_capacity(name.len() * 2);
+        for &b in name {
+            hex.push(DIGITS[(b >> 4) as usize] as char);
+            hex.push(DIGITS[(b & 0xF) as usize] as char);
+        }
+        let reply = format!("\x1bP1+r544E={}\x1b\\", hex);
+        self.write_pty(reply.as_bytes());
+    }
+
+    /// Upstream `Handler.sendModeReport` / `requestMode(Unknown)`
+    /// (stream_terminal.zig:1957-1981).
+    fn request_mode(&mut self, tag: ReportTag) {
+        let report = self.terminal.modes.getReport(tag);
+        let bytes = report.encode();
+        self.write_pty(bytes.as_bytes());
+    }
+
     /// Upstream `renderHold` transition trampoline.
     fn render_hold(&mut self, held: bool) {
         if let Some(cb) = self.effects.render_hold { cb(self, held); }
@@ -624,7 +740,9 @@ impl<'a> TerminalHandler<'a> {
     /// Upstream `Handler.deinit` (stream_terminal.zig:516). The Kitty
     /// clipboard transaction, grants, APC and DCS buffers do not exist in
     /// the Rust seam; owned buffers simply drop with the handler (D11).
-    pub fn deinit(&mut self) {}
+    pub fn deinit(&mut self) {
+        self.dcs_handler.discard();
+    }
 
     /// Upstream `Handler.resize` (stream_terminal.zig:529). Resize always
     /// turns off synchronized output. Mode 2048 / render-hold reports need
@@ -1166,7 +1284,8 @@ impl Handler for TerminalHandler<'_> {
                 let removed = crate::osc::ProgressReport { state: 0, progress: 0 };
                 if let Some(cb) = self.effects.progress_report { cb(self, &removed); }
                 if let Some(cb) = self.effects.reset { cb(self); }
-                // Kitty clipboard grants / keyboard records have no Rust owner.
+                // Upstream `Screen.reset` clears the keyboard flag stack.
+                self.kitty_keyboard = KittyKeyboardState::default();
                 Ok(())
             }
             Action::SetMode(m) => self.set_mode(m, true),
@@ -1185,7 +1304,14 @@ impl Handler for TerminalHandler<'_> {
                 }
                 self.set_mode(m, value)
             }
-            Action::RequestMode(_) | Action::RequestModeUnknown(_) => Ok(()),
+            Action::RequestMode(m) => {
+                self.request_mode(ReportTag::from_mode(m));
+                Ok(())
+            }
+            Action::RequestModeUnknown(raw) => {
+                self.request_mode(ReportTag { value: raw.params[0], ansi: raw.ansi });
+                Ok(())
+            }
             Action::TopAndBottomMargin(m) => {
                 self.terminal.setTopAndBottomMargin(m.first, m.second);
                 Ok(())
@@ -1235,13 +1361,50 @@ impl Handler for TerminalHandler<'_> {
                 self.terminal.setProtectedMode(ProtectedMode::Dec);
                 Ok(())
             }
-            Action::XtChecksumExtension(_) => Ok(()), // xt_checksum_report absent
-            Action::KittyKeyboardPush(_)
-            | Action::KittyKeyboardPop(_)
-            | Action::KittyKeyboardSet(_)
-            | Action::KittyKeyboardSetOr(_)
-            | Action::KittyKeyboardSetNot(_)
-            | Action::KittyKeyboardQuery => Ok(()), // Screen has no kitty_keyboard
+            Action::XtChecksumExtension(ext) => {
+                // Upstream `stream_terminal.setXtChecksum` (bit 0 = positive,
+                // bit 1 = no_attributes, bit 2 = no_trim, bit 3 = undrawn,
+                // bit 4 = full). Bits beyond u5 are ignored, as in xterm.
+                let bits = ext.params.first().copied().unwrap_or(0) & 0x1F;
+                let flags = crate::terminal::XtChecksumFlags {
+                    positive: bits & 1 != 0,
+                    no_attributes: bits & 2 != 0,
+                    no_trim: bits & 4 != 0,
+                    undrawn: bits & 8 != 0,
+                    full: bits & 16 != 0,
+                };
+                // Upstream applies the selection only when DECRQCRA reports
+                // are enabled; RIS restores the configured default instead.
+                if self.xt_checksum_report {
+                    self.terminal.flags.xt_checksum = flags;
+                }
+                Ok(())
+            }
+            Action::KittyKeyboardPush(f) => {
+                self.kitty_keyboard.push((f.flags & 0x1F) as u8);
+                Ok(())
+            }
+            Action::KittyKeyboardPop(n) => {
+                self.kitty_keyboard.pop(n);
+                Ok(())
+            }
+            Action::KittyKeyboardSet(f) => {
+                self.kitty_keyboard.set(1, (f.flags & 0x1F) as u8);
+                Ok(())
+            }
+            Action::KittyKeyboardSetOr(f) => {
+                self.kitty_keyboard.set(2, (f.flags & 0x1F) as u8);
+                Ok(())
+            }
+            Action::KittyKeyboardSetNot(f) => {
+                self.kitty_keyboard.set(3, (f.flags & 0x1F) as u8);
+                Ok(())
+            }
+            Action::KittyKeyboardQuery => {
+                let bytes = format!("\x1b[?{}u", self.kitty_keyboard.current());
+                self.write_pty(bytes.as_bytes());
+                Ok(())
+            }
             Action::ActiveStatusDisplay(v) => {
                 self.terminal.status_display = v;
                 Ok(())
@@ -1346,7 +1509,20 @@ impl Handler for TerminalHandler<'_> {
                 self.apc_end(end.terminated);
                 Ok(())
             }
-            Action::DcsHook(_) | Action::DcsPut(_) | Action::DcsUnhook => Ok(()),
+            Action::DcsHook(dcs) => {
+                // Upstream `dcsHook` only feeds state; the reply is produced
+                // at unhook, so the hook's command is intentionally dropped.
+                let _ = self.dcs_handler.hook(&dcs);
+                Ok(())
+            }
+            Action::DcsPut(byte) => {
+                let _ = self.dcs_handler.put(byte);
+                Ok(())
+            }
+            Action::DcsUnhook => {
+                if let Some(cmd) = self.dcs_handler.unhook() { self.dcs_command(cmd); }
+                Ok(())
+            }
             Action::OscUnknown(_) => Ok(()), // unknown_sequence callback absent
             Action::SizeReport(_)
             | Action::TitlePush(_)

@@ -40,6 +40,7 @@ pub mod snapshot_record;
 pub mod snapshot_screen;
 pub mod snapshot_style;
 pub mod snapshot_terminal;
+pub mod snapshot_terminal_payload;
 pub mod style;
 pub mod style_c;
 pub mod tabstops;

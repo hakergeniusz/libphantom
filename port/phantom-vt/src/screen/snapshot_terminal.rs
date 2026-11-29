@@ -246,7 +246,7 @@ fn encode_dynamic(value: DynamicRgb) -> [u8; 8] {
 }
 
 /// The exact fixture header from `testdata/terminal-header-v1.hex`.
-fn golden_header() -> Header {
+pub(crate) fn golden_header() -> Header {
     Header {
         columns: 0x0102,
         rows: 0x0304,

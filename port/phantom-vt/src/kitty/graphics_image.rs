@@ -416,15 +416,22 @@ impl Limits {
 }
 
 /// Upstream `LoadingImage.FrameContext`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct FrameContext {
     /// The frame command that started the load. The Rust seam carries the
     /// protocol fields directly instead of the whole Zig `Command`.
     pub image_id: u32,
     pub frame_number: u32,
-    pub gap_ms: u32,
+    /// Signed gap from the `z=` key: positive is milliseconds, negative
+    /// creates a gapless frame, zero selects the 40 ms default on create.
+    pub gap_ms: i32,
     /// Generation of the target image when the load began.
     pub image_generation: u64,
+    pub x: u32,
+    pub y: u32,
+    pub create_frame: u32,
+    pub composition_mode: crate::kitty::graphics_command::CompositionMode,
+    pub background: crate::kitty::graphics_command::Background,
 }
 
 /// Upstream `LoadingImage` (graphics_image.zig:29-118). Only the direct

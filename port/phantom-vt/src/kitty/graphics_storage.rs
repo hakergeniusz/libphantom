@@ -483,9 +483,16 @@ impl Placement {
 pub enum ParentError {
     MissingImage,
     MissingParent,
+    MissingPlacement,
+    SelfParent,
     Cycle,
+    TooDeep,
+    AncestorNotFound,
     InvalidId,
 }
+
+/// Upstream `ImageStorage.parent_chain_limit` (graphics_storage.zig:887).
+pub const PARENT_CHAIN_LIMIT: usize = 8;
 
 /// Upstream `ImageStorage.ResolvedChain` (graphics_storage.zig:1007): a
 /// relative placement resolved through its parents to a pinned root plus the
@@ -785,13 +792,30 @@ impl ImageStorage {
         let Some(image) = self.images.get_mut(&image_id) else {
             return Ok(());
         };
-        if image.format == crate::kitty::graphics_command::Format::Rgba {
-            return Ok(());
-        }
+        // Upstream converts lazily from the transmission format. The Rust
+        // `LoadingImage::complete` seam has already tagged stored data as
+        // `.rgba` while leaving the bytes unswizzled, so detect the real
+        // format from the byte count before deciding the conversion is done.
         let Some(old) = image.data.bytes().map(<[u8]>::to_vec) else {
             return Ok(());
         };
-        let rgba = crate::kitty::graphics_pixel::rgbaFromFormat(pixel_format(image.format), &old);
+        let pixels = (image.width as usize).saturating_mul(image.height as usize);
+        let effective = if pixels > 0 && old.len() == pixels.saturating_mul(4) {
+            crate::kitty::graphics_command::Format::Rgba
+        } else if pixels > 0 && old.len() == pixels.saturating_mul(3) {
+            crate::kitty::graphics_command::Format::Rgb
+        } else if pixels > 0 && old.len() == pixels.saturating_mul(2) {
+            crate::kitty::graphics_command::Format::GrayAlpha
+        } else if pixels > 0 && old.len() == pixels {
+            crate::kitty::graphics_command::Format::Gray
+        } else {
+            image.format
+        };
+        if effective == crate::kitty::graphics_command::Format::Rgba {
+            image.format = crate::kitty::graphics_command::Format::Rgba;
+            return Ok(());
+        }
+        let rgba = crate::kitty::graphics_pixel::rgbaFromFormat(pixel_format(effective), &old);
         self.total_bytes = self.total_bytes - old.len() + rgba.len();
         image.data = ImageData::Complete(rgba);
         image.format = crate::kitty::graphics_command::Format::Rgba;
@@ -956,19 +980,37 @@ impl ImageStorage {
                 image_id,
                 placement_id,
             } => {
-                let keys: Vec<PlacementKey> = self
-                    .placements
-                    .keys()
-                    .filter(|key| {
-                        key.image_id == *image_id
-                            && (*placement_id == 0 || key.placement_id.id == *placement_id)
-                    })
-                    .copied()
-                    .collect();
-                for key in keys {
-                    self.remove_placement(&key);
+                // Upstream deleteById (graphics_storage.zig:1650): an
+                // explicit placement ID narrows the selection; an
+                // unmatched selector must not free unreferenced image data.
+                let mut matched = *placement_id == 0;
+                if *placement_id == 0 {
+                    let keys: Vec<PlacementKey> = self
+                        .placements
+                        .keys()
+                        .filter(|key| key.image_id == *image_id)
+                        .copied()
+                        .collect();
+                    for key in keys {
+                        self.remove_placement(&key);
+                    }
+                } else {
+                    let key = PlacementKey {
+                        image_id: *image_id,
+                        placement_id: crate::kitty::graphics_storage::PlacementId {
+                            tag: crate::kitty::graphics_storage::PlacementIdTag::External,
+                            id: *placement_id,
+                        },
+                    };
+                    if self.placements.remove(&key).is_some() {
+                        if let Some(image) = self.images.get_mut(image_id) {
+                            image.metadata.placement_count =
+                                image.metadata.placement_count.saturating_sub(1);
+                        }
+                        matched = true;
+                    }
                 }
-                if *delete {
+                if *delete && matched {
                     self.delete_if_unused(*image_id);
                 }
             }
@@ -1053,21 +1095,106 @@ impl ImageStorage {
                 image_number,
                 frame,
             } => {
-                let id = if *image_id != 0 {
-                    Some(*image_id)
+                if *image_id == 0 && *image_number == 0 {
+                    // Upstream logs and returns; no state change.
                 } else {
-                    self.image_by_number(*image_number).map(|image| image.id)
-                };
-                if let Some(id) = id {
-                    if let Some(image) = self.images.get_mut(&id) {
-                        if let Some(anim) = image.animation.as_mut() {
+                    let id = if *image_id != 0 {
+                        Some(*image_id)
+                    } else {
+                        self.image_by_number(*image_number).map(|image| image.id)
+                    };
+                    if let Some(id) = id {
+                        let has_frames = self
+                            .images
+                            .get(&id)
+                            .and_then(|image| image.animation.as_ref())
+                            .is_some_and(|anim| !anim.frames.is_empty());
+                        if !has_frames {
+                            // An uppercase delete removes the whole image,
+                            // placements included; a lowercase one is a no-op.
                             if *delete {
-                                anim.frames.truncate(frame.saturating_sub(2) as usize);
+                                let keys: Vec<PlacementKey> = self
+                                    .placements
+                                    .keys()
+                                    .filter(|key| key.image_id == id)
+                                    .copied()
+                                    .collect();
+                                for key in keys {
+                                    self.remove_placement(&key);
+                                }
+                                if let Some(image) = self.images.remove(&id) {
+                                    self.total_bytes =
+                                        self.total_bytes.saturating_sub(image.storage_size());
+                                }
+                            }
+                        } else {
+                            let count = self.images[&id]
+                                .animation
+                                .as_ref()
+                                .unwrap()
+                                .frame_count();
+                            let mut number = (*frame).min(count);
+                            if number == 0 {
+                                number = 1;
+                            }
+                            if number == 1 {
+                                let base_len = self.images[&id].data.len();
+                                let image = self.images.get_mut(&id).unwrap();
+                                let promoted = image.animation.as_mut().unwrap().frames.remove(0);
+                                image.data = if promoted.is_pending() {
+                                    ImageData::Pending(promoted.pending_len)
+                                } else {
+                                    ImageData::Complete(promoted.data)
+                                };
+                                image.animation.as_mut().unwrap().root_gap_ms = promoted.gap_ms;
+                                self.release_animation_bytes(base_len);
+                            } else {
+                                let removed = self
+                                    .images
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .animation
+                                    .as_mut()
+                                    .unwrap()
+                                    .frames
+                                    .remove(number as usize - 2);
+                                self.release_animation_bytes(removed.storage_size());
+                            }
+                            let removed_idx = if number == 1 { 0 } else { number - 2 };
+                            let anim = self.images[&id].animation.as_ref().unwrap();
+                            let remaining = anim.frames.len() as u32;
+                            let current = anim.current_index;
+                            if current > remaining {
+                                let anim = self.images.get_mut(&id).unwrap().animation.as_mut().unwrap();
+                                anim.current_index = remaining;
+                                anim.frame_shown_at_ms = None;
+                                self.mark_image_content_changed(id);
+                            } else if removed_idx == current {
+                                self.images
+                                    .get_mut(&id)
+                                    .unwrap()
+                                    .animation
+                                    .as_mut()
+                                    .unwrap()
+                                    .frame_shown_at_ms = None;
+                                self.mark_image_content_changed(id);
+                            } else {
+                                if removed_idx < current {
+                                    self.images
+                                        .get_mut(&id)
+                                        .unwrap()
+                                        .animation
+                                        .as_mut()
+                                        .unwrap()
+                                        .current_index -= 1;
+                                }
+                                self.mark_mutated();
                             }
                         }
                     }
                 }
             }
+
             DeleteAction::Z { .. } => {
                 // Z matching needs the render-time z ordering of placements,
                 // which has no Rust field; no placement can be selected here.
@@ -1127,6 +1254,73 @@ impl ImageStorage {
                 None => return removed,
             }
         }
+    }
+
+    /// Upstream `ImageStorage.resolveParent` (graphics_storage.zig:916-1013):
+    /// resolve a relative placement's P=/Q= reference, including the
+    /// self-parent, cycle and chain-depth guards. D11 drops the screen
+    /// pointer (garbage-pin reaping) because Rust `page::Pin` values are
+    /// detached indexes here.
+    pub fn resolve_parent_request(
+        &self,
+        child: Option<PlacementKey>,
+        parent_image_id: u32,
+        parent_placement_id: u32,
+    ) -> Result<PlacementKey, ParentError> {
+        if !self.images.contains_key(&parent_image_id) {
+            return Err(ParentError::MissingImage);
+        }
+        let parent = if parent_placement_id > 0 {
+            let key = PlacementKey {
+                image_id: parent_image_id,
+                placement_id: PlacementId {
+                    tag: PlacementIdTag::External,
+                    id: parent_placement_id,
+                },
+            };
+            if !self.placements.contains_key(&key) {
+                return Err(ParentError::MissingPlacement);
+            }
+            key
+        } else {
+            let mut best: Option<PlacementId> = None;
+            for key in self.placements.keys() {
+                if key.image_id != parent_image_id {
+                    continue;
+                }
+                best = Some(match best {
+                    None => key.placement_id,
+                    Some(b) if key.placement_id.preferred_over(b) => key.placement_id,
+                    Some(b) => b,
+                });
+            }
+            let id = best.ok_or(ParentError::MissingPlacement)?;
+            PlacementKey {
+                image_id: parent_image_id,
+                placement_id: id,
+            }
+        };
+        if child == Some(parent) {
+            return Err(ParentError::SelfParent);
+        }
+        let mut depth = 1usize;
+        let mut key = parent;
+        loop {
+            if child == Some(key) {
+                return Err(ParentError::Cycle);
+            }
+            let placement = self.placements.get(&key).ok_or(ParentError::AncestorNotFound)?;
+            let rel = match placement.location {
+                PlacementLocation::Relative(ref rel) => rel.clone(),
+                PlacementLocation::Pin(_) | PlacementLocation::Virtual => break,
+            };
+            if depth >= PARENT_CHAIN_LIMIT {
+                return Err(ParentError::TooDeep);
+            }
+            depth += 1;
+            key = rel.parent;
+        }
+        Ok(parent)
     }
 
     /// Upstream `resolveParent`.
